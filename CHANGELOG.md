@@ -4,6 +4,40 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.12] - 2026-11-30
+
+### Security
+
+- Check sender authorization before channel downloads, transcription and typing feedback. Local
+  outbound attachments are served from `<workspace>/out`. The WhatsApp bridge validates group
+  senders and uses the patched Baileys `7.0.0-rc12`.
+- Protect Admin and WebUI forms with CSRF tokens, validate WebSocket origins, and bound multipart
+  audio uploads and external attachment downloads. Config and credential saves use atomic
+  replacement and restrict POSIX permissions to the owner.
+- Remove private text from newly persisted messages and checkpoints. Existing transcripts are
+  retained as written.
+
+### Fixed
+
+- Give each channel instance its own outbound capacity and retry queue. Gateway restarts bound
+  each shutdown step so a stalled component cannot prevent process replacement.
+- Isolate nested and concurrent tool calls by session. Idle compaction rechecks the transcript
+  under the turn lock, and Dream uses the active persona's memory.
+- Preserve visible text on filtered model responses and avoid retrying a streamed request after
+  output has been delivered. The SDK and HTTP API return per-call results, and A2A clients can
+  query and cancel in-flight tasks.
+- Discover every MCP tool-list page, preserve pending cron intervals across restarts, and keep
+  a one-shot schedule when it changes during execution. Mixed-script memory queries and UTC
+  date filters work with existing local indexes.
+
+### Changed
+
+- Python installations can select Discord, Feishu, DingTalk, QQ and MoChat through their channel
+  extras, for example `hahobot-ai[discord]`. The shared Docker image includes those SDKs.
+- Compose deployments using bubblewrap must include `docker-compose.bwrap.yml`. A separately
+  managed WhatsApp bridge serving a custom workspace uses `BRIDGE_MEDIA_ROOTS` to locate its
+  delivery directory.
+
 ## [0.1.11] - 2026-09-03
 
 ### Fixed
@@ -164,6 +198,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Initial tagged release of Hahobot, the workspace-first local agent runtime
   (CLI agent, multi-channel gateway, OpenAI-compatible API).
 
+[0.1.12]: https://github.com/HuaGCS/Hahobot/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/HuaGCS/Hahobot/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/HuaGCS/Hahobot/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/HuaGCS/Hahobot/compare/v0.1.8...v0.1.9
