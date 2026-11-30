@@ -41,7 +41,8 @@ from hahobot.agent.i18n import (
 )
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
-from hahobot.channels.base import BaseChannel
+from hahobot.channels.base import BaseChannel, RateLimitedSendError
+from hahobot.channels.streaming import StreamBufferMixin, StreamKey, stream_buffer_key
 from hahobot.command.catalog import (
     normalize_telegram_command_text,
     telegram_forwardable_commands,
@@ -356,19 +357,12 @@ def _split_telegram_markdown_html_chunks(
     return chunks
 
 
-_SEND_MAX_RETRIES = 3
-_SEND_RETRY_BASE_DELAY = 0.5  # seconds, doubled each retry
-
-
 @dataclass
-class _StreamBuf:
+class _StreamBuf(StreamBufferMixin):
     """Per-chat streaming accumulator for progressive message editing."""
 
-    text: str = ""
     message_id: int | None = None
     last_edit: float = 0.0
-    stream_id: str | None = None
-    last_delivery_id: str | None = None
     overflow_chunks: list[tuple[str, str]] | None = None
     overflow_next_index: int = 0
     overflow_primary_applied: bool = False
@@ -409,7 +403,7 @@ class TelegramChannel(BaseChannel):
         self._message_threads: dict[tuple[str, int], int] = {}
         self._bot_user_id: int | None = None
         self._bot_username: str | None = None
-        self._stream_bufs: dict[str, _StreamBuf] = {}  # chat_id -> streaming state
+        self._stream_bufs: dict[StreamKey, _StreamBuf] = {}
         self._command_capabilities = frozenset(command_capabilities or ())
         self._command_menu_registered = False
         self._command_refresh_task: asyncio.Task[None] | None = None
@@ -1026,7 +1020,7 @@ class TelegramChannel(BaseChannel):
                     ok, error = await validate_url_target(media_path)
                     if not ok:
                         raise ValueError(f"unsafe media URL: {error}")
-                    await self._call_with_retry(
+                    await self._call_bot(
                         sender,
                         chat_id=chat_id,
                         **{param: media_path},
@@ -1079,36 +1073,12 @@ class TelegramChannel(BaseChannel):
                     app=app,
                 )
 
-    async def _call_with_retry(self, fn, *args, **kwargs):
-        """Call an async Telegram API function with retry on pool/network timeout and RetryAfter."""
-        for attempt in range(1, _SEND_MAX_RETRIES + 1):
-            try:
-                return await fn(*args, **kwargs)
-            except TimedOut:
-                if attempt == _SEND_MAX_RETRIES:
-                    raise
-                delay = _SEND_RETRY_BASE_DELAY * (2 ** (attempt - 1))
-                logger.warning(
-                    "Telegram timeout (attempt {}/{}), retrying in {:.1f}s",
-                    attempt,
-                    _SEND_MAX_RETRIES,
-                    delay,
-                )
-                await asyncio.sleep(delay)
-            except RetryAfter as e:
-                if attempt == _SEND_MAX_RETRIES:
-                    raise
-                delay = self._retry_after_seconds(e.retry_after)
-                if delay is None:
-                    delay = _SEND_RETRY_BASE_DELAY * (2 ** (attempt - 1))
-                logger.warning(
-                    "Telegram Flood Control (attempt {}/{}), retrying in {:.1f}s",
-                    attempt,
-                    _SEND_MAX_RETRIES,
-                    delay,
-                )
-                await asyncio.sleep(delay)
-        return None
+    async def _call_bot(self, fn, *args, **kwargs):
+        """Pass rate-limit advice to the manager that owns the delivery budget."""
+        try:
+            return await fn(*args, **kwargs)
+        except RetryAfter as exc:
+            raise RateLimitedSendError(self._retry_after_seconds(exc.retry_after) or 0.0) from exc
 
     async def _send_text(
         self,
@@ -1130,7 +1100,7 @@ class TelegramChannel(BaseChannel):
                 if render_as_blockquote
                 else _markdown_to_telegram_html(text)
             )
-            await self._call_with_retry(
+            await self._call_bot(
                 target.bot.send_message,
                 chat_id=chat_id,
                 text=html,
@@ -1139,13 +1109,13 @@ class TelegramChannel(BaseChannel):
                 reply_markup=reply_markup,
                 **(thread_kwargs or {}),
             )
-        except Exception as e:
+        except BadRequest as e:
             logger.warning(
                 "HTML parse failed, falling back to plain text: {}",
                 self._safe_startup_error(e),
             )
             try:
-                await self._call_with_retry(
+                await self._call_bot(
                     target.bot.send_message,
                     chat_id=chat_id,
                     text=text,
@@ -1170,14 +1140,15 @@ class TelegramChannel(BaseChannel):
         """Progressive message editing: send on first delta, edit on subsequent ones."""
         app = await self._wait_for_app()
         meta = metadata or {}
+        key = stream_buffer_key(chat_id, meta)
         int_chat_id = int(chat_id)
-        stream_id = meta.get("_stream_id")
 
         if meta.get("_stream_end"):
-            buf = self._stream_bufs.get(chat_id)
-            if not buf or not buf.message_id or not buf.text:
+            buf = self._stream_bufs.get(key)
+            if not buf:
                 return
-            if stream_id is not None and buf.stream_id is not None and buf.stream_id != stream_id:
+            if not buf.message_id or not buf.text:
+                self._stream_bufs.pop(key, None)
                 return
             self._stop_typing(chat_id)
             if reply_to_message_id := meta.get("message_id"):
@@ -1189,20 +1160,20 @@ class TelegramChannel(BaseChannel):
             if message_thread_id := meta.get("message_thread_id"):
                 thread_kwargs["message_thread_id"] = message_thread_id
             if await self._flush_stream_overflow(int_chat_id, buf, thread_kwargs, app=app):
-                self._stream_bufs.pop(chat_id, None)
+                self._stream_bufs.pop(key, None)
                 return
 
             primary_markdown = buf.text
             primary_html = _markdown_to_telegram_html(buf.text)
             try:
-                await self._call_with_retry(
+                await self._call_bot(
                     app.bot.edit_message_text,
                     chat_id=int_chat_id,
                     message_id=buf.message_id,
                     text=primary_html,
                     parse_mode="HTML",
                 )
-            except Exception as e:
+            except BadRequest as e:
                 if self._is_not_modified_error(e):
                     logger.debug("Final stream edit already applied for {}", chat_id)
                 else:
@@ -1211,7 +1182,7 @@ class TelegramChannel(BaseChannel):
                         self._safe_startup_error(e),
                     )
                     try:
-                        await self._call_with_retry(
+                        await self._call_bot(
                             app.bot.edit_message_text,
                             chat_id=int_chat_id,
                             message_id=buf.message_id,
@@ -1226,17 +1197,13 @@ class TelegramChannel(BaseChannel):
                                 self._safe_startup_error(e2),
                             )
                             raise  # Let ChannelManager handle retry
-            self._stream_bufs.pop(chat_id, None)
+            self._stream_bufs.pop(key, None)
             return
 
-        buf = self._stream_bufs.get(chat_id)
-        if buf is None or (
-            stream_id is not None and buf.stream_id is not None and buf.stream_id != stream_id
-        ):
-            buf = _StreamBuf(stream_id=stream_id)
-            self._stream_bufs[chat_id] = buf
-        elif buf.stream_id is None:
-            buf.stream_id = stream_id
+        buf = self._stream_bufs.get(key)
+        if buf is None:
+            buf = _StreamBuf()
+            self._stream_bufs[key] = buf
 
         # Finish any previously interrupted overflow flush before accepting a
         # newer delta. Otherwise completing the old flush would overwrite the
@@ -1247,10 +1214,7 @@ class TelegramChannel(BaseChannel):
         if buf.overflow_chunks is not None:
             await self._flush_stream_overflow(int_chat_id, buf, thread_kwargs, app=app)
 
-        delivery_id = meta.get("_delivery_id")
-        if delivery_id is None or buf.last_delivery_id != delivery_id:
-            buf.text += delta
-            buf.last_delivery_id = delivery_id
+        buf.append_delta(delta, meta.get("_delivery_id"))
 
         if not buf.text.strip():
             return
@@ -1260,7 +1224,7 @@ class TelegramChannel(BaseChannel):
             initial_chunks = _split_telegram_markdown(buf.text, TELEGRAM_MAX_MESSAGE_LEN)
             initial_text = initial_chunks[0] if initial_chunks else buf.text
             try:
-                sent = await self._call_with_retry(
+                sent = await self._call_bot(
                     app.bot.send_message,
                     chat_id=int_chat_id,
                     text=initial_text,
@@ -1277,7 +1241,7 @@ class TelegramChannel(BaseChannel):
                 buf.last_edit = now
                 return
             try:
-                await self._call_with_retry(
+                await self._call_bot(
                     app.bot.edit_message_text,
                     chat_id=int_chat_id,
                     message_id=buf.message_id,
@@ -1305,7 +1269,7 @@ class TelegramChannel(BaseChannel):
         if target is None:
             raise RuntimeError("Telegram bot is not running")
         try:
-            return await self._call_with_retry(
+            return await self._call_bot(
                 target.bot.send_message,
                 chat_id=chat_id,
                 text=html,
@@ -1317,7 +1281,7 @@ class TelegramChannel(BaseChannel):
                 "Telegram stream HTML send failed, falling back to plain text: {}",
                 self._safe_startup_error(exc),
             )
-            return await self._call_with_retry(
+            return await self._call_bot(
                 target.bot.send_message,
                 chat_id=chat_id,
                 text=markdown,
@@ -1355,7 +1319,7 @@ class TelegramChannel(BaseChannel):
         first_markdown, first_html = chunks[0]
         if not buf.overflow_primary_applied:
             try:
-                await self._call_with_retry(
+                await self._call_bot(
                     target.bot.edit_message_text,
                     chat_id=chat_id,
                     message_id=buf.message_id,
@@ -1369,7 +1333,7 @@ class TelegramChannel(BaseChannel):
                         self._safe_startup_error(exc),
                     )
                     try:
-                        await self._call_with_retry(
+                        await self._call_bot(
                             target.bot.edit_message_text,
                             chat_id=chat_id,
                             message_id=buf.message_id,

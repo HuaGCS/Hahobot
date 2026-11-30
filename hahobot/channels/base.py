@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,21 @@ from hahobot.utils.delivery import delivery_artifacts_root
 
 class NonRetriableSendError(RuntimeError):
     """Delivery failure that should not enter the manager retry loop."""
+
+
+class RateLimitedSendError(RuntimeError):
+    """Transport throttling with an explicit minimum delay before another attempt."""
+
+    def __init__(self, retry_after: float):
+        super().__init__("delivery rate limited")
+        self.retry_after = retry_after
+
+
+def channel_allow_from(config: Any) -> list[str] | None:
+    """Read the sender allowlist from a typed config or a raw plugin section."""
+    if isinstance(config, Mapping):
+        return config.get("allow_from", config.get("allowFrom"))
+    return getattr(config, "allow_from", None)
 
 
 class BaseChannel(ABC):
@@ -162,8 +178,8 @@ class BaseChannel(ABC):
 
     def is_allowed(self, sender_id: str) -> bool:
         """Check if *sender_id* is permitted.  Empty list → deny all; ``"*"`` → allow all."""
-        allow_list = getattr(self.config, "allow_from", [])
-        if not allow_list:
+        allow_list = channel_allow_from(self.config)
+        if not isinstance(allow_list, list) or not allow_list:
             logger.warning("{}: allow_from is empty — all access denied", self.name)
             return False
         if "*" in allow_list:

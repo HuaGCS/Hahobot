@@ -11,7 +11,7 @@ from loguru import logger
 if TYPE_CHECKING:
     from hahobot.channels.base import BaseChannel
 
-_INTERNAL = frozenset({"base", "manager", "registry"})
+_INTERNAL = frozenset({"base", "feishu_ws", "manager", "registry", "streaming"})
 
 
 def discover_channel_names() -> list[str]:

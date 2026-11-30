@@ -551,6 +551,8 @@ Telegram 的 `/start` 和 `/help` 也使用同一名单。
 例如 `["/srv/bot/workspace/out"]`，然后重启 Bridge。小艺 WSS 端点需要可信且匹配所配域名或 IP 的证书。
 微信上传附件需要安装 `pycryptodome` 或 `cryptography`。
 
+每个已启用的渠道实例有独立的出站队列，按入队顺序发送。某个实例退避重试期间，其他实例可继续发送。Telegram、Discord、飞书和 Matrix 分别保存同一聊天中不同流式回复的状态。临时发送故障由渠道管理器按 `channels.sendMaxRetries` 重试。
+
 ### Telegram
 
 最推荐的入门渠道。
@@ -1618,7 +1620,7 @@ allowlist、SSRF 检查、workspace 边界、超时或 sandbox；真正执行前
 - 可视化编辑常用 `providers.*` 配置块，例如 `openrouter`、`openai`、`anthropic`、`deepseek`、`custom`、`ollama`、`vllm`，并按 provider 分组成可折叠卡片，收起时显示安全摘要
 - 可视化编辑常见单实例 channel 凭据块，例如 `whatsapp`、`telegram`、`discord`、`feishu`、`dingtalk`、`slack`、`qq`、`matrix`、`weixin`、`wecom`；若某个 channel 已使用 `instances` 多实例结构，这里会只读提示，仍需在高级 JSON 中维护
 - Telegram / Discord 单实例卡片同时覆盖常用附加项，例如 `channels.telegram.streamEditInterval`，以及 Discord 的 `streaming`、`readReceiptEmoji`、`workingEmoji`、`workingEmojiDelay`、`proxy`、`proxyUsername`、`proxyPassword`
-- admin 内置专门的 Weixin 扫码登录页，可直接为当前实例申请并轮询个人微信登录二维码；扫码成功后，token 会保存到当前实例的 Weixin 状态文件
+- admin 微信扫码登录页显示当前状态，通过页面上的轮询操作检查扫码结果，确认后把 token 保存到当前实例的 Weixin 状态文件
 - 可视化编辑 `tools.exec`，用于控制 shell 命令执行、三档 `confirmationMode`、超时时间、额外 PATH、`allowedEnvKeys` 和可选 `sandbox`
 - 可视化编辑渠道运行时分区和工具提示长度，例如 `channels.sendProgress`、`channels.sendToolHints`、`channels.sendMaxRetries`、`channels.transcriptionProvider`、`agents.defaults.toolHintMaxLength` 和 `channels.voiceReply.*`
 - 可视化编辑专门的 `Memorix MCP` 分区，对应 `tools.mcpServers.memorix`
@@ -1640,6 +1642,8 @@ allowlist、SSRF 检查、workspace 边界、超时或 sandbox；真正执行前
 - 编辑 persona 的 `.hahobot/st_manifest.json`
 - 在 persona 页面查看 `PROFILE.md` / `INSIGHTS.md` 的 metadata 摘要，包括结构化 `confidence` / `last_verified` 统计和遗留 `(verify)` 标记数量
 - 在 persona 页面提供旧版 `USER.md` 迁移预览/执行操作，先显示迁移后 `USER.md` / `PROFILE.md` / `INSIGHTS.md` 的实际内容，再把明显的用户画像内容拆到 `PROFILE.md`，把协作/工作方式提示拆到 `INSIGHTS.md`
+
+启用 `agents.defaults.idleCompactAfterMinutes` 后，gateway 在后台扫描空闲会话文件，每分钟最多一次。
 
 如果你在 admin 页面里改了 `agents.defaults.workspace`，当前 gateway 实例会在保存后立即切换到
 新的 runtime workspace。只有表单里明确标注“需重启”的字段，才需要重启当前进程才能生效。

@@ -9,6 +9,7 @@ import pytest
 
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
+from hahobot.channels.base import NonRetriableSendError
 from hahobot.channels.wecom import WecomChannel
 from hahobot.config.schema import WecomConfig
 
@@ -70,5 +71,5 @@ async def test_send_raises_when_chat_frame_is_unavailable() -> None:
     )
     channel._client = object()
 
-    with pytest.raises(RuntimeError, match="chat frame is unavailable"):
+    with pytest.raises(NonRetriableSendError, match="chat frame is unavailable"):
         await channel.send(OutboundMessage(channel="wecom", chat_id="chat1", content="hello"))

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import Callable, Collection, Coroutine
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -20,6 +22,7 @@ class AutoCompact:
     """Archive idle session tails and inject a one-shot summary on resume."""
 
     _RECENT_SUFFIX_MESSAGES = 8
+    _SCAN_INTERVAL_SECONDS = 60
 
     def __init__(
         self,
@@ -31,6 +34,8 @@ class AutoCompact:
         self.consolidator = consolidator
         self._ttl = max(0, int(session_ttl_minutes))
         self._archiving: set[str] = set()
+        self._next_scan = 0.0
+        self._scan_pending = False
 
     def set_session_ttl_minutes(self, minutes: int) -> None:
         """Update the idle compact threshold for future checks."""
@@ -82,6 +87,30 @@ class AutoCompact:
         cut = len(tail) - len(kept)
         return tail[:cut], kept
 
+    def schedule_scan_if_due(
+        self,
+        schedule_background: Callable[[Coroutine[Any, Any, Any]], Any],
+        active_session_keys: Callable[[], Collection[str]],
+    ) -> None:
+        """Discover idle transcripts off-loop, at most once per minute."""
+        if self._ttl <= 0 or self._scan_pending or time.monotonic() < self._next_scan:
+            return
+        self._scan_pending = True
+        self._next_scan = time.monotonic() + self._SCAN_INTERVAL_SECONDS
+
+        async def scan() -> None:
+            try:
+                directory = self.sessions.sessions_dir
+                infos = await asyncio.to_thread(self.sessions.list_sessions)
+                if directory == self.sessions.sessions_dir:
+                    self._schedule_expired(infos, schedule_background, active_session_keys())
+            except Exception:
+                logger.exception("Auto-compact: idle session scan failed")
+            finally:
+                self._scan_pending = False
+
+        schedule_background(scan())
+
     def check_expired(
         self,
         schedule_background: Callable[[Coroutine[Any, Any, Any]], None],
@@ -90,8 +119,18 @@ class AutoCompact:
         """Schedule background archival for expired sessions."""
         if self._ttl <= 0:
             return
+        self._schedule_expired(
+            self.sessions.list_sessions(), schedule_background, active_session_keys
+        )
+
+    def _schedule_expired(
+        self,
+        infos: list[dict[str, Any]],
+        schedule_background: Callable[[Coroutine[Any, Any, Any]], Any],
+        active_session_keys: Collection[str],
+    ) -> None:
         now = datetime.now()
-        for info in self.sessions.list_sessions():
+        for info in infos:
             key = str(info.get("key") or "")
             if not key or key in self._archiving or is_temporary_session_key(key):
                 continue

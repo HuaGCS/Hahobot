@@ -11,7 +11,8 @@ if not FEISHU_AVAILABLE:
 
     pytest.skip("Feishu dependencies not installed (lark-oapi)", allow_module_level=True)
 
-from hahobot.channels.feishu import FeishuChannel, _extract_element_content, _extract_post_content
+from hahobot.channels.feishu import _extract_element_content, _extract_post_content
+from hahobot.channels.feishu_ws import register_optional_event
 
 
 def test_extract_post_content_supports_post_wrapper_shape() -> None:
@@ -93,7 +94,7 @@ def test_register_optional_event_keeps_builder_when_method_missing() -> None:
         pass
 
     builder = Builder()
-    same = FeishuChannel._register_optional_event(builder, "missing", object())
+    same = register_optional_event(builder, "missing", object())
     assert same is builder
 
 
@@ -107,7 +108,7 @@ def test_register_optional_event_calls_supported_method() -> None:
 
     builder = Builder()
     handler = object()
-    same = FeishuChannel._register_optional_event(builder, "register_event", handler)
+    same = register_optional_event(builder, "register_event", handler)
 
     assert same is builder
     assert called == [handler]

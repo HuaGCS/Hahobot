@@ -20,8 +20,9 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+from weakref import WeakSet
 
-from aiohttp import BodyPartReader, WSMsgType, web
+from aiohttp import BodyPartReader, WSCloseCode, WSMsgType, web
 from loguru import logger
 
 from hahobot.agent.memory_metadata import load_persona_memory_layer_status
@@ -51,6 +52,7 @@ from hahobot.utils.html_templates import render_html_template
 _WEBUI_AGENT_KEY = web.AppKey("webui_agent", object)
 _WEBUI_SESSION_MANAGER_KEY = web.AppKey("webui_session_manager", object)
 _WEBUI_BROADCASTER_KEY = web.AppKey("webui_broadcaster", object)
+_WEBUI_SOCKETS_KEY = web.AppKey("webui_sockets", WeakSet)
 _WEBUI_CRON_KEY = web.AppKey("webui_cron_service", object)
 
 _WEBUI_SESSION_PREFIX = "webui:"
@@ -635,6 +637,8 @@ async def webui_chat_ws(request: web.Request) -> web.WebSocketResponse:
 
     ws = web.WebSocketResponse(heartbeat=25.0, max_msg_size=_MAX_WS_MSG_BYTES)
     await ws.prepare(request)
+    sockets = request.app[_WEBUI_SOCKETS_KEY]
+    sockets.add(ws)
 
     broadcaster = _broadcaster(request)
     conn = WebUIConnection(session_key) if broadcaster is not None else None
@@ -815,6 +819,7 @@ async def webui_chat_ws(request: web.Request) -> web.WebSocketResponse:
             if broadcaster is not None:
                 broadcaster.track_turn_task(session_key, turn_task)
     finally:
+        sockets.discard(ws)
         if broadcaster is not None and conn is not None:
             broadcaster.unregister(conn)
         if conn is not None:
@@ -841,6 +846,15 @@ def register_webui_routes(
         app[_WEBUI_AGENT_KEY] = agent
     if session_manager is not None:
         app[_WEBUI_SESSION_MANAGER_KEY] = session_manager
+    app[_WEBUI_SOCKETS_KEY] = WeakSet()
+
+    async def _close_websockets(app: web.Application) -> None:
+        await asyncio.gather(
+            *(ws.close(code=WSCloseCode.GOING_AWAY) for ws in list(app[_WEBUI_SOCKETS_KEY])),
+            return_exceptions=True,
+        )
+
+    app.on_shutdown.append(_close_websockets)
     active_broadcaster = broadcaster or WebUIBroadcaster()
     app[_WEBUI_BROADCASTER_KEY] = active_broadcaster
 

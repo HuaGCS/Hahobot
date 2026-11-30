@@ -168,7 +168,7 @@ class TestStreamEndReactionCleanup:
     @pytest.mark.asyncio
     async def test_removes_reaction_on_stream_end(self):
         ch = _make_channel()
-        ch._stream_bufs["oc_chat1"] = _FeishuStreamBuf(
+        ch._stream_bufs[("oc_chat1", None, None)] = _FeishuStreamBuf(
             text="Done",
             card_id="card_1",
             sequence=3,
@@ -193,7 +193,7 @@ class TestStreamEndReactionCleanup:
     @pytest.mark.asyncio
     async def test_no_removal_when_message_id_missing(self):
         ch = _make_channel()
-        ch._stream_bufs["oc_chat1"] = _FeishuStreamBuf(
+        ch._stream_bufs[("oc_chat1", None, None)] = _FeishuStreamBuf(
             text="Done",
             card_id="card_1",
             sequence=3,
@@ -218,7 +218,7 @@ class TestStreamEndReactionCleanup:
     @pytest.mark.asyncio
     async def test_no_removal_when_reaction_id_missing(self):
         ch = _make_channel()
-        ch._stream_bufs["oc_chat1"] = _FeishuStreamBuf(
+        ch._stream_bufs[("oc_chat1", None, None)] = _FeishuStreamBuf(
             text="Done",
             card_id="card_1",
             sequence=3,
@@ -243,7 +243,7 @@ class TestStreamEndReactionCleanup:
     @pytest.mark.asyncio
     async def test_no_removal_when_both_ids_missing(self):
         ch = _make_channel()
-        ch._stream_bufs["oc_chat1"] = _FeishuStreamBuf(
+        ch._stream_bufs[("oc_chat1", None, None)] = _FeishuStreamBuf(
             text="Done",
             card_id="card_1",
             sequence=3,

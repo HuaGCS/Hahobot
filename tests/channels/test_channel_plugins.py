@@ -209,7 +209,15 @@ async def test_manager_loads_plugin_from_dict_config():
         mgr._init_channels()
 
     assert "fakeplugin" in mgr.channels
-    assert isinstance(mgr.channels["fakeplugin"], _FakePlugin)
+    channel = mgr.channels["fakeplugin"]
+    assert isinstance(channel, _FakePlugin)
+    assert channel.is_allowed("any")
+    channel.config["allowFrom"] = ["alice"]
+    assert channel.is_allowed("alice")
+    assert not channel.is_allowed("bob")
+    channel.config["allow_from"] = []
+    with pytest.raises(SystemExit, match="empty allowFrom"):
+        mgr._validate_allow_from()
 
 
 @pytest.mark.asyncio
@@ -1009,9 +1017,7 @@ async def test_start_all_creates_dispatch_task():
         providers=SimpleNamespace(groq=SimpleNamespace(api_key="")),
     )
 
-    mgr = ChannelManager.__new__(ChannelManager)
-    mgr.config = fake_config
-    mgr.bus = MessageBus()
+    mgr = ChannelManager(fake_config, MessageBus())
 
     ch = _StartableChannel(fake_config, mgr.bus)
     mgr.channels = {"startable": ch}

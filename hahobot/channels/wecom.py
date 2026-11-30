@@ -10,7 +10,7 @@ from loguru import logger
 
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
-from hahobot.channels.base import BaseChannel
+from hahobot.channels.base import BaseChannel, NonRetriableSendError
 from hahobot.config.paths import get_media_dir
 from hahobot.config.schema import WecomConfig, WecomInstanceConfig
 
@@ -352,7 +352,7 @@ class WecomChannel(BaseChannel):
             # Get the stored frame for this chat
             frame = self._chat_frames.get(msg.chat_id)
             if not frame:
-                raise RuntimeError(f"WeCom chat frame is unavailable for {msg.chat_id}")
+                raise NonRetriableSendError(f"WeCom chat frame is unavailable for {msg.chat_id}")
 
             # Use streaming reply for better UX
             stream_id = self._generate_req_id("stream")

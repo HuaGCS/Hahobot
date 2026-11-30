@@ -14,6 +14,7 @@ import pytest
 import hahobot.channels.weixin as weixin_mod
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
+from hahobot.channels.base import NonRetriableSendError
 from hahobot.channels.weixin import (
     ITEM_IMAGE,
     ITEM_TEXT,
@@ -315,7 +316,7 @@ async def test_send_without_context_token_raises_retryable_error() -> None:
     channel._token = "token"
     channel._send_text = AsyncMock()
 
-    with pytest.raises(RuntimeError, match="context_token unavailable"):
+    with pytest.raises(NonRetriableSendError, match="context_token unavailable"):
         await channel.send(
             type(
                 "Msg",

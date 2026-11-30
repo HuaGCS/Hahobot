@@ -184,3 +184,28 @@ async def test_external_hook_bridge_block_message_reaches_bus_clients(tmp_path: 
         loop.stop()
         run_task.cancel()
         await asyncio.gather(run_task, return_exceptions=True)
+
+
+async def test_hook_wait_yields_to_loop(tmp_path):
+    release = tmp_path / "release"
+    hook = ExternalHookBridge(
+        _python_hook(
+            "import os, pathlib, time\n"
+            "while not pathlib.Path(os.environ['RELEASE']).exists(): time.sleep(.01)"
+        ),
+        env={"RELEASE": str(release)},
+        fail_open=False,
+        timeout_s=3,
+    )
+    task = asyncio.create_task(hook.before_iteration(_context(tmp_path)))
+    await asyncio.sleep(0.05)
+    release.touch()
+    await task
+
+
+async def test_hook_timeout_reaps_child(tmp_path):
+    hook = ExternalHookBridge(
+        _python_hook("import time; time.sleep(60)"), timeout_s=0.1, fail_open=False
+    )
+    with pytest.raises(ExternalHookBridgeError, match="timed out"):
+        await asyncio.wait_for(hook.before_iteration(_context(tmp_path)), timeout=5)

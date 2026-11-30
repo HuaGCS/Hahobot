@@ -1,5 +1,8 @@
 from markupsafe import Markup
 
+from hahobot.gateway.http import _default_heartbeat_snapshot, _render_status_page
+from hahobot.gateway.runtime_status import GatewayRuntimeStatusTracker
+from hahobot.star_office import StarOfficeStatusTracker
 from hahobot.utils.html_templates import render_html_template
 
 
@@ -24,25 +27,13 @@ def test_gateway_html_templates_render_from_package() -> None:
         submit_label="Sign in",
         login_feature_items_html=Markup("<li>Config</li><li>Commands</li><li>Personas</li>"),
     )
-    status_html = render_html_template(
-        "gateway/status.html",
-        runtime_health_text="正常运行",
-        current_state_badge_class="badge ok",
-        current_state_text="idle",
-        active_runs=0,
-        current_detail="暂无详细状态",
-        current_model="openrouter/sonnet",
-        started_at="2026-04-13 10:00:00",
-        started_at_ms=1760000000000,
-        task_html=Markup("<div class='muted'>no task</div>"),
-        heartbeat_badge_class="badge ok",
-        heartbeat_status_text="最近一次成功",
-        heartbeat_model="openrouter/sonnet",
-        heartbeat_enabled_text="开启",
-        heartbeat_running_text="运行中",
-        heartbeat_interval="600s",
-        heartbeat_checked_at="2026-04-13 10:10:00",
-        heartbeat_detail="最近一次 heartbeat 检测成功",
+    status_html = _render_status_page(
+        workspace=None,
+        runtime_snapshot=GatewayRuntimeStatusTracker().snapshot(
+            StarOfficeStatusTracker().snapshot()
+        ),
+        heartbeat_snapshot=_default_heartbeat_snapshot(),
+        language="zh",
         admin_enabled=True,
         webui_enabled=True,
     )

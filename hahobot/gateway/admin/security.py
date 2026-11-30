@@ -13,13 +13,12 @@ from aiohttp import web
 from markupsafe import Markup
 from yarl import URL
 
-from hahobot.config.loader import load_runtime_config
 from hahobot.gateway.admin.constants import (
-    _ADMIN_CONFIG_PATH_KEY,
     _ADMIN_COOKIE,
     _ADMIN_COOKIE_TTL_S,
     _LEGACY_ADMIN_COOKIE,
 )
+from hahobot.gateway.admin.request_config import _load_current_config
 
 _FORM_TTL_S = 15 * 60
 _LOGIN_CSRF_COOKIE = "hahobot_login_nonce"
@@ -27,9 +26,7 @@ _LOGIN_CSRF_COOKIE = "hahobot_login_nonce"
 
 def _admin_auth_key(request: web.Request) -> str:
     try:
-        return (
-            load_runtime_config(request.app[_ADMIN_CONFIG_PATH_KEY]).gateway.admin.auth_key or ""
-        ).strip()
+        return (_load_current_config(request).gateway.admin.auth_key or "").strip()
     except Exception:
         return ""
 

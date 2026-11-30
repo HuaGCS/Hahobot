@@ -3,9 +3,9 @@
 import asyncio
 import importlib.util
 import json
+import multiprocessing
 import os
 import re
-import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -18,6 +18,8 @@ from loguru import logger
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import BaseChannel
+from hahobot.channels.feishu_ws import receive_feishu_events
+from hahobot.channels.streaming import StreamBufferMixin, StreamKey, stream_buffer_key
 from hahobot.config.paths import get_media_dir
 from hahobot.config.schema import FeishuConfig, FeishuInstanceConfig
 
@@ -35,14 +37,12 @@ _STREAM_ELEMENT_ID = "streaming_md"
 
 
 @dataclass
-class _FeishuStreamBuf:
+class _FeishuStreamBuf(StreamBufferMixin):
     """Per-chat streaming accumulator using CardKit streaming API."""
 
-    text: str = ""
     card_id: str | None = None
     sequence: int = 0
     last_edit: float = 0.0
-    last_delivery_id: str | None = None
     final_update_done: bool = False
     final_close_done: bool = False
     fallback_sent_count: int = 0
@@ -284,11 +284,9 @@ class FeishuChannel(BaseChannel):
         super().__init__(config, bus)
         self.config: FeishuConfig | FeishuInstanceConfig = config
         self._client: Any = None
-        self._ws_client: Any = None
-        self._ws_thread: threading.Thread | None = None
+        self._ws_task: asyncio.Task | None = None
         self._processed_message_ids: OrderedDict[str, None] = OrderedDict()  # Ordered dedup cache
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._stream_bufs: dict[str, _FeishuStreamBuf] = {}
+        self._stream_bufs: dict[StreamKey, _FeishuStreamBuf] = {}
         self._bot_open_id: str | None = None
 
     @staticmethod
@@ -300,12 +298,6 @@ class FeishuChannel(BaseChannel):
         keep the event loop responsive during slow network operations.
         """
         return await asyncio.to_thread(func, *args, **kwargs)
-
-    @staticmethod
-    def _register_optional_event(builder: Any, method_name: str, handler: Any) -> Any:
-        """Register an event handler only when the SDK supports it."""
-        method = getattr(builder, method_name, None)
-        return method(handler) if callable(method) else builder
 
     async def start(self) -> None:
         """Start the Feishu bot with WebSocket long connection."""
@@ -319,96 +311,83 @@ class FeishuChannel(BaseChannel):
 
         import lark_oapi as lark
 
+        if self._running:
+            return
         self._running = True
-        self._loop = asyncio.get_running_loop()
+        self._ws_task = asyncio.current_task()
+        handlers: set[asyncio.Task] = set()
+        try:
+            self._client = (
+                lark.Client.builder()
+                .app_id(self.config.app_id)
+                .app_secret(self.config.app_secret)
+                .log_level(lark.LogLevel.INFO)
+                .build()
+            )
+            self._bot_open_id = await asyncio.to_thread(self._fetch_bot_open_id)
+            if not self._bot_open_id:
+                logger.warning("Could not fetch bot open_id; @mention matching may be inaccurate")
+            while self._running:
+                await self._receive_events(handlers)
+                logger.warning("Feishu WebSocket exited; restarting in five seconds")
+                await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            if self._running:
+                raise
+        finally:
+            for task in handlers:
+                task.cancel()
+            await asyncio.gather(*handlers, return_exceptions=True)
+            self._ws_task = None
+            self._running = False
 
-        # Create Lark client for sending messages
-        self._client = (
-            lark.Client.builder()
-            .app_id(self.config.app_id)
-            .app_secret(self.config.app_secret)
-            .log_level(lark.LogLevel.INFO)
-            .build()
+    async def _receive_events(self, handlers: set[asyncio.Task]) -> None:
+        # lark.ws.Client.start() owns a process-global loop and has no stop API.
+        # Spawn gives each account its own loop, including during SDK reconnects.
+        ctx = multiprocessing.get_context("spawn")
+        receiver, sender = ctx.Pipe(duplex=False)
+        process = ctx.Process(
+            target=receive_feishu_events,
+            args=(
+                sender,
+                self.config.app_id,
+                self.config.app_secret,
+                self.config.encrypt_key or "",
+                self.config.verification_token or "",
+            ),
+            daemon=True,
         )
-        builder = lark.EventDispatcherHandler.builder(
-            self.config.encrypt_key or "",
-            self.config.verification_token or "",
-        ).register_p2_im_message_receive_v1(self._on_message_sync)
-        builder = self._register_optional_event(
-            builder, "register_p2_im_message_reaction_created_v1", self._on_reaction_created
-        )
-        builder = self._register_optional_event(
-            builder, "register_p2_im_message_reaction_deleted_v1", self._on_reaction_deleted
-        )
-        builder = self._register_optional_event(
-            builder, "register_p2_im_message_message_read_v1", self._on_message_read
-        )
-        builder = self._register_optional_event(
-            builder,
-            "register_p2_im_chat_access_event_bot_p2p_chat_entered_v1",
-            self._on_bot_p2p_chat_entered,
-        )
-        event_handler = builder.build()
-
-        # Create WebSocket client for long connection
-        self._ws_client = lark.ws.Client(
-            self.config.app_id,
-            self.config.app_secret,
-            event_handler=event_handler,
-            log_level=lark.LogLevel.INFO,
-        )
-
-        # Start WebSocket client in a separate thread with reconnect loop.
-        # A dedicated event loop is created for this thread so that lark_oapi's
-        # module-level `loop = asyncio.get_event_loop()` picks up an idle loop
-        # instead of the already-running main asyncio loop, which would cause
-        # "This event loop is already running" errors.
-        def run_ws():
-            import lark_oapi.ws.client as _lark_ws_client
-
-            ws_loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(ws_loop)
-            # Patch the module-level loop used by lark's ws Client.start()
-            _lark_ws_client.loop = ws_loop
-            try:
-                while self._running:
-                    try:
-                        self._ws_client.start()
-                    except Exception as e:
-                        logger.warning("Feishu WebSocket error: {}", e)
-                    if self._running:
-                        time.sleep(5)
-            finally:
-                ws_loop.close()
-
-        self._ws_thread = threading.Thread(target=run_ws, daemon=True)
-        self._ws_thread.start()
-
-        # Fetch bot's own open_id for accurate @mention matching
-        self._bot_open_id = await asyncio.get_running_loop().run_in_executor(
-            None, self._fetch_bot_open_id
-        )
-        if self._bot_open_id:
-            logger.info("Feishu bot open_id: {}", self._bot_open_id)
-        else:
-            logger.warning("Could not fetch bot open_id; @mention matching may be inaccurate")
-
-        logger.info("Feishu bot started with WebSocket long connection")
-        logger.info("No public IP required - using WebSocket to receive events")
-
-        # Keep running until stopped
-        while self._running:
-            await asyncio.sleep(1)
+        try:
+            process.start()
+            sender.close()
+            while self._running:
+                try:
+                    payload = await asyncio.to_thread(receiver.recv_bytes)
+                except EOFError:
+                    break
+                event = P2ImMessageReceiveV1(json.loads(payload))
+                task = asyncio.create_task(self._on_message(event))
+                handlers.add(task)
+                task.add_done_callback(handlers.discard)
+        finally:
+            sender.close()
+            if process.pid is not None:
+                if process.is_alive():
+                    process.terminate()
+                await asyncio.to_thread(process.join, 5)
+                if process.is_alive():
+                    process.kill()
+                    await asyncio.to_thread(process.join)
+            receiver.close()
+            process.close()
 
     async def stop(self) -> None:
-        """
-        Stop the Feishu bot.
-
-        Notice: lark.ws.Client does not expose stop method， simply exiting the program will close the client.
-
-        Reference: https://github.com/larksuite/oapi-sdk-python/blob/v2_main/lark_oapi/ws/client.py#L86
-        """
-        self._running = False
+        task = self._ws_task
+        if self._running and task is not None:
+            self._running = False
+            task.cancel()
+        if task is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
         logger.info("Feishu bot stopped")
 
     def _fetch_bot_open_id(self) -> str | None:
@@ -1256,6 +1235,7 @@ class FeishuChannel(BaseChannel):
         if not self._client:
             raise RuntimeError("Feishu client is not initialized")
         meta = metadata or {}
+        key = stream_buffer_key(chat_id, meta)
         rid_type = "chat_id" if chat_id.startswith("oc_") else "open_id"
 
         # --- stream end: final update or fallback ---
@@ -1263,11 +1243,11 @@ class FeishuChannel(BaseChannel):
             if (message_id := meta.get("message_id")) and (reaction_id := meta.get("reaction_id")):
                 await self._remove_reaction(message_id, reaction_id)
 
-            buf = self._stream_bufs.get(chat_id)
+            buf = self._stream_bufs.get(key)
             if not buf:
                 return
             if not buf.text:
-                self._stream_bufs.pop(chat_id, None)
+                self._stream_bufs.pop(key, None)
                 return
             if buf.card_id:
                 if not buf.final_update_done:
@@ -1306,18 +1286,15 @@ class FeishuChannel(BaseChannel):
                     if not message_id:
                         raise RuntimeError("Feishu fallback streaming card was not delivered")
                     buf.fallback_sent_count += 1
-            self._stream_bufs.pop(chat_id, None)
+            self._stream_bufs.pop(key, None)
             return
 
         # --- accumulate delta ---
-        buf = self._stream_bufs.get(chat_id)
+        buf = self._stream_bufs.get(key)
         if buf is None:
             buf = _FeishuStreamBuf()
-            self._stream_bufs[chat_id] = buf
-        delivery_id = meta.get("_delivery_id")
-        if delivery_id is None or delivery_id != buf.last_delivery_id:
-            buf.text += delta
-            buf.last_delivery_id = delivery_id
+            self._stream_bufs[key] = buf
+        buf.append_delta(delta, meta.get("_delivery_id"))
         if not buf.text.strip():
             return
 
@@ -1449,14 +1426,6 @@ class FeishuChannel(BaseChannel):
             logger.error("Error sending Feishu message: {}", e)
             raise
 
-    def _on_message_sync(self, data: Any) -> None:
-        """
-        Sync handler for incoming messages (called from WebSocket thread).
-        Schedules async handling in the main event loop.
-        """
-        if self._loop and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._on_message(data), self._loop)
-
     async def _on_message(self, data: P2ImMessageReceiveV1) -> None:
         """Handle incoming message from Feishu."""
         try:
@@ -1583,19 +1552,6 @@ class FeishuChannel(BaseChannel):
 
         except Exception as e:
             logger.error("Error processing Feishu message: {}", e)
-
-    def _on_reaction_created(self, data: Any) -> None:
-        """Ignore reaction events so they do not generate SDK noise."""
-
-    def _on_reaction_deleted(self, data: Any) -> None:
-        """Ignore reaction deleted events so they do not generate SDK noise."""
-
-    def _on_message_read(self, data: Any) -> None:
-        """Ignore read events so they do not generate SDK noise."""
-
-    def _on_bot_p2p_chat_entered(self, data: Any) -> None:
-        """Ignore p2p-enter events when a user opens a bot chat."""
-        logger.debug("Bot entered p2p chat (user opened chat window)")
 
     @staticmethod
     def _format_tool_hint_lines(tool_hint: str) -> str:

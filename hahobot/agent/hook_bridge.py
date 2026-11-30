@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
-import subprocess
+import signal
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -120,7 +122,7 @@ class ExternalHookBridge(AgentHook):
         fail_open: bool = True,
     ) -> None:
         super().__init__(reraise=True)
-        self._command, self._shell = self._normalize_command(command)
+        self._command = self._normalize_command(command)
         self._cwd = str(Path(cwd).expanduser().resolve()) if cwd is not None else None
         self._env = {str(key): str(value) for key, value in (env or {}).items()}
         self._events = self._normalize_events(events)
@@ -128,17 +130,17 @@ class ExternalHookBridge(AgentHook):
         self._fail_open = fail_open
 
     @staticmethod
-    def _normalize_command(command: str | Sequence[str]) -> tuple[str | tuple[str, ...], bool]:
+    def _normalize_command(command: str | Sequence[str]) -> str | tuple[str, ...]:
         if isinstance(command, str):
             normalized = command.strip()
             if not normalized:
                 raise ValueError("External hook command cannot be empty.")
-            return normalized, True
+            return normalized
 
         normalized = tuple(str(part) for part in command if str(part))
         if not normalized:
             raise ValueError("External hook command cannot be empty.")
-        return normalized, False
+        return normalized
 
     @staticmethod
     def _normalize_events(events: Iterable[str] | None) -> frozenset[str]:
@@ -208,22 +210,20 @@ class ExternalHookBridge(AgentHook):
         payload = self._payload(event, context, **extra)
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
-            completed = self._run_subprocess(event, context, encoded)
-        except subprocess.TimeoutExpired as exc:
+            returncode, stdout, stderr = await self._run_subprocess(event, context, encoded)
+        except TimeoutError as exc:
             raise ExternalHookBridgeError(
                 f"External hook timed out after {self._timeout_s:g}s."
             ) from exc
         except OSError as exc:
             raise ExternalHookBridgeError(f"External hook failed to start: {exc}") from exc
 
-        stdout = completed.stdout or b""
-        stderr = completed.stderr or b""
         stdout_text = stdout.decode("utf-8", errors="replace").strip()
         stderr_text = stderr.decode("utf-8", errors="replace").strip()
-        if completed.returncode == 2:
+        if returncode == 2:
             return {"continue": False, "message": stdout_text or stderr_text}, stderr_text
-        if completed.returncode != 0:
-            detail = stderr_text or stdout_text or f"exit code {completed.returncode}"
+        if returncode != 0:
+            detail = stderr_text or stdout_text or f"exit code {returncode}"
             raise ExternalHookBridgeError(f"External hook failed with {detail}")
         if not stdout_text:
             return None, stderr_text
@@ -237,12 +237,12 @@ class ExternalHookBridge(AgentHook):
             raise ExternalHookBridgeError("External hook stdout JSON must be an object.")
         return result, stderr_text
 
-    def _run_subprocess(
+    async def _run_subprocess(
         self,
         event: str,
         context: AgentHookContext,
         encoded: bytes,
-    ) -> subprocess.CompletedProcess[bytes]:
+    ) -> tuple[int, bytes, bytes]:
         env = os.environ.copy()
         env.update(self._env)
         env["HAHOBOT_HOOK_PROTOCOL"] = "1"
@@ -254,16 +254,32 @@ class ExternalHookBridge(AgentHook):
         if context.model:
             env["HAHOBOT_HOOK_MODEL"] = str(context.model)
 
-        return subprocess.run(
-            self._command,
-            input=encoded,
-            capture_output=True,
-            cwd=self._cwd,
-            env=env,
-            shell=self._shell,
-            timeout=self._timeout_s,
-            check=False,
-        )
+        options = {
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "cwd": self._cwd,
+            "env": env,
+            "start_new_session": os.name == "posix",
+        }
+        if isinstance(self._command, str):
+            proc = await asyncio.create_subprocess_shell(self._command, **options)
+        else:
+            proc = await asyncio.create_subprocess_exec(*self._command, **options)
+
+        io = asyncio.create_task(proc.communicate(encoded))
+        try:
+            stdout, stderr = await asyncio.wait_for(asyncio.shield(io), self._timeout_s)
+        except (TimeoutError, asyncio.CancelledError):
+            # A shell hook's descendants may still hold our pipes after the shell exits.
+            with suppress(ProcessLookupError):
+                if os.name == "posix":
+                    os.killpg(proc.pid, signal.SIGKILL)
+                elif proc.returncode is None:
+                    proc.kill()
+            await io
+            raise
+        return await proc.wait(), stdout, stderr
 
     @staticmethod
     def _block_message(result: dict[str, Any] | None, stderr_text: str) -> str | None:

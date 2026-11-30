@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -49,15 +50,20 @@ class WeixinAdminLoginSession:
     bot_id: str = ""
     user_id: str = ""
     error: str = ""
+    poll_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
 
 def _weixin_login_sessions(request: web.Request) -> dict[str, WeixinAdminLoginSession]:
-    raw = request.app[_ADMIN_WEIXIN_LOGIN_SESSIONS_KEY]
-    if isinstance(raw, dict):
-        return raw
-    sessions: dict[str, WeixinAdminLoginSession] = {}
-    request.app[_ADMIN_WEIXIN_LOGIN_SESSIONS_KEY] = sessions
-    return sessions
+    return request.app[_ADMIN_WEIXIN_LOGIN_SESSIONS_KEY]
+
+
+def _live_weixin_login_session(
+    request: web.Request, session_id: str
+) -> WeixinAdminLoginSession | None:
+    session = _weixin_login_sessions(request).get(session_id)
+    if session is not None and session.updated_at >= time.time() - _WEIXIN_ADMIN_SESSION_TTL_S:
+        return session
+    return None
 
 
 def _prune_weixin_login_sessions(request: web.Request) -> None:
@@ -186,6 +192,8 @@ async def _advance_weixin_login_session(
                 auth=False,
             )
         except Exception as exc:
+            if _live_weixin_login_session(request, session.session_id) is not session:
+                return session
             if channel._is_retryable_qr_poll_error(exc):
                 session.updated_at = time.time()
                 return session
@@ -194,6 +202,9 @@ async def _advance_weixin_login_session(
             session.updated_at = time.time()
             return session
 
+        # Cancellation or expiry during the remote poll must win over a late token.
+        if _live_weixin_login_session(request, session.session_id) is not session:
+            return session
         if not isinstance(status_data, dict):
             session.updated_at = time.time()
             return session
@@ -234,6 +245,8 @@ async def _advance_weixin_login_session(
                 session.error = _t(request, "admin_weixin_error_expired_too_many")
                 return session
             qrcode_id, scan_url = await channel._fetch_qr_code()
+            if _live_weixin_login_session(request, session.session_id) is not session:
+                return session
             session.qrcode_id = qrcode_id
             session.scan_url = scan_url
             session.qr_image_data_url = _weixin_qr_image_data_url(scan_url)
@@ -364,13 +377,12 @@ def _render_weixin_page(
         context_tokens=saved_state["context_tokens"],
         session_card_html=_markup(session_card),
         pending_session_id=pending_session_id,
+        poll_label=_t(request, "admin_weixin_poll"),
     )
 
 
 async def _admin_weixin_page(request: web.Request) -> web.Response:
     _require_admin_auth(request)
-    _prune_weixin_login_sessions(request)
-    sessions = _weixin_login_sessions(request)
     session = None
     flash = None
     error = None
@@ -378,17 +390,29 @@ async def _admin_weixin_page(request: web.Request) -> web.Response:
     if request.query.get("cancelled") == "1":
         flash = _t(request, "admin_weixin_cancelled_flash")
     if session_id:
-        session = sessions.get(session_id)
+        session = _live_weixin_login_session(request, session_id)
         if session is None:
             error = _t(request, "admin_weixin_missing_session")
-        else:
-            session = await _advance_weixin_login_session(request, session)
-            sessions[session_id] = session
-            if session.status == "confirmed":
-                flash = _t(request, "admin_weixin_confirmed_flash")
-            elif session.status == "error" and session.error:
-                error = _t(request, "admin_weixin_status_error_detail", error=session.error)
+        elif session.status == "confirmed":
+            flash = _t(request, "admin_weixin_confirmed_flash")
+        elif session.status == "error" and session.error:
+            error = _t(request, "admin_weixin_status_error_detail", error=session.error)
     return _render_weixin_page(request, session=session, flash=flash, error=error)
+
+
+async def _admin_weixin_poll(request: web.Request) -> web.Response:
+    _require_admin_auth(request)
+    _prune_weixin_login_sessions(request)
+    session_id = str((await request.post()).get("session", "")).strip()
+    session = _live_weixin_login_session(request, session_id)
+    if session is not None:
+        async with session.poll_lock:
+            if (
+                _live_weixin_login_session(request, session_id) is session
+                and session.status == "pending"
+            ):
+                await _advance_weixin_login_session(request, session)
+    raise _redirect(request, f"/admin/weixin?session={quote(session_id, safe='')}")
 
 
 async def _admin_weixin_start(request: web.Request) -> web.Response:

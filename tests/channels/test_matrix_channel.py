@@ -30,6 +30,9 @@ class _DummyTask:
     def __init__(self) -> None:
         self.cancelled = False
 
+    def done(self) -> bool:
+        return False
+
     def cancel(self) -> None:
         self.cancelled = True
 
@@ -198,17 +201,12 @@ async def test_start_skips_load_store_when_device_id_missing(monkeypatch, tmp_pa
         clients.append(client)
         return client
 
-    def _fake_create_task(coro):
-        coro.close()
-        return _DummyTask()
-
     monkeypatch.setattr("hahobot.channels.matrix.get_data_dir", lambda: tmp_path)
     monkeypatch.setattr(
         "hahobot.channels.matrix.AsyncClientConfig",
         lambda **kwargs: SimpleNamespace(**kwargs),
     )
     monkeypatch.setattr("hahobot.channels.matrix.AsyncClient", _fake_client)
-    monkeypatch.setattr("hahobot.channels.matrix.asyncio.create_task", _fake_create_task)
 
     channel = MatrixChannel(_make_config(device_id=""), MessageBus())
     await channel.start()
@@ -248,17 +246,12 @@ async def test_start_disables_e2ee_when_configured(monkeypatch, tmp_path) -> Non
         clients.append(client)
         return client
 
-    def _fake_create_task(coro):
-        coro.close()
-        return _DummyTask()
-
     monkeypatch.setattr("hahobot.channels.matrix.get_data_dir", lambda: tmp_path)
     monkeypatch.setattr(
         "hahobot.channels.matrix.AsyncClientConfig",
         lambda **kwargs: SimpleNamespace(**kwargs),
     )
     monkeypatch.setattr("hahobot.channels.matrix.AsyncClient", _fake_client)
-    monkeypatch.setattr("hahobot.channels.matrix.asyncio.create_task", _fake_create_task)
 
     channel = MatrixChannel(_make_config(device_id="", e2ee_enabled=False), MessageBus())
     await channel.start()
@@ -1549,8 +1542,8 @@ async def test_send_delta_creates_stream_buffer_and_sends_initial_message() -> N
 
     await channel.send_delta("!room:matrix.org", "Hello")
 
-    assert "!room:matrix.org" in channel._stream_bufs
-    buf = channel._stream_bufs["!room:matrix.org"]
+    assert ("!room:matrix.org", None, None) in channel._stream_bufs
+    buf = channel._stream_bufs[("!room:matrix.org", None, None)]
     assert buf.text == "Hello"
     assert buf.event_id == "$8E2XVyINbEhcuAxvxd1d9JhQosNPzkVoU8TrbCAvyHo"
     assert len(client.room_send_calls) == 1
@@ -1585,7 +1578,7 @@ async def test_send_delta_appends_without_sending_before_edit_interval(monkeypat
     await channel.send_delta("!room:matrix.org", " world")
     assert len(client.room_send_calls) == 1
 
-    buf = channel._stream_bufs["!room:matrix.org"]
+    buf = channel._stream_bufs[("!room:matrix.org", None, None)]
     assert buf.text == "Hello world"
     assert buf.event_id == "$8E2XVyINbEhcuAxvxd1d9JhQosNPzkVoU8TrbCAvyHo"
 
@@ -1627,7 +1620,7 @@ async def test_send_delta_stream_end_replaces_existing_message() -> None:
     client = _FakeAsyncClient("", "", "", None)
     channel.client = client
 
-    channel._stream_bufs["!room:matrix.org"] = matrix_module._StreamBuf(
+    channel._stream_bufs[("!room:matrix.org", None, None)] = matrix_module._StreamBuf(
         text="Final text",
         event_id="event-1",
         last_edit=100.0,
@@ -1635,7 +1628,7 @@ async def test_send_delta_stream_end_replaces_existing_message() -> None:
 
     await channel.send_delta("!room:matrix.org", "", {"_stream_end": True})
 
-    assert "!room:matrix.org" not in channel._stream_bufs
+    assert ("!room:matrix.org", None, None) not in channel._stream_bufs
     assert client.typing_calls[-1] == ("!room:matrix.org", False, TYPING_NOTICE_TIMEOUT_MS)
     assert len(client.room_send_calls) == 1
     assert client.room_send_calls[0]["content"]["body"] == "Final text"
@@ -1650,11 +1643,13 @@ async def test_send_delta_stream_end_sends_initial_message_without_event_id() ->
     channel = MatrixChannel(_make_config(), MessageBus())
     client = _FakeAsyncClient("", "", "", None)
     channel.client = client
-    channel._stream_bufs["!room:matrix.org"] = matrix_module._StreamBuf(text="Final text")
+    channel._stream_bufs[("!room:matrix.org", None, None)] = matrix_module._StreamBuf(
+        text="Final text"
+    )
 
     await channel.send_delta("!room:matrix.org", "", {"_stream_end": True})
 
-    assert "!room:matrix.org" not in channel._stream_bufs
+    assert ("!room:matrix.org", None, None) not in channel._stream_bufs
     assert len(client.room_send_calls) == 1
     assert client.room_send_calls[0]["content"]["body"] == "Final text"
     assert "m.relates_to" not in client.room_send_calls[0]["content"]
@@ -1665,7 +1660,7 @@ async def test_send_delta_stream_end_failure_keeps_buffer_for_retry() -> None:
     channel = MatrixChannel(_make_config(), MessageBus())
     client = _FakeAsyncClient("", "", "", None)
     channel.client = client
-    channel._stream_bufs["!room:matrix.org"] = matrix_module._StreamBuf(
+    channel._stream_bufs[("!room:matrix.org", None, None)] = matrix_module._StreamBuf(
         text="Final text",
         event_id="event-1",
     )
@@ -1674,12 +1669,12 @@ async def test_send_delta_stream_end_failure_keeps_buffer_for_retry() -> None:
     with pytest.raises(RuntimeError, match="send failed"):
         await channel.send_delta("!room:matrix.org", "", {"_stream_end": True})
 
-    assert "!room:matrix.org" in channel._stream_bufs
+    assert ("!room:matrix.org", None, None) in channel._stream_bufs
 
     client.raise_on_send = False
     await channel.send_delta("!room:matrix.org", "", {"_stream_end": True})
 
-    assert "!room:matrix.org" not in channel._stream_bufs
+    assert ("!room:matrix.org", None, None) not in channel._stream_bufs
     assert len(client.room_send_calls) == 2
 
 
@@ -1778,8 +1773,8 @@ async def test_send_delta_on_error_stops_typing(monkeypatch) -> None:
     with pytest.raises(RuntimeError, match="send failed"):
         await channel.send_delta("!room:matrix.org", "Hello", metadata)
 
-    assert "!room:matrix.org" in channel._stream_bufs
-    assert channel._stream_bufs["!room:matrix.org"].text == "Hello"
+    assert ("!room:matrix.org", None, None) in channel._stream_bufs
+    assert channel._stream_bufs[("!room:matrix.org", None, None)].text == "Hello"
     assert len(client.room_send_calls) == 1
 
     assert len(client.typing_calls) == 1
@@ -1787,7 +1782,7 @@ async def test_send_delta_on_error_stops_typing(monkeypatch) -> None:
     client.raise_on_send = False
     await channel.send_delta("!room:matrix.org", "Hello", metadata)
 
-    assert channel._stream_bufs["!room:matrix.org"].text == "Hello"
+    assert channel._stream_bufs[("!room:matrix.org", None, None)].text == "Hello"
     assert len(client.room_send_calls) == 2
 
 
@@ -1802,8 +1797,8 @@ async def test_send_delta_ignores_whitespace_only_delta(monkeypatch) -> None:
 
     await channel.send_delta("!room:matrix.org", "   ")
 
-    assert "!room:matrix.org" in channel._stream_bufs
-    assert channel._stream_bufs["!room:matrix.org"].text == "   "
+    assert ("!room:matrix.org", None, None) in channel._stream_bufs
+    assert channel._stream_bufs[("!room:matrix.org", None, None)].text == "   "
     assert client.room_send_calls == []
 
 
@@ -1822,3 +1817,44 @@ def test_session_save_replaces_state_with_owner_only_access(tmp_path) -> None:
     if os.name == "posix":
         assert current.st_ino != previous.st_ino
         assert current.st_mode & 0o777 == 0o600
+
+
+@pytest.mark.asyncio
+async def test_start_owns_sync_until_stopped(monkeypatch, tmp_path):
+    channel = MatrixChannel(_make_config(device_id="DEVICE"), MessageBus())
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    client = _FakeAsyncClient("", "", "", None)
+    client.stop_sync_forever = stopped.set
+    monkeypatch.setattr(matrix_module, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(matrix_module, "get_data_dir", lambda: tmp_path)
+
+    async def sync_forever(**kwargs):
+        started.set()
+        await stopped.wait()
+
+    client.sync_forever = sync_forever
+    owner = asyncio.create_task(channel.start())
+    await asyncio.wait_for(started.wait(), 1)
+    assert not owner.done()
+    await channel.stop()
+    await asyncio.wait_for(owner, 1)
+    assert channel.client is None
+    assert not channel.is_running
+
+
+@pytest.mark.asyncio
+async def test_room_threads_without_stream_ids_finalize_separately():
+    channel = MatrixChannel(_make_config(), MessageBus())
+    client = _FakeAsyncClient("", "", "", None)
+    channel.client = client
+    for thread in ("one", "two"):
+        client.room_send_response.event_id = thread + "-response"
+        await channel.send_delta("room", thread, {"thread_root_event_id": thread})
+    for thread in ("one", "two"):
+        await channel.send_delta("room", "!", {"thread_root_event_id": thread})
+        await channel.send_delta("room", "", {"_stream_end": True, "thread_root_event_id": thread})
+        content = client.room_send_calls[-1]["content"]
+        assert content["body"] == thread + "!"
+        assert content["m.relates_to"]["event_id"] == thread + "-response"
+    assert not channel._stream_bufs

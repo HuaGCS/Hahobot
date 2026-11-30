@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import sys
@@ -314,11 +315,60 @@ async def test_gateway_status_route_renders_html_status_page_for_browser_request
     assert 'href="/app/settings"' in response.text
     assert 'href="/status"' in response.text
 
+    english = await _call_route(
+        app, "GET", "/status?format=html&lang=en", cookies={"hahobot_admin_lang": "zh"}
+    )
+    assert '<html lang="en">' in english.text
+    assert "Uptime" in english.text
+    assert "Last check succeeded" in english.text
+    assert "Current step: Final response delivered" in english.text
+    assert "With metadata: 1" in english.text
+    assert "最近一次成功" not in english.text
+    assert english.cookies["hahobot_admin_lang"].value == "en"
+    remembered = await _call_route(
+        app, "GET", "/status?format=html", cookies={"hahobot_admin_lang": "en"}
+    )
+    assert '<html lang="en">' in remembered.text
+
     moved_workspace = tmp_path / "new-workspace"
     admin_mod.update_admin_runtime_workspace(app, moved_workspace)
     updated_page = await _call_route(app, "GET", "/status?format=html")
     assert str(moved_workspace) in updated_page.text
     assert str(workspace) not in updated_page.text
+
+
+@pytest.mark.asyncio
+async def test_admin_request_shares_one_config_snapshot_and_picks_up_key_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hahobot.gateway.admin.request_config import _load_current_config
+    from hahobot.gateway.admin.security import _build_session_cookie
+
+    path = tmp_path / "config.json"
+    config = Config()
+    config.gateway.admin.enabled = True
+    config.gateway.admin.auth_key = "original"
+    save_config(config, path)
+    app = create_http_app(config_path=path, workspace=tmp_path / "workspace")
+    loader = MagicMock(wraps=load_runtime_config)
+    monkeypatch.setattr("hahobot.gateway.admin.request_config.load_runtime_config", loader)
+    cookies = {"hahobot_admin_session": _build_session_cookie("original")}
+
+    page = await _call_route(app, "GET", "/admin", cookies=cookies)
+    assert page.status == 200
+    loader.assert_called_once_with(path)
+    config.gateway.admin.auth_key = "rotated"
+    save_config(config, path)
+    denied = await _call_route(app, "GET", "/admin", cookies=cookies)
+    assert denied.status == 302
+    assert loader.call_count == 2
+
+    # A save followed by an inline reload-error page shares the same request.
+    # Its form and auth checks must see the newly written configuration.
+    request = make_mocked_request("POST", "/admin/config", app=app)
+    assert _load_current_config(request).gateway.admin.auth_key == "rotated"
+    admin_mod.base._save_raw_config_data(request, {"gateway": {"admin": {"authKey": "new"}}})
+    assert _load_current_config(request).gateway.admin.auth_key == "new"
 
 
 @pytest.mark.asyncio
@@ -1794,6 +1844,27 @@ async def test_gateway_admin_weixin_login_page_handles_confirm_and_cancel(
     )
     cookie = login.cookies["hahobot_admin_session"].value
 
+    pending = await _call_route(
+        app,
+        "GET",
+        "/admin/weixin?session=weixin-session",
+        cookies={"hahobot_admin_session": cookie, "hahobot_admin_lang": "en"},
+    )
+    assert pending.status == 200
+    assert "Waiting for scan" in pending.text
+    assert 'action="/admin/weixin/poll" method="post"' in pending.text
+    assert "Check scan status" in pending.text
+
+    polled = await _call_route(
+        app,
+        "POST",
+        "/admin/weixin/poll",
+        cookies={"hahobot_admin_session": cookie, "hahobot_admin_lang": "en"},
+        data={"session": "weixin-session"},
+    )
+    assert polled.status == 302
+    assert polled.headers["Location"] == "/admin/weixin?session=weixin-session"
+
     page = await _call_route(
         app,
         "GET",
@@ -1815,6 +1886,54 @@ async def test_gateway_admin_weixin_login_page_handles_confirm_and_cancel(
     assert cancel_resp.status == 302
     assert cancel_resp.headers["Location"] == "/admin/weixin?cancelled=1"
     assert app[admin_mod._ADMIN_WEIXIN_LOGIN_SESSIONS_KEY] == {}
+
+
+@pytest.mark.parametrize("end_session", ["cancel", "expire", "prune"])
+async def test_weixin_poll_discards_confirmation_after_session_ends(
+    tmp_path, monkeypatch, end_session
+):
+    from hahobot.gateway.admin.security import _build_session_cookie
+
+    config_path = tmp_path / "config.json"
+    config = Config()
+    config.gateway.admin.enabled = True
+    config.gateway.admin.auth_key = "test-key"
+    config.channels.weixin.state_dir = str(tmp_path / "weixin")
+    save_config(config, config_path)
+    app = create_http_app(config_path=config_path, workspace=tmp_path / "workspace")
+    session = admin_mod.WeixinAdminLoginSession(
+        "session", "qr", "weixin://qr", None, "https://example.com", time.time(), time.time()
+    )
+    sessions = app[admin_mod._ADMIN_WEIXIN_LOGIN_SESSIONS_KEY]
+    sessions["session"] = session
+    cookies = {"hahobot_admin_session": _build_session_cookie("test-key")}
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def confirm(_channel, **_kwargs):
+        started.set()
+        await release.wait()
+        return {"status": "confirmed", "bot_token": "fake-token"}
+
+    monkeypatch.setattr("hahobot.channels.weixin.WeixinChannel._api_get_with_base", confirm)
+    poll = asyncio.create_task(
+        _call_route(app, "POST", "/admin/weixin/poll", cookies=cookies, data={"session": "session"})
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    if end_session == "cancel":
+        await _call_route(
+            app, "POST", "/admin/weixin/cancel", cookies=cookies, data={"session": "session"}
+        )
+    else:
+        session.updated_at = 0
+        if end_session == "prune":
+            await _call_route(
+                app, "POST", "/admin/weixin/poll", cookies=cookies, data={"session": "other"}
+            )
+    release.set()
+    await asyncio.wait_for(poll, timeout=2)
+    assert session.status == "pending"
+    assert ("session" in sessions) == (end_session == "expire")
+    assert not (tmp_path / "weixin" / "account.json").exists()
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
 
 from hahobot.bus.events import OutboundMessage
+from hahobot.channels.base import NonRetriableSendError
 from hahobot.channels.websocket import (
     WebSocketChannel,
     WebSocketConfig,
@@ -197,7 +198,7 @@ async def test_send_removes_connection_on_connection_closed() -> None:
     mock_ws.send.side_effect = ConnectionClosed(Close(1006, ""), Close(1006, ""), True)
     channel._connections["chat-1"] = mock_ws
 
-    with pytest.raises(ConnectionClosed):
+    with pytest.raises(NonRetriableSendError, match="connection gone"):
         await channel.send(OutboundMessage(channel="websocket", chat_id="chat-1", content="hello"))
 
     assert "chat-1" not in channel._connections
@@ -207,7 +208,7 @@ async def test_send_removes_connection_on_connection_closed() -> None:
 async def test_send_raises_when_target_connection_is_missing() -> None:
     channel = WebSocketChannel({"enabled": True, "allowFrom": ["*"]}, MagicMock())
 
-    with pytest.raises(RuntimeError, match="no active connection"):
+    with pytest.raises(NonRetriableSendError, match="no active connection"):
         await channel.send(OutboundMessage(channel="websocket", chat_id="missing", content="hello"))
 
 
@@ -215,7 +216,7 @@ async def test_send_raises_when_target_connection_is_missing() -> None:
 async def test_send_delta_raises_when_target_connection_is_missing() -> None:
     channel = WebSocketChannel({"enabled": True, "allowFrom": ["*"]}, MagicMock())
 
-    with pytest.raises(RuntimeError, match="no active connection"):
+    with pytest.raises(NonRetriableSendError, match="no active connection"):
         await channel.send_delta("missing", "part", {"_stream_delta": True})
 
 
@@ -226,7 +227,7 @@ async def test_send_delta_removes_connection_and_raises_on_connection_closed() -
     mock_ws.send.side_effect = ConnectionClosed(Close(1006, ""), Close(1006, ""), True)
     channel._connections["chat-1"] = mock_ws
 
-    with pytest.raises(ConnectionClosed):
+    with pytest.raises(NonRetriableSendError, match="connection gone"):
         await channel.send_delta("chat-1", "part", {"_stream_delta": True})
 
     assert "chat-1" not in channel._connections

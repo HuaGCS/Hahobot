@@ -95,21 +95,30 @@ class XiaoyiChannel(BaseChannel):
             self._running = False
             return
         logger.info("Xiaoyi channel started (dual-channel client mode)")
+        try:
+            await asyncio.gather(*self._connect_tasks.values())
+        except asyncio.CancelledError:
+            if self._running:
+                raise
+        finally:
+            if self._running:
+                await self.stop()
 
     async def stop(self) -> None:
         self._running = False
-        for url_key in list(self._heartbeat_tasks):
-            task = self._heartbeat_tasks.pop(url_key, None)
-            if task and not task.done():
-                task.cancel()
-        for url_key in list(self._connect_tasks):
-            task = self._connect_tasks.pop(url_key, None)
-            if task and not task.done():
-                task.cancel()
-        for session_id in list(self._session_heartbeat_tasks):
-            task = self._session_heartbeat_tasks.pop(session_id, None)
-            if task and not task.done():
-                task.cancel()
+        tasks = [
+            *self._connect_tasks.values(),
+            *self._heartbeat_tasks.values(),
+            *self._session_heartbeat_tasks.values(),
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._connect_tasks.clear()
+        self._heartbeat_tasks.clear()
+        self._session_heartbeat_tasks.clear()
+        self._session_task_map.clear()
         for url_key, ws in list(self._ws_connections.items()):
             if ws is not None:
                 try:
@@ -181,7 +190,8 @@ class XiaoyiChannel(BaseChannel):
                     hb.cancel()
                 self._ws_connections.pop(url_key, None)
                 logger.info("Xiaoyi connection closed ({}): {}", url_key, url)
-                await asyncio.sleep(_RECONNECT_CLOSE_DELAY_S)
+                if self._running:
+                    await asyncio.sleep(_RECONNECT_CLOSE_DELAY_S)
 
     async def _send_init_message(self, url_key: str) -> None:
         ws = self._ws_connections.get(url_key)

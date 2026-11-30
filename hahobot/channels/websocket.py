@@ -24,7 +24,7 @@ from websockets.http11 import Response
 
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
-from hahobot.channels.base import BaseChannel
+from hahobot.channels.base import BaseChannel, NonRetriableSendError
 from hahobot.config.schema import Base
 
 
@@ -378,22 +378,19 @@ class WebSocketChannel(BaseChannel):
     async def _safe_send(self, chat_id: str, raw: str, *, label: str = "") -> None:
         connection = self._connections.get(chat_id)
         if connection is None:
-            raise RuntimeError(f"websocket{label}no active connection for chat_id={chat_id}")
+            raise NonRetriableSendError(
+                f"websocket{label}no active connection for chat_id={chat_id}"
+            )
         try:
             await connection.send(raw)
-        except ConnectionClosed:
+        except ConnectionClosed as exc:
             self._connections.pop(chat_id, None)
-            logger.warning("websocket{}connection gone for chat_id={}", label, chat_id)
-            raise
+            raise NonRetriableSendError(f"websocket connection gone for chat_id={chat_id}") from exc
         except Exception as e:
             logger.error("websocket{}send failed: {}", label, e)
             raise
 
     async def send(self, msg: OutboundMessage) -> None:
-        connection = self._connections.get(msg.chat_id)
-        if connection is None:
-            logger.warning("websocket: no active connection for chat_id={}", msg.chat_id)
-            raise RuntimeError(f"websocket: no active connection for chat_id={msg.chat_id}")
         payload: dict[str, Any] = {
             "event": "message",
             "text": msg.content,
@@ -411,8 +408,6 @@ class WebSocketChannel(BaseChannel):
         delta: str,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        if self._connections.get(chat_id) is None:
-            raise RuntimeError(f"websocket stream: no active connection for chat_id={chat_id}")
         meta = metadata or {}
         if meta.get("_stream_end"):
             body: dict[str, Any] = {"event": "stream_end"}

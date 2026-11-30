@@ -72,13 +72,12 @@ class DispatchRuntimeManager:
         logger.info("Agent loop started")
 
         while self.loop._running:
+            self.loop.auto_compact.schedule_scan_if_due(
+                self.loop._schedule_background, self.active_session_keys
+            )
             try:
                 msg = await asyncio.wait_for(self.loop.bus.consume_inbound(), timeout=1.0)
             except TimeoutError:
-                self.loop.auto_compact.check_expired(
-                    self.loop._schedule_background,
-                    active_session_keys=self.active_session_keys(),
-                )
                 continue
             except asyncio.CancelledError:
                 if not self.loop._running or asyncio.current_task().cancelling():

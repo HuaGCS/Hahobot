@@ -158,7 +158,7 @@ class TestDeltaCoalescing:
                 channel="mock",
                 chat_id="chat1",
                 content="Hello",
-                metadata={"_stream_delta": True},
+                metadata={"_stream_delta": True, "_stream_id": "stream-1"},
             )
         )
         await bus.publish_outbound(
@@ -382,3 +382,78 @@ class TestDispatchOutboundWithCoalescing:
         # Should have pending regular message
         assert len(pending) == 1
         assert pending[0].content == "Final"
+
+
+async def test_dispatch_keeps_working_during_another_instances_retry(manager, bus, monkeypatch):
+    slow = manager.channels["mock"]
+    fast = manager.channels["mock/other"] = MockChannel({}, bus)
+    sleeping = asyncio.Event()
+    cancelled = asyncio.Event()
+    fast_delivered = asyncio.Event()
+    release = asyncio.Event()
+    slow._send_mock.side_effect = RuntimeError("offline")
+    fast._send_mock.side_effect = lambda msg: fast_delivered.set()
+
+    async def hold_backoff(delay):
+        sleeping.set()
+        try:
+            await release.wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr("hahobot.channels.manager.asyncio.sleep", hold_backoff)
+    manager._dispatch_task = asyncio.create_task(manager._dispatch_outbound())
+    try:
+        await bus.publish_outbound(OutboundMessage("mock", "c", "first"))
+        await asyncio.wait_for(sleeping.wait(), 1)
+        await bus.publish_outbound(OutboundMessage("mock", "c", "second"))
+        await bus.publish_outbound(OutboundMessage("mock/other", "c", "other"))
+        await asyncio.wait_for(fast_delivered.wait(), 1)
+        assert slow._send_mock.await_count == 1
+    finally:
+        await manager.stop_all()
+    assert cancelled.is_set()
+
+    resumed = asyncio.Event()
+    slow._send_mock.side_effect = lambda msg: resumed.set()
+    manager._dispatch_task = asyncio.create_task(manager._dispatch_outbound())
+    try:
+        await asyncio.wait_for(resumed.wait(), 1)
+        assert slow._send_mock.await_args.args[0].content == "second"
+    finally:
+        await manager.stop_all()
+
+
+async def test_interleaved_streams_keep_fifo_and_payloads(manager, bus):
+    a = {"_stream_delta": True, "_stream_id": "a", "thread_id": "1"}
+    b = {**a, "_stream_id": "b"}
+    first = OutboundMessage(
+        "mock", "c", "one", reply_to="m", media=["pic"], metadata=a, buttons=[["ok"]]
+    )
+    await bus.publish_outbound(OutboundMessage("mock", "c", "two", reply_to="m", metadata=a))
+    other = OutboundMessage("mock", "c", "three", metadata=b)
+    await bus.publish_outbound(other)
+    await bus.publish_outbound(OutboundMessage("mock", "c", "four", metadata=a))
+    merged, boundary = manager._coalesce_stream_deltas(first)
+    assert merged.content == "onetwo"
+    assert merged.reply_to == "m"
+    assert merged.media == ["pic"]
+    assert merged.buttons == [["ok"]]
+    assert boundary == [other]
+    assert (await bus.consume_outbound()).content == "four"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"media": ["attachment"]},
+        {"buttons": [["ok"]]},
+        {"reply_to": "m"},
+        {"metadata": {"_stream_delta": True, "thread_id": "other"}},
+    ],
+)
+async def test_distinct_delta_payloads_form_fifo_boundary(manager, bus, fields):
+    first = OutboundMessage("mock", "c", "first", metadata={"_stream_delta": True})
+    next_msg = OutboundMessage("mock", "c", "second", **{"metadata": first.metadata, **fields})
+    await bus.publish_outbound(next_msg)
+    assert manager._coalesce_stream_deltas(first) == (first, [next_msg])

@@ -1561,6 +1561,66 @@ def test_gateway_constructs_http_server_without_public_file_options(
     assert "public_files_enabled" not in seen["agent_kwargs"]
 
 
+def test_admin_restart_drains_gateway_before_replacing_process(monkeypatch, tmp_path: Path):
+    config_file = _write_instance_config(tmp_path)
+    config = Config()
+    config.agents.defaults.workspace = str(tmp_path / "workspace")
+    config.gateway.webui.enabled = True
+    _patch_cli_command_runtime(monkeypatch, config)
+    services = {}
+    for path, close in (
+        ("hahobot.cron.service.CronService", "stop"),
+        ("hahobot.heartbeat.service.HeartbeatService", "stop"),
+        ("hahobot.star_office.StarOfficeStatusTracker", "aclose"),
+        ("hahobot.gateway.webui.broadcast.WebUIBroadcaster", "close"),
+        ("hahobot.channels.manager.ChannelManager", "stop_all"),
+        ("hahobot.bootstrap.build_agent_loop", "close_mcp"),
+        ("hahobot.gateway.http.GatewayHttpServer", "stop"),
+    ):
+        factory = MagicMock()
+        service = factory.return_value
+        monkeypatch.setattr(path, factory)
+        services[path.rsplit(".", 1)[-1]] = (service, close)
+        if close != "stop" or path.endswith("GatewayHttpServer"):
+            setattr(service, close, AsyncMock())
+        service.start = AsyncMock()
+    http = services["GatewayHttpServer"][0]
+    agent = services["build_agent_loop"][0]
+    channels = services["ChannelManager"][0]
+    services["CronService"][0].status.return_value = {"jobs": 0}
+
+    async def wait_forever():
+        await asyncio.Event().wait()
+
+    agent.run = AsyncMock(side_effect=wait_forever)
+    channels.start_all = AsyncMock(side_effect=wait_forever)
+
+    async def request_restart():
+        from hahobot.gateway.http import GatewayHttpServer
+
+        restart = GatewayHttpServer.call_args.kwargs["restart_runtime"]
+        await restart()
+        await restart()
+
+    http.start.side_effect = request_restart
+
+    def fake_exec(_executable, argv):
+        assert argv[1:3] == ["-m", "hahobot"]
+        agent.stop.assert_called_once()
+        for service, method in services.values():
+            cleanup = getattr(service, method)
+            if isinstance(cleanup, AsyncMock):
+                cleanup.assert_awaited_once()
+            else:
+                cleanup.assert_called_once()
+
+    execv = MagicMock(side_effect=fake_exec)
+    monkeypatch.setattr("os.execv", execv)
+    result = runner.invoke(app, ["gateway", "--config", str(config_file)])
+    assert result.exit_code == 0, result.exception
+    execv.assert_called_once()
+
+
 def test_gateway_registers_dream_job_from_config(monkeypatch, tmp_path: Path) -> None:
     config_file = _write_instance_config(tmp_path)
     config = Config()

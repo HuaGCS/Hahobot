@@ -777,6 +777,10 @@ before sending downloaded voice notes to the configured transcription provider.
 Xiaoyi WSS endpoints need a trusted certificate valid for the configured hostname or IP address.
 Weixin media uploads require `pycryptodome` or `cryptography`.
 
+Outbound delivery uses one FIFO per enabled channel instance. A retry on one instance lets other
+instances continue sending. Telegram, Discord, Feishu and Matrix keep independent streamed replies
+in the same chat. The manager applies `channels.sendMaxRetries` to transient failures.
+
 Recent upstream nanobot syncs already included here:
 
 - Shared long-message splitting preserves indentation and CRLF boundaries and suppresses blank
@@ -932,7 +936,7 @@ Notable gateway features:
   configuration
 - save the current `/scene` preview back into persona `scene_prompts` / `scene_captions` as a named
   template from the same editor
-- Weixin QR login helper in the admin page
+- The Weixin QR login page displays the current state. Its poll action checks the QR code and saves a confirmed login.
 - workspace-scoped cron periodically reloads its store, so jobs added by another process can still
   be picked up even when the current scheduler was idle or waiting on a far-future task
 - cron mutations lock the complete cross-process read-modify-write and atomically replace the store,
@@ -1239,7 +1243,7 @@ Legacy upstream runtime behaviors also kept in sync here include:
 - Telegram streaming reply edits can now be tuned through config rather than code constants
 - Discord streaming replies follow the same edit-then-finalize model as upstream nanobot
 - cross-channel unified-session routing is available through `agents.defaults.unifiedSession`
-- idle auto compact is available through `agents.defaults.idleCompactAfterMinutes`
+- `agents.defaults.idleCompactAfterMinutes` enables idle compaction. The gateway scans session files in the background at most once a minute.
 - `agents.defaults.disabledSkills` filters both main-agent and subagent skill summaries
 - MCP loads all tool-list pages before applying `tools.mcpServers.<name>.enabledTools`. If a page
   fails or repeats a cursor, the affected server contributes no tools and other servers stay usable

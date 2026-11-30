@@ -529,3 +529,28 @@ async def test_idle_archive_compacts_recovered_legacy_jsonl(tmp_path, monkeypatc
         "a5",
     ]
     await loop.close_mcp()
+
+
+async def test_idle_scan_offloads_listing_and_throttles(tmp_path, monkeypatch):
+    import threading
+
+    manager = SessionManager(tmp_path)
+    auto = AutoCompact(manager, _FakeConsolidator(), session_ttl_minutes=15)
+    loop_thread = threading.get_ident()
+    scans = []
+    tasks = []
+
+    def list_sessions():
+        scans.append(threading.get_ident())
+        return [{"key": "cli:busy", "updated_at": "2000-01-01T00:00:00"}]
+
+    def schedule(coro):
+        tasks.append(asyncio.create_task(coro))
+
+    monkeypatch.setattr(manager, "list_sessions", list_sessions)
+    for _ in range(2):
+        auto.schedule_scan_if_due(schedule, lambda: {"cli:busy"})
+    await asyncio.gather(*tasks)
+    auto.schedule_scan_if_due(schedule, lambda: {"cli:busy"})
+    assert len(tasks) == len(scans) == 1
+    assert scans[0] != loop_thread

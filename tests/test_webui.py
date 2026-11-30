@@ -231,6 +231,21 @@ async def test_browser_login_requires_origin_and_nonce_bound_token(
     )
 
 
+async def test_gateway_shutdown_closes_open_chat_socket(tmp_path: Path, client_factory):
+    from aiohttp import WSCloseCode, WSMsgType
+
+    app = _make_app(tmp_path, webui_enabled=True, agent=_StreamingAgent())
+    client = await client_factory(app)
+    ws = await client.ws_connect("/app/ws", headers={"Cookie": _cookie_header()})
+    await ws.receive_json()
+    shutdown = asyncio.create_task(app.shutdown())
+    closing = await ws.receive(timeout=2)
+    assert closing.type == WSMsgType.CLOSE
+    assert closing.data == WSCloseCode.GOING_AWAY
+    await ws.close()
+    await asyncio.wait_for(shutdown, timeout=2)
+
+
 async def test_admin_and_webui_post_guard_precedes_route_actions(tmp_path: Path, client_factory):
     cron = _FakeCron()
     client = await client_factory(_make_app(tmp_path, webui_enabled=True, cron_service=cron))
@@ -241,6 +256,7 @@ async def test_admin_and_webui_post_guard_precedes_route_actions(tmp_path: Path,
     for path in (
         "/admin/config",
         "/admin/restart",
+        "/admin/weixin/poll",
         "/admin/logout",
         "/admin/personas/new",
         "/admin/subagents/task/cancel",

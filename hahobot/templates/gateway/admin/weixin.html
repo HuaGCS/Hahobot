@@ -47,12 +47,13 @@
   </div>
 </div>
 {% if pending_session_id %}
+<form id="weixin-poll" action="/admin/weixin/poll" method="post">
+  {{ csrf_field }}
+  <input type="hidden" name="session" value="{{ pending_session_id }}">
+  <noscript><button type="submit">{{ poll_label }}</button></noscript>
+</form>
 <script>
-  setTimeout(() => {
-    const url = new URL(window.location.href);
-    url.searchParams.set("session", "{{ pending_session_id }}");
-    window.location.replace(url.toString());
-  }, 2000);
+  setTimeout(() => document.getElementById("weixin-poll").requestSubmit(), 2000);
 </script>
 {% endif %}
 {% endblock %}

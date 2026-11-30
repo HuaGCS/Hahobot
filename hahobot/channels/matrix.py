@@ -44,6 +44,7 @@ except ImportError as e:
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import BaseChannel
+from hahobot.channels.streaming import StreamBufferMixin, StreamKey, stream_buffer_key
 from hahobot.config.paths import get_data_dir
 from hahobot.config.schema import MatrixConfig, MatrixInstanceConfig
 from hahobot.utils.helpers import _write_text_atomic, safe_filename
@@ -136,7 +137,7 @@ MATRIX_HTML_CLEANER = nh3.Cleaner(
 
 
 @dataclass
-class _StreamBuf:
+class _StreamBuf(StreamBufferMixin):
     """
     Represents a buffer for managing LLM response stream data.
 
@@ -149,10 +150,8 @@ class _StreamBuf:
     :type last_edit: float
     """
 
-    text: str = ""
     event_id: str | None = None
     last_edit: float = 0.0
-    last_delivery_id: str | None = None
 
 
 def _render_markdown_html(text: str) -> str | None:
@@ -268,7 +267,7 @@ class MatrixChannel(BaseChannel):
         self._workspace = Path(workspace).expanduser() if workspace is not None else None
         self._server_upload_limit_bytes: int | None = None
         self._server_upload_limit_checked = False
-        self._stream_bufs: dict[str, _StreamBuf] = {}
+        self._stream_bufs: dict[StreamKey, _StreamBuf] = {}
 
     def _get_store_path(self) -> Path:
         """Return the Matrix sync/encryption store path for this channel instance."""
@@ -282,7 +281,17 @@ class MatrixChannel(BaseChannel):
 
     async def start(self) -> None:
         """Start Matrix client and begin sync loop."""
+        if self._running:
+            return
         self._running = True
+        self._sync_task = asyncio.create_task(self._run_client())
+        try:
+            await self._sync_task
+        finally:
+            if self._running:
+                await self.stop()
+
+    async def _run_client(self) -> None:
         _configure_nio_logging_bridge()
 
         store_path = self._get_store_path()
@@ -356,7 +365,7 @@ class MatrixChannel(BaseChannel):
             )
             return
 
-        self._sync_task = asyncio.create_task(self._sync_loop())
+        await self._sync_loop()
 
     async def stop(self) -> None:
         """Stop the Matrix channel with graceful sync shutdown."""
@@ -365,7 +374,7 @@ class MatrixChannel(BaseChannel):
             await self._stop_typing_keepalive(room_id, clear_typing=False)
         if self.client:
             self.client.stop_sync_forever()
-        if self._sync_task:
+        if self._sync_task and not self._sync_task.done():
             try:
                 await asyncio.wait_for(
                     asyncio.shield(self._sync_task), timeout=self.config.sync_stop_grace_seconds
@@ -378,6 +387,8 @@ class MatrixChannel(BaseChannel):
                     pass
         if self.client:
             await self.client.close()
+            self.client = None
+        self._sync_task = None
 
     def _write_session_to_disk(self, resp: LoginResponse) -> None:
         """Save login session to disk for persistence across restarts."""
@@ -597,14 +608,15 @@ class MatrixChannel(BaseChannel):
         if not self.client:
             raise RuntimeError("Matrix client is not initialized")
         meta = metadata or {}
+        key = stream_buffer_key(chat_id, meta)
         relates_to = self._build_thread_relates_to(metadata)
 
         if meta.get("_stream_end"):
-            buf = self._stream_bufs.get(chat_id)
+            buf = self._stream_bufs.get(key)
             if not buf:
                 return
             if not buf.text:
-                self._stream_bufs.pop(chat_id, None)
+                self._stream_bufs.pop(key, None)
                 return
 
             await self._stop_typing_keepalive(chat_id, clear_typing=True)
@@ -616,17 +628,14 @@ class MatrixChannel(BaseChannel):
             )
             response = await self._send_room_content(chat_id, content)
             self._raise_for_room_send_error(response, operation="final stream message")
-            self._stream_bufs.pop(chat_id, None)
+            self._stream_bufs.pop(key, None)
             return
 
-        buf = self._stream_bufs.get(chat_id)
+        buf = self._stream_bufs.get(key)
         if buf is None:
             buf = _StreamBuf()
-            self._stream_bufs[chat_id] = buf
-        delivery_id = meta.get("_delivery_id")
-        if delivery_id is None or delivery_id != buf.last_delivery_id:
-            buf.text += delta
-            buf.last_delivery_id = delivery_id
+            self._stream_bufs[key] = buf
+        buf.append_delta(delta, meta.get("_delivery_id"))
 
         if not buf.text.strip():
             return

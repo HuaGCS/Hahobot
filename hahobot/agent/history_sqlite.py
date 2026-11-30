@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,8 @@ from loguru import logger
 from hahobot.agent.history_dates import entry_datetime, parse_search_bounds
 
 
-def _connect(db_path: Path) -> sqlite3.Connection:
+@contextmanager
+def _connect(db_path: Path) -> Iterator[sqlite3.Connection]:
     """Open a SQLite connection with concurrency-friendly pragmas.
 
     This is a derived, rebuildable cache that the gateway, CLI, and
@@ -20,11 +23,11 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     spurious "database is locked" errors under that concurrency. Ported as a
     nocturne_memory idea (``52b47f4d``) onto hahobot's file-first surfaces.
     """
-    conn = sqlite3.connect(db_path, timeout=5.0)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    return conn
+    with closing(sqlite3.connect(db_path, timeout=5.0)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        yield conn
 
 
 class HistoryArchiveSQLiteIndex:
@@ -44,7 +47,6 @@ class HistoryArchiveSQLiteIndex:
             self._create_schema(conn)
             for entry in entries:
                 self._insert_entry(conn, entry)
-            conn.commit()
         return len(entries)
 
     def search(

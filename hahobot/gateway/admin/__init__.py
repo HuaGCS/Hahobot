@@ -60,6 +60,7 @@ from hahobot.gateway.admin.weixin import (
     WeixinAdminLoginSession,
     _admin_weixin_cancel,
     _admin_weixin_page,
+    _admin_weixin_poll,
     _admin_weixin_start,
 )
 
@@ -129,6 +130,7 @@ def register_admin_routes(
         _admin_subagent_cancel,
     )
     app.router.add_get("/admin/weixin", _admin_weixin_page)
+    app.router.add_post("/admin/weixin/poll", _admin_weixin_poll)
     app.router.add_post("/admin/weixin/start", _admin_weixin_start)
     app.router.add_post("/admin/weixin/cancel", _admin_weixin_cancel)
     app.router.add_get("/admin/commands", _admin_commands_page)

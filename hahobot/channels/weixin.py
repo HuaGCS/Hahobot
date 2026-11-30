@@ -29,7 +29,7 @@ from pydantic import Field
 
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
-from hahobot.channels.base import BaseChannel
+from hahobot.channels.base import BaseChannel, NonRetriableSendError
 from hahobot.config.paths import get_media_dir, get_runtime_subdir
 from hahobot.config.schema import Base
 from hahobot.utils.channel_media import fetch_external_media, save_inbound_media
@@ -987,7 +987,9 @@ class WeixinChannel(BaseChannel):
                 "WeChat: no context_token for chat_id={}, cannot send",
                 msg.chat_id,
             )
-            raise RuntimeError(f"WeChat context_token unavailable for chat_id={msg.chat_id}")
+            raise NonRetriableSendError(
+                f"WeChat context_token unavailable for chat_id={msg.chat_id}"
+            )
 
         typing_ticket = ""
         try:

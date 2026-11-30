@@ -17,6 +17,7 @@ except ImportError:
 
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
+from hahobot.channels.manager import ChannelManager
 from hahobot.channels.telegram import (
     APP_RESTART_SEND_WAIT_SECONDS,
     POLL_STALE_SECONDS,
@@ -28,7 +29,7 @@ from hahobot.channels.telegram import (
     _markdown_to_telegram_html,
     _StreamBuf,
 )
-from hahobot.config.schema import TelegramConfig
+from hahobot.config.schema import Config, TelegramConfig
 
 
 class _FakeHTTPXRequest:
@@ -441,8 +442,8 @@ async def test_stalled_polling_rebuilds_pools_menu_and_preserves_streams(monkeyp
         MessageBus(),
         command_capabilities={SHARED_MEMORY_BACKFILL_CAPABILITY},
     )
-    buffered = _StreamBuf(text="partial", message_id=7, stream_id="stream-1")
-    channel._stream_bufs["123"] = buffered
+    buffered = _StreamBuf(text="partial", message_id=7)
+    channel._stream_bufs[("123", "stream-1", None)] = buffered
     apps: list[_FakeApp] = []
 
     def on_start_polling() -> None:
@@ -470,7 +471,7 @@ async def test_stalled_polling_rebuilds_pools_menu_and_preserves_streams(monkeyp
     assert all(app.updater.start_polling_kwargs is not None for app in apps)
     assert all("memory" in {command.command for command in app.bot.commands} for app in apps)
     assert all(len(app.bot.command_calls) == 2 for app in apps)
-    assert channel._stream_bufs["123"] is buffered
+    assert channel._stream_bufs[("123", "stream-1", None)] is buffered
 
 
 @pytest.mark.asyncio
@@ -816,8 +817,8 @@ async def test_send_during_rebuild_raises_before_mutating_stream_buffer(monkeypa
         MessageBus(),
     )
     channel._running = True
-    buffered = _StreamBuf(text="partial", message_id=7, stream_id="stream-1")
-    channel._stream_bufs["existing"] = buffered
+    buffered = _StreamBuf(text="partial", message_id=7)
+    channel._stream_bufs[("existing", "stream-1", None)] = buffered
 
     with pytest.raises(RuntimeError, match="restarting"):
         await channel.send(OutboundMessage(channel="telegram", chat_id="123", content="hello"))
@@ -829,7 +830,7 @@ async def test_send_during_rebuild_raises_before_mutating_stream_buffer(monkeypa
         )
 
     assert APP_RESTART_SEND_WAIT_SECONDS == 2.0
-    assert channel._stream_bufs == {"existing": buffered}
+    assert channel._stream_bufs == {("existing", "stream-1", None): buffered}
 
 
 @pytest.mark.asyncio
@@ -972,8 +973,8 @@ async def test_teardown_is_best_effort_and_preserves_stream_buffer() -> None:
         MessageBus(),
     )
     app = _set_ready_app(channel)
-    buffered = _StreamBuf(text="partial", message_id=7, stream_id="stream-1")
-    channel._stream_bufs["123"] = buffered
+    buffered = _StreamBuf(text="partial", message_id=7)
+    channel._stream_bufs[("123", "stream-1", None)] = buffered
     app.updater.stop = AsyncMock(side_effect=RuntimeError("updater stop failed"))
     app.stop = AsyncMock(side_effect=RuntimeError("app stop failed"))
     app.shutdown = AsyncMock(side_effect=RuntimeError("app shutdown failed"))
@@ -987,7 +988,7 @@ async def test_teardown_is_best_effort_and_preserves_stream_buffer() -> None:
     app.bot.shutdown.assert_awaited_once()
     assert channel._app is None
     assert not channel._app_ready.is_set()
-    assert channel._stream_bufs["123"] is buffered
+    assert channel._stream_bufs[("123", "stream-1", None)] is buffered
 
 
 @pytest.mark.asyncio
@@ -1117,39 +1118,20 @@ async def test_cancelling_start_cleans_partially_initialized_app(monkeypatch) ->
 
 
 @pytest.mark.asyncio
-async def test_send_text_retries_on_timeout() -> None:
-    """_send_text retries on TimedOut before succeeding."""
+async def test_manager_owns_telegram_delivery_attempt_budget(monkeypatch) -> None:
     from telegram.error import TimedOut
 
-    channel = TelegramChannel(
-        TelegramConfig(enabled=True, token="123:abc", allow_from=["*"]),
-        MessageBus(),
-    )
-    channel._app = _FakeApp(lambda: None)
+    config = Config()
+    config.channels.send_max_retries = 3
+    manager = ChannelManager(config, MessageBus())
+    channel = TelegramChannel(TelegramConfig(allow_from=["*"]), manager.bus)
+    _set_ready_app(channel)
+    channel._app.bot.send_message = AsyncMock(side_effect=TimedOut())
+    monkeypatch.setattr("hahobot.channels.manager._SEND_RETRY_DELAYS", (0,))
 
-    call_count = 0
-    original_send = channel._app.bot.send_message
+    await manager._send_with_retry(channel, OutboundMessage("telegram", "123", "hello"))
 
-    async def flaky_send(**kwargs):
-        nonlocal call_count
-        call_count += 1
-        if call_count <= 2:
-            raise TimedOut()
-        return await original_send(**kwargs)
-
-    channel._app.bot.send_message = flaky_send
-
-    import hahobot.channels.telegram as tg_mod
-
-    orig_delay = tg_mod._SEND_RETRY_BASE_DELAY
-    tg_mod._SEND_RETRY_BASE_DELAY = 0.01
-    try:
-        await channel._send_text(123, "hello", None, {})
-    finally:
-        tg_mod._SEND_RETRY_BASE_DELAY = orig_delay
-
-    assert call_count == 3
-    assert len(channel._app.bot.sent_messages) == 1
+    assert channel._app.bot.send_message.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -1157,27 +1139,19 @@ async def test_send_retry_after_accepts_timedelta(monkeypatch) -> None:
     from telegram.error import RetryAfter
 
     monkeypatch.setenv("PTB_TIMEDELTA", "1")
-    channel = TelegramChannel(
-        TelegramConfig(enabled=True, token="123:abc", allow_from=["*"]),
-        MessageBus(),
+    manager = ChannelManager(Config(), MessageBus())
+    channel = TelegramChannel(TelegramConfig(allow_from=["*"]), manager.bus)
+    _set_ready_app(channel)
+    channel._app.bot.send_message = AsyncMock(
+        side_effect=[RetryAfter(timedelta(seconds=2.5)), None]
     )
-    calls = 0
-    delays: list[float] = []
+    sleep = AsyncMock()
+    monkeypatch.setattr("hahobot.channels.manager.asyncio.sleep", sleep)
 
-    async def rate_limited_call():
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise RetryAfter(timedelta(seconds=2.5))
-        return "ok"
+    await manager._send_with_retry(channel, OutboundMessage("telegram", "123", "hello"))
 
-    async def record_sleep(delay: float) -> None:
-        delays.append(delay)
-
-    monkeypatch.setattr("hahobot.channels.telegram.asyncio.sleep", record_sleep)
-
-    assert await channel._call_with_retry(rate_limited_call) == "ok"
-    assert delays == [2.5]
+    assert channel._app.bot.send_message.await_count == 2
+    sleep.assert_awaited_once_with(2.5)
 
 
 @pytest.mark.asyncio
@@ -1263,32 +1237,17 @@ async def test_callback_query_forwards_button_label() -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_text_gives_up_after_max_retries() -> None:
-    """_send_text raises TimedOut after exhausting all retries."""
+async def test_send_text_propagates_timeout_without_replaying_as_plain_text() -> None:
     from telegram.error import TimedOut
 
-    channel = TelegramChannel(
-        TelegramConfig(enabled=True, token="123:abc", allow_from=["*"]),
-        MessageBus(),
-    )
-    channel._app = _FakeApp(lambda: None)
+    channel = TelegramChannel(TelegramConfig(allow_from=["*"]), MessageBus())
+    _set_ready_app(channel)
+    channel._app.bot.send_message = AsyncMock(side_effect=TimedOut())
 
-    async def always_timeout(**kwargs):
-        raise TimedOut()
+    with pytest.raises(TimedOut):
+        await channel._send_text(123, "hello", None, {})
 
-    channel._app.bot.send_message = always_timeout
-
-    import hahobot.channels.telegram as tg_mod
-
-    orig_delay = tg_mod._SEND_RETRY_BASE_DELAY
-    tg_mod._SEND_RETRY_BASE_DELAY = 0.01
-    try:
-        with pytest.raises(TimedOut):
-            await channel._send_text(123, "hello", None, {})
-    finally:
-        tg_mod._SEND_RETRY_BASE_DELAY = orig_delay
-
-    assert channel._app.bot.sent_messages == []
+    assert channel._app.bot.send_message.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -1365,12 +1324,14 @@ async def test_send_delta_stream_end_raises_and_keeps_buffer_on_failure() -> Non
     )
     _set_ready_app(channel)
     channel._app.bot.edit_message_text = AsyncMock(side_effect=RuntimeError("boom"))
-    channel._stream_bufs["123"] = _StreamBuf(text="hello", message_id=7, last_edit=0.0)
+    channel._stream_bufs[("123", None, None)] = _StreamBuf(
+        text="hello", message_id=7, last_edit=0.0
+    )
 
     with pytest.raises(RuntimeError, match="boom"):
         await channel.send_delta("123", "", {"_stream_end": True})
 
-    assert "123" in channel._stream_bufs
+    assert ("123", None, None) in channel._stream_bufs
 
 
 @pytest.mark.asyncio
@@ -1385,13 +1346,13 @@ async def test_send_delta_stream_end_treats_not_modified_as_success() -> None:
     channel._app.bot.edit_message_text = AsyncMock(
         side_effect=BadRequest("Message is not modified")
     )
-    channel._stream_bufs["123"] = _StreamBuf(
-        text="hello", message_id=7, last_edit=0.0, stream_id="s:0"
+    channel._stream_bufs[("123", "s:0", None)] = _StreamBuf(
+        text="hello", message_id=7, last_edit=0.0
     )
 
     await channel.send_delta("123", "", {"_stream_end": True, "_stream_id": "s:0"})
 
-    assert "123" not in channel._stream_bufs
+    assert ("123", "s:0", None) not in channel._stream_bufs
 
 
 @pytest.mark.asyncio
@@ -1408,7 +1369,9 @@ async def test_send_delta_stream_end_splits_oversized_reply() -> None:
     channel._app.bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=99))
 
     oversized = "x" * (TELEGRAM_MAX_MESSAGE_LEN + 500)
-    channel._stream_bufs["123"] = _StreamBuf(text=oversized, message_id=7, last_edit=0.0)
+    channel._stream_bufs[("123", None, None)] = _StreamBuf(
+        text=oversized, message_id=7, last_edit=0.0
+    )
 
     await channel.send_delta("123", "", {"_stream_end": True})
 
@@ -1417,7 +1380,7 @@ async def test_send_delta_stream_end_splits_oversized_reply() -> None:
     assert len(edit_text) <= TELEGRAM_MAX_MESSAGE_LEN
 
     channel._app.bot.send_message.assert_called_once()
-    assert "123" not in channel._stream_bufs
+    assert ("123", None, None) not in channel._stream_bufs
 
 
 @pytest.mark.asyncio
@@ -1436,7 +1399,7 @@ async def test_send_delta_retry_does_not_append_same_delivery_twice() -> None:
         await channel.send_delta("123", "hello", metadata)
     await channel.send_delta("123", "hello", metadata)
 
-    assert channel._stream_bufs["123"].text == "hello"
+    assert channel._stream_bufs[("123", "s:0", None)].text == "hello"
 
 
 @pytest.mark.asyncio
@@ -1452,12 +1415,12 @@ async def test_stream_end_not_modified_still_flushes_overflow_followup() -> None
         side_effect=BadRequest("Message is not modified")
     )
     channel._app.bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=99))
-    channel._stream_bufs["123"] = _StreamBuf(text="x" * 4500, message_id=7)
+    channel._stream_bufs[("123", None, None)] = _StreamBuf(text="x" * 4500, message_id=7)
 
     await channel.send_delta("123", "", {"_stream_end": True})
 
     channel._app.bot.send_message.assert_awaited_once()
-    assert "123" not in channel._stream_bufs
+    assert ("123", None, None) not in channel._stream_bufs
 
 
 @pytest.mark.asyncio
@@ -1512,11 +1475,10 @@ async def test_send_delta_incremental_overflow_reanchors_raw_markdown_tail() -> 
     tail = "**tail** " * 50
     oversized = first_chunk + tail
     assert len(oversized) > TELEGRAM_MAX_MESSAGE_LEN
-    channel._stream_bufs["123"] = _StreamBuf(
+    channel._stream_bufs[("123", "s:0", None)] = _StreamBuf(
         text=oversized,
         message_id=7,
         last_edit=0.0,
-        stream_id="s:0",
     )
 
     await channel.send_delta("123", "y", {"_stream_delta": True, "_stream_id": "s:0"})
@@ -1528,7 +1490,7 @@ async def test_send_delta_incremental_overflow_reanchors_raw_markdown_tail() -> 
     send_kwargs = channel._app.bot.send_message.call_args.kwargs
     assert send_kwargs["parse_mode"] == "HTML"
     assert len(send_kwargs["text"]) <= TELEGRAM_HTML_MAX_LEN
-    buf = channel._stream_bufs["123"]
+    buf = channel._stream_bufs[("123", "s:0", None)]
     assert buf.message_id == 99
     assert buf.text == tail + "y"
     assert send_kwargs["text"] == _markdown_to_telegram_html(buf.text)
@@ -1554,11 +1516,10 @@ async def test_send_delta_incremental_overflow_html_failure_falls_back_to_plain(
 
     first_chunk = f"**{'x' * 3900}**\n"
     tail = "**tail** " * 50
-    channel._stream_bufs["123"] = _StreamBuf(
+    channel._stream_bufs[("123", "s:0", None)] = _StreamBuf(
         text=first_chunk + tail,
         message_id=7,
         last_edit=0.0,
-        stream_id="s:0",
     )
 
     await channel.send_delta("123", "y", {"_stream_delta": True, "_stream_id": "s:0"})
@@ -1572,28 +1533,30 @@ async def test_send_delta_incremental_overflow_html_failure_falls_back_to_plain(
     assert send_calls[0].kwargs["parse_mode"] == "HTML"
     assert send_calls[1].kwargs["text"] == tail + "y"
     assert "parse_mode" not in send_calls[1].kwargs
-    assert channel._stream_bufs["123"].text == tail + "y"
+    assert channel._stream_bufs[("123", "s:0", None)].text == tail + "y"
 
 
 @pytest.mark.asyncio
-async def test_send_delta_new_stream_id_replaces_stale_buffer() -> None:
+async def test_send_delta_new_stream_id_preserves_other_active_buffer() -> None:
     channel = TelegramChannel(
         TelegramConfig(enabled=True, token="123:abc", allow_from=["*"]),
         MessageBus(),
     )
     _set_ready_app(channel)
-    channel._stream_bufs["123"] = _StreamBuf(
+    channel._app.bot.edit_message_text = AsyncMock()
+    channel._stream_bufs[("123", "old:0", None)] = _StreamBuf(
         text="hello",
         message_id=7,
         last_edit=0.0,
-        stream_id="old:0",
     )
 
     await channel.send_delta("123", "world", {"_stream_delta": True, "_stream_id": "new:0"})
 
-    buf = channel._stream_bufs["123"]
+    buf = channel._stream_bufs[("123", "new:0", None)]
     assert buf.text == "world"
-    assert buf.stream_id == "new:0"
+    assert channel._stream_bufs[("123", "old:0", None)].text == "hello"
+    await channel.send_delta("123", "", {"_stream_end": True, "_stream_id": "old:0"})
+    assert list(channel._stream_bufs.values()) == [buf]
     assert buf.message_id == 1
 
 
@@ -1606,8 +1569,8 @@ async def test_send_delta_incremental_edit_treats_not_modified_as_success() -> N
         MessageBus(),
     )
     _set_ready_app(channel)
-    channel._stream_bufs["123"] = _StreamBuf(
-        text="hello", message_id=7, last_edit=0.0, stream_id="s:0"
+    channel._stream_bufs[("123", "s:0", None)] = _StreamBuf(
+        text="hello", message_id=7, last_edit=0.0
     )
     channel._app.bot.edit_message_text = AsyncMock(
         side_effect=BadRequest("Message is not modified")
@@ -1615,7 +1578,7 @@ async def test_send_delta_incremental_edit_treats_not_modified_as_success() -> N
 
     await channel.send_delta("123", "", {"_stream_delta": True, "_stream_id": "s:0"})
 
-    assert channel._stream_bufs["123"].last_edit > 0.0
+    assert channel._stream_bufs[("123", "s:0", None)].last_edit > 0.0
 
 
 @pytest.mark.asyncio

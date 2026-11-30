@@ -403,3 +403,33 @@ async def test_send_init_message_emits_clawd_bot_init() -> None:
     await channel._send_init_message("ws_url1")
     payload = json.loads(ws.sent[0])
     assert payload == {"msgType": "clawd_bot_init", "agentId": "agent-42"}
+
+
+@pytest.mark.asyncio
+async def test_start_waits_for_both_reconnect_loops_and_stop_joins_them(monkeypatch):
+    import asyncio
+
+    channel = XiaoyiChannel(
+        XiaoyiConfig(
+            enabled=True, ak="k", sk="s", agent_id="a", ws_url1="wss://x", ws_url2="wss://y"
+        ),
+        MessageBus(),
+    )
+    started = asyncio.Queue()
+    finished = set()
+
+    async def reconnect(key, url):
+        await started.put(key)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.add(key)
+
+    monkeypatch.setattr(channel, "_reconnect_loop", reconnect)
+    owner = asyncio.create_task(channel.start())
+    assert {await started.get(), await started.get()} == {"ws_url1", "ws_url2"}
+    assert not owner.done()
+    await channel.stop()
+    await asyncio.wait_for(owner, 1)
+    assert finished == {"ws_url1", "ws_url2"}
+    assert not channel._connect_tasks

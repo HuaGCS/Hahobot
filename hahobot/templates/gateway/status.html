@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="{{ lang }}">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>hahobot gateway status</title>
+    <title>{{ t("status_title") }}</title>
     <style>
       :root {
         color-scheme: light dark;
@@ -236,58 +236,86 @@
         <div class="topbar">
           <div class="brand">hahobot gateway status</div>
           <nav class="status-nav">
-            {% if webui_enabled %}<a class="status-link" href="/app">Chat</a>{% endif %}
-            {% if webui_enabled %}<a class="status-link" href="/app/settings">Settings</a>{% elif admin_enabled %}<a class="status-link" href="/admin">Admin</a>{% endif %}
-            <a class="status-link active" href="/status">Status</a>
+            {% if webui_enabled %}<a class="status-link" href="/app">{{ t("webui_nav_chat") }}</a>{% endif %}
+            {% if webui_enabled %}<a class="status-link" href="/app/settings">{{ t("webui_nav_settings") }}</a>{% elif admin_enabled %}<a class="status-link" href="/admin">{{ t("admin_brand") }}</a>{% endif %}
+            <a class="status-link active" href="/status">{{ t("webui_nav_status") }}</a>
           </nav>
         </div>
         <div class="content">
           <section class="hero">
             <div class="eyebrow">hahobot gateway status</div>
-            <h1>运行状态页</h1>
-            <p class="sub">当前实例继续对脚本访问保持 <code>/status</code> JSON 兼容；浏览器访问时显示这个页面，汇总运行健康度、最近任务、当前 memory layer 摘要和 heartbeat 检测状态。</p>
+            <h1>{{ t("status_title") }}</h1>
+            <p class="sub">{{ t("status_intro") }}</p>
           </section>
           <section class="grid">
             <article class="card">
-              <h2>hahobot 是否正常运行</h2>
-              <div class="kpi">{{ runtime_health_text }}</div>
+              <h2>{{ t("status_health") }}</h2>
+              <div class="kpi">{{ t("status_healthy" if runtime.health == "ok" else "status_unhealthy") }}</div>
               <div class="meta">
                 <div class="meta-row">
-                  <span class="{{ current_state_badge_class }}">{{ current_state_text }}</span>
-                  <span>活跃任务数 <strong>{{ active_runs }}</strong></span>
+                  <span class="{{ badge_class(runtime.current_state) }}">{{ runtime.current_state }}</span>
+                  <span>{{ t("status_active_runs") }} <strong>{{ runtime.active_runs }}</strong></span>
                 </div>
-                <div>{{ current_detail }}</div>
-                <div>当前模型 <code>{{ current_model }}</code></div>
+                <div>{{ runtime.current_detail or t("status_no_detail") }}</div>
+                <div>{{ t("status_model") }} <code>{{ runtime.model or t("status_unknown") }}</code></div>
               </div>
             </article>
             <article class="card">
-              <h2>连续运行时间</h2>
-              <div class="kpi" id="status-uptime-kpi" data-started-at-ms="{{ started_at_ms }}">--</div>
+              <h2>{{ t("status_uptime") }}</h2>
+              <div class="kpi" id="status-uptime-kpi" data-started-at-ms="{{ runtime.started_at_ms }}">--</div>
               <div class="meta">
-                <div>启动时间 <code>{{ started_at }}</code></div>
-                <div>已持续运行 <strong id="status-uptime-seconds" data-started-at-ms="{{ started_at_ms }}">--</strong> 秒</div>
+                <div>{{ t("status_started") }} <code>{{ runtime.started_at }}</code></div>
+                <div>{{ t("status_elapsed") }} <strong id="status-uptime-seconds" data-started-at-ms="{{ runtime.started_at_ms }}">--</strong> {{ t("status_seconds") }}</div>
               </div>
             </article>
             <article class="card">
-              <h2>最近一次处理的任务</h2>
-              {{ task_html }}
+              <h2>{{ t("status_recent_task") }}</h2>
+              {% if task %}
+              <div class="stack">
+                <div class="task-title">{{ task.summary }}</div>
+                <div class="meta-row"><span class="{{ badge_class(task.status) }}">{{ task_status_text }}</span>
+                  <span>{{ t("status_task_started") }} <code>{{ task.started_at or "-" }}</code></span></div>
+                <div class="meta-row"><span>{{ t("status_task_finished") }} <code>{{ task.finished_at or t("status_task_in_progress") }}</code></span></div>
+                <div class="meta-row"><span>Persona <code>{{ task.persona }}</code></span></div>
+                <div class="muted">{{ t("admin_sessions_checkpoint_current_label") }}: {{ task.current_step or t("status_none") }}</div>
+                <div class="muted">{{ t("admin_sessions_checkpoint_next_label") }}: {{ task.next_step or t("status_none") }}</div>
+                <div class="muted">{{ task.response_preview or t("status_no_preview") }}</div>
+              </div>
+              {% else %}<div class="muted">{{ t("status_no_task") }}</div>{% endif %}
             </article>
             <article class="card">
-              <h2>当前 Memory Layer</h2>
-              {{ memory_layers_html }}
+              <h2>{{ t("status_memory") }}</h2>
+              {% if memory %}
+              <div class="meta">
+                <div class="meta-row"><span>{{ t("status_memory_persona") }} <code>{{ memory.persona }}</code></span>
+                  <span>{{ t("status_memory_directory") }} <code>{{ memory.root }}</code></span></div>
+                {% for layer, label in [(memory.profile, "status_profile_desc"), (memory.insights, "status_insights_desc")] %}
+                <div class="stack">
+                  <div><strong>{{ layer.name }}</strong> <span class="muted">{{ t(label) }}</span></div>
+                  <div class="meta-row">
+                    <span>{{ t("status_bullets", count=layer.bullet_count) }}</span>
+                    <span>{{ t("status_tagged", count=layer.metadata.tagged_bullets) }}</span>
+                    <span>{{ t("status_verified", count=layer.metadata.with_last_verified) }}</span>
+                    <span>{{ t("status_legacy", count=layer.metadata.legacy_verify_markers) }}</span>
+                  </div>
+                </div>
+                {% endfor %}
+                <div class="muted">{{ t("status_memory_guide") }} <code>&lt;!-- hahobot-meta: confidence=high last_verified=YYYY-MM-DD --&gt;</code></div>
+              </div>
+              {% else %}<div class="muted">{{ t("status_no_workspace") }}</div>{% endif %}
             </article>
             <article class="card">
-              <h2>模型心跳测试状态</h2>
+              <h2>{{ t("status_heartbeat") }}</h2>
               <div class="meta-row">
-                <span class="{{ heartbeat_badge_class }}">{{ heartbeat_status_text }}</span>
-                <span>模型 <code>{{ heartbeat_model }}</code></span>
+                <span class="{{ badge_class(heartbeat.last_status) }}">{{ heartbeat_status_text }}</span>
+                <span>{{ t("admin_label_model") }} <code>{{ heartbeat.model or runtime.model or t("status_unknown") }}</code></span>
               </div>
               <div class="meta">
-                <div>Heartbeat 开关 <strong>{{ heartbeat_enabled_text }}</strong></div>
-                <div>Heartbeat 运行态 <strong>{{ heartbeat_running_text }}</strong></div>
-                <div>检测间隔 <code>{{ heartbeat_interval }}</code></div>
-                <div>最近检测时间 <code>{{ heartbeat_checked_at }}</code></div>
-                <div>{{ heartbeat_detail }}</div>
+                <div>{{ t("status_heartbeat_switch") }} <strong>{{ t("admin_cron_status_enabled" if heartbeat.enabled else "admin_cron_status_disabled") }}</strong></div>
+                <div>{{ t("status_heartbeat_state") }} <strong>{{ t("status_task_in_progress" if heartbeat.running else "status_stopped") }}</strong></div>
+                <div>{{ t("status_check_interval") }} <code>{{ heartbeat.interval_s ~ "s" if heartbeat.interval_s > 0 else t("status_unconfigured") }}</code></div>
+                <div>{{ t("status_last_check") }} <code>{{ heartbeat.last_checked_at or "-" }}</code></div>
+                <div>{{ heartbeat.last_detail or t("status_no_heartbeat") }}</div>
               </div>
             </article>
           </section>

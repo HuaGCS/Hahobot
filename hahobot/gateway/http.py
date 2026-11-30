@@ -4,21 +4,26 @@ from __future__ import annotations
 
 import hmac
 from collections.abc import Awaitable, Callable
-from html import escape
+from functools import partial
 from pathlib import Path
 
 from aiohttp import web
 from loguru import logger
-from markupsafe import Markup
 
+from hahobot.agent.i18n import text as i18n_text
 from hahobot.agent.memory_metadata import load_persona_memory_layer_status
 from hahobot.agent.personas import DEFAULT_PERSONA
 from hahobot.config.loader import load_runtime_config
 from hahobot.gateway.admin import register_admin_routes, update_admin_runtime_workspace
-from hahobot.gateway.admin.base import _require_admin_auth, _require_admin_enabled
+from hahobot.gateway.admin.base import (
+    _admin_language,
+    _require_admin_auth,
+    _require_admin_enabled,
+    _set_lang_cookie,
+)
 from hahobot.gateway.admin.constants import _ADMIN_WORKSPACE_KEY
 from hahobot.gateway.admin.security import _require_csrf
-from hahobot.gateway.runtime_status import GatewayRuntimeStatusTracker
+from hahobot.gateway.runtime_status import GatewayRuntimeSnapshot, GatewayRuntimeStatusTracker
 from hahobot.gateway.webui import register_webui_routes
 from hahobot.gateway.webui.app import _require_webui_auth
 from hahobot.heartbeat.service import HeartbeatService, HeartbeatStatusSnapshot
@@ -73,7 +78,7 @@ def _default_heartbeat_snapshot() -> HeartbeatStatusSnapshot:
         model="",
         interval_s=0,
         last_status="unavailable",
-        last_detail="Heartbeat status unavailable",
+        last_detail="",
         last_checked_at=None,
         last_checked_at_ms=None,
     )
@@ -88,117 +93,42 @@ def _status_badge_class(status: str) -> str:
     return "badge err"
 
 
-def _runtime_health_text(health: str) -> str:
-    return "正常运行" if health == "ok" else "运行异常"
-
-
-def _task_status_text(status: str) -> str:
-    mapping = {
-        "running": "处理中",
-        "ok": "已完成",
-        "error": "失败",
-    }
-    return mapping.get(status, status or "未知")
-
-
-def _heartbeat_status_text(status: str) -> str:
-    mapping = {
-        "disabled": "已关闭",
-        "idle": "等待首次检测",
-        "checking": "检测中",
-        "missing": "未找到 HEARTBEAT.md",
-        "skipped": "无待处理任务",
-        "running": "执行中",
-        "ok": "最近一次成功",
-        "error": "最近一次失败",
-        "unavailable": "不可用",
-    }
-    return mapping.get(status, status or "未知")
-
-
 def _render_status_page(
     *,
     workspace: Path | None,
-    runtime_snapshot,
+    runtime_snapshot: GatewayRuntimeSnapshot,
     heartbeat_snapshot: HeartbeatStatusSnapshot,
+    language: str,
     admin_enabled: bool = False,
     webui_enabled: bool = False,
 ) -> str:
+    t = partial(i18n_text, language)
     task = runtime_snapshot.recent_task
-    task_html = (
-        (
-            f'<div class="stack">'
-            f'<div class="task-title">{escape(task.summary)}</div>'
-            f'<div class="meta-row"><span class="{_status_badge_class(task.status)}">{escape(_task_status_text(task.status))}</span>'
-            f"<span>开始于 <code>{escape(task.started_at or '-')}</code></span></div>"
-            f'<div class="meta-row"><span>结束于 <code>{escape(task.finished_at or "仍在处理中")}</code></span></div>'
-            f'<div class="meta-row"><span>Persona <code>{escape(task.persona)}</code></span></div>'
-            f'<div class="muted">当前步骤: {escape(task.current_step or "暂无")}</div>'
-            f'<div class="muted">下一步: {escape(task.next_step or "暂无")}</div>'
-            f'<div class="muted">{escape(task.response_preview or "暂无响应摘要")}</div>'
-            f"</div>"
-        )
-        if task is not None
-        else '<div class="muted">当前实例启动后还没有处理过任务。</div>'
+    memory = (
+        load_persona_memory_layer_status(workspace, task.persona if task else DEFAULT_PERSONA)
+        if workspace is not None
+        else None
     )
-    heartbeat_model = heartbeat_snapshot.model or runtime_snapshot.model or "unknown"
-    heartbeat_interval = (
-        f"{heartbeat_snapshot.interval_s}s" if heartbeat_snapshot.interval_s > 0 else "未配置"
-    )
-    if workspace is None:
-        memory_layers_html = Markup(
-            '<div class="muted">当前实例未绑定 runtime workspace，无法读取 memory layer 摘要。</div>'
-        )
-    else:
-        memory_persona = task.persona if task is not None else DEFAULT_PERSONA
-        memory_status = load_persona_memory_layer_status(workspace, memory_persona)
-        profile = memory_status.profile
-        insights = memory_status.insights
-        profile_meta = profile.metadata
-        insights_meta = insights.metadata
-        memory_layers_html = Markup(
-            f'<div class="meta">'
-            f'<div class="meta-row"><span>当前 persona <code>{escape(memory_status.persona)}</code></span>'
-            f"<span>层目录 <code>{escape(str(memory_status.root))}</code></span></div>"
-            f'<div class="stack">'
-            f'<div><strong>PROFILE.md</strong> <span class="muted">稳定用户事实 / 偏好</span></div>'
-            f'<div class="meta-row"><span>{profile.bullet_count} 条 bullet</span>'
-            f"<span>{profile_meta.tagged_bullets} 条带 metadata</span>"
-            f"<span>{profile_meta.with_last_verified} 条带 last_verified</span>"
-            f"<span>{profile_meta.legacy_verify_markers} 个 legacy verify</span></div>"
-            f"</div>"
-            f'<div class="stack">'
-            f'<div><strong>INSIGHTS.md</strong> <span class="muted">已验证协作规律 / 坑点</span></div>'
-            f'<div class="meta-row"><span>{insights.bullet_count} 条 bullet</span>'
-            f"<span>{insights_meta.tagged_bullets} 条带 metadata</span>"
-            f"<span>{insights_meta.with_last_verified} 条带 last_verified</span>"
-            f"<span>{insights_meta.legacy_verify_markers} 个 legacy verify</span></div>"
-            f"</div>"
-            f'<div class="muted">写入规则：<code>PROFILE.md</code> 放稳定用户事实与偏好，'
-            f"<code>INSIGHTS.md</code> 放已验证协作规律；推荐 metadata 形如 "
-            f"<code>&lt;!-- hahobot-meta: confidence=high last_verified=YYYY-MM-DD --&gt;</code>。</div>"
-            f"</div>"
-        )
+
+    def status_label(prefix: str, value: str) -> str:
+        if not value:
+            return t("status_unknown")
+        try:
+            return t(f"status_{prefix}_{value}")
+        except KeyError:
+            return value
+
     return render_html_template(
         "gateway/status.html",
-        runtime_health_text=_runtime_health_text(runtime_snapshot.health),
-        current_state_badge_class=_status_badge_class(runtime_snapshot.current_state),
-        current_state_text=runtime_snapshot.current_state,
-        active_runs=runtime_snapshot.active_runs,
-        current_detail=runtime_snapshot.current_detail or "暂无详细状态",
-        current_model=runtime_snapshot.model or "unknown",
-        started_at=runtime_snapshot.started_at,
-        started_at_ms=runtime_snapshot.started_at_ms,
-        task_html=Markup(task_html),
-        heartbeat_badge_class=_status_badge_class(heartbeat_snapshot.last_status),
-        heartbeat_status_text=_heartbeat_status_text(heartbeat_snapshot.last_status),
-        heartbeat_model=heartbeat_model,
-        heartbeat_enabled_text="开启" if heartbeat_snapshot.enabled else "关闭",
-        heartbeat_running_text="运行中" if heartbeat_snapshot.running else "未运行",
-        heartbeat_interval=heartbeat_interval,
-        heartbeat_checked_at=heartbeat_snapshot.last_checked_at or "-",
-        heartbeat_detail=heartbeat_snapshot.last_detail or "暂无 heartbeat 检测记录",
-        memory_layers_html=memory_layers_html,
+        t=t,
+        lang=language,
+        runtime=runtime_snapshot,
+        heartbeat=heartbeat_snapshot,
+        task=task,
+        memory=memory,
+        badge_class=_status_badge_class,
+        task_status_text=status_label("task", task.status) if task else "",
+        heartbeat_status_text=status_label("heartbeat", heartbeat_snapshot.last_status),
         admin_enabled=admin_enabled,
         webui_enabled=webui_enabled,
     )
@@ -294,10 +224,13 @@ def create_http_app(
                 workspace=request.app.get(_ADMIN_WORKSPACE_KEY),
                 runtime_snapshot=runtime_tracker.snapshot(star_snapshot),
                 heartbeat_snapshot=heartbeat_snapshot,
+                language=_admin_language(request),
                 admin_enabled=config.gateway.admin.enabled,
                 webui_enabled=config.gateway.webui.enabled,
             )
-            return web.Response(text=html, content_type="text/html")
+            response = web.Response(text=html, content_type="text/html")
+            _set_lang_cookie(response, request)
+            return response
         payload = star_snapshot.to_payload()
         return web.json_response(payload)
 

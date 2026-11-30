@@ -496,7 +496,7 @@ async def test_send_delta_retry_does_not_append_same_delivery_twice() -> None:
     client.channels[123] = target
     await owner.send_delta("123", "hello", metadata)
 
-    assert owner._stream_bufs["123"].text == "hello"
+    assert owner._stream_bufs[("123", "s1", None)].text == "hello"
     assert target.sent_payloads == [{"content": "hello"}]
 
 
@@ -533,7 +533,7 @@ async def test_stream_end_retry_resumes_followups_without_duplicates() -> None:
     chunks = DiscordBotClient._build_chunks(text, [], False)
     assert len(chunks) == 3
     primary = _FakeSentMessage(target, "partial")
-    owner._stream_bufs["123"] = _StreamBuf(text=text, message=primary, stream_id="s1")
+    owner._stream_bufs[("123", "s1", None)] = _StreamBuf(text=text, message=primary)
 
     original_send = target.send
     followup_attempts = 0
@@ -551,7 +551,7 @@ async def test_stream_end_retry_resumes_followups_without_duplicates() -> None:
     with pytest.raises(RuntimeError, match="temporary Discord failure"):
         await owner.send_delta("123", "", metadata)
 
-    buf = owner._stream_bufs["123"]
+    buf = owner._stream_bufs[("123", "s1", None)]
     assert buf.final_primary_done is True
     assert buf.final_followup_index == 1
     assert primary.edits == [{"content": chunks[0]}]
@@ -957,3 +957,18 @@ async def test_start_no_proxy_auth_when_only_password(monkeypatch) -> None:
     assert channel.is_running is False
     assert _FakeDiscordClient.instances[0].proxy == "http://127.0.0.1:7890"
     assert _FakeDiscordClient.instances[0].proxy_auth is None
+
+
+@pytest.mark.asyncio
+async def test_interleaved_segments_edit_independent_discord_messages():
+    owner = DiscordChannel(DiscordConfig(enabled=True, allow_from=["*"]), MessageBus())
+    owner._client = client = _FakeDiscordClient(owner, intents=None)
+    owner._running = True
+    target = client.channels[123] = _FakeChannel(channel_id=123)
+    for segment in ("a", "b"):
+        await owner.send_delta("123", segment, {"_stream_id": segment})
+    for segment in ("b", "a"):
+        await owner.send_delta("123", "!", {"_stream_id": segment})
+        await owner.send_delta("123", "", {"_stream_end": True, "_stream_id": segment})
+    assert [msg.edits[-1] for msg in target.sent_messages] == [{"content": "a!"}, {"content": "b!"}]
+    assert not owner._stream_bufs

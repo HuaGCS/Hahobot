@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import collections
 import inspect
 import uuid
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +14,12 @@ from loguru import logger
 
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
-from hahobot.channels.base import BaseChannel, NonRetriableSendError
+from hahobot.channels.base import (
+    BaseChannel,
+    NonRetriableSendError,
+    RateLimitedSendError,
+    channel_allow_from,
+)
 from hahobot.config.schema import Config
 from hahobot.utils.restart import (
     RestartNotice,
@@ -53,6 +58,8 @@ class ChannelManager:
         self.bus = bus
         self.channels: dict[str, BaseChannel] = {}
         self._dispatch_task: asyncio.Task | None = None
+        self._outbound_queues: dict[str, asyncio.Queue[OutboundMessage]] = {}
+        self._outbound_head: OutboundMessage | None = None
 
         self._init_channels()
 
@@ -171,7 +178,7 @@ class ChannelManager:
 
     def _validate_allow_from(self) -> None:
         for name, ch in self.channels.items():
-            if getattr(ch.config, "allow_from", None) == []:
+            if channel_allow_from(ch.config) == []:
                 raise SystemExit(
                     f'Error: "{name}" has empty allowFrom (denies all). '
                     f'Set ["*"] to allow everyone, or add specific user IDs.'
@@ -291,46 +298,52 @@ class ChannelManager:
                 logger.error("Error stopping {}: {}", name, e)
 
     async def _dispatch_outbound(self) -> None:
-        """Dispatch outbound messages to the appropriate channel."""
+        """Route FIFO deliveries to independent channel-instance workers."""
         logger.info("Outbound dispatcher started")
+        # Bound total queued work even if a transport stops accepting messages.
+        # Leave room for one delivery per channel when the bus has a tiny capacity.
+        queues = self._outbound_queues
+        for name in self.channels:
+            if name not in queues:
+                queues[name] = asyncio.Queue()
+        maxsize = self.bus.outbound.maxsize
+        queued = sum(q.qsize() for q in queues.values())
+        capacity = maxsize + len(self.channels)
+        slots = asyncio.Semaphore(max(0, capacity - queued)) if maxsize > 0 else None
 
-        # Buffer for messages that couldn't be processed during delta coalescing
-        # (since asyncio.Queue doesn't support push_front)
-        pending: collections.deque[OutboundMessage] = collections.deque()
+        async def deliver(name: str, channel: BaseChannel) -> None:
+            queue = queues[name]
+            while True:
+                msg = await queue.get()
+                if slots is not None:
+                    slots.release()
+                await self._send_with_retry(channel, msg)
 
-        while True:
-            try:
-                # First check pending buffer before waiting on queue
-                if pending:
-                    msg = pending.popleft()
-                else:
-                    msg = await asyncio.wait_for(self.bus.consume_outbound(), timeout=1.0)
-
-                if msg.metadata.get("_progress"):
-                    if msg.metadata.get("_tool_hint") and not self.config.channels.send_tool_hints:
-                        continue
-                    if (
-                        not msg.metadata.get("_tool_hint")
-                        and not self.config.channels.send_progress
-                    ):
-                        continue
-
-                # Coalesce consecutive _stream_delta messages for the same (channel, chat_id)
-                # to reduce API calls and improve streaming latency
-                if msg.metadata.get("_stream_delta") and not msg.metadata.get("_stream_end"):
-                    msg, extra_pending = self._coalesce_stream_deltas(msg)
-                    pending.extend(extra_pending)
-
-                channel = self.channels.get(msg.channel)
-                if channel:
-                    await self._send_with_retry(channel, msg)
-                else:
+        async with asyncio.TaskGroup() as workers:
+            for name, channel in self.channels.items():
+                workers.create_task(deliver(name, channel), name=f"outbound:{name}")
+            while True:
+                if slots is not None:
+                    await slots.acquire()
+                msg = self._outbound_head or await self.bus.consume_outbound()
+                self._outbound_head = None
+                if msg.channel not in self.channels:
                     logger.warning("Unknown channel: {}", msg.channel)
+                elif self._outbound_enabled(msg):
+                    if msg.metadata.get("_stream_delta") and not msg.metadata.get("_stream_end"):
+                        msg, boundary = self._coalesce_stream_deltas(msg)
+                        self._outbound_head = boundary[0] if boundary else None
+                    queues[msg.channel].put_nowait(msg)
+                    continue
+                if slots is not None:
+                    slots.release()
 
-            except TimeoutError:
-                continue
-            except asyncio.CancelledError:
-                break
+    def _outbound_enabled(self, msg: OutboundMessage) -> bool:
+        if not msg.metadata.get("_progress"):
+            return True
+        if msg.metadata.get("_tool_hint"):
+            return self.config.channels.send_tool_hints
+        return self.config.channels.send_progress
 
     @staticmethod
     async def _send_once(channel: BaseChannel, msg: OutboundMessage) -> None:
@@ -356,52 +369,47 @@ class ChannelManager:
     def _coalesce_stream_deltas(
         self, first_msg: OutboundMessage
     ) -> tuple[OutboundMessage, list[OutboundMessage]]:
-        """Merge consecutive _stream_delta messages for the same (channel, chat_id).
-
-        This reduces the number of API calls when the queue has accumulated multiple
-        deltas, which happens when LLM generates faster than the channel can process.
-
-        Returns:
-            tuple of (merged_message, list_of_non_matching_messages)
-        """
-        target_key = (first_msg.channel, first_msg.chat_id)
-        combined_content = first_msg.content
-        final_metadata = dict(first_msg.metadata or {})
-        non_matching: list[OutboundMessage] = []
-
-        # Only merge consecutive deltas. As soon as we hit any other message,
-        # stop and hand that boundary back to the dispatcher via `pending`.
+        """Merge adjacent deltas with identical routing and rendering context."""
+        chunks = [first_msg.content]
+        metadata = first_msg.metadata
+        boundary = []
         while True:
             try:
                 next_msg = self.bus.outbound.get_nowait()
             except asyncio.QueueEmpty:
                 break
-
-            # Check if this message belongs to the same stream
-            same_target = (next_msg.channel, next_msg.chat_id) == target_key
-            is_delta = next_msg.metadata and next_msg.metadata.get("_stream_delta")
-            is_end = next_msg.metadata and next_msg.metadata.get("_stream_end")
-
-            if same_target and is_delta and not final_metadata.get("_stream_end"):
-                # Accumulate content
-                combined_content += next_msg.content
-                # If we see _stream_end, remember it and stop coalescing this stream
-                if is_end:
-                    final_metadata.update(next_msg.metadata or {})
-                    # Stream ended - stop coalescing this stream
-                    break
-            else:
-                # First non-matching message defines the coalescing boundary.
-                non_matching.append(next_msg)
+            next_meta = next_msg.metadata
+            # Ordinary end frames finalize already delivered text. Only a merge-next
+            # boundary can carry the coalesced text through _send_once as a delta.
+            merge_end = next_meta.get("_stream_end") and next_meta.get("_merge_next")
+            delta_meta = (
+                {
+                    k: v
+                    for k, v in next_meta.items()
+                    if k not in {"_stream_end", "_merge_next", "_resuming"}
+                }
+                if merge_end
+                else next_meta
+            )
+            if (
+                next_msg.channel != first_msg.channel
+                or next_msg.chat_id != first_msg.chat_id
+                or next_msg.reply_to != first_msg.reply_to
+                or next_msg.media
+                or next_msg.buttons
+                or not next_meta.get("_stream_delta")
+                or delta_meta != first_msg.metadata
+            ):
+                boundary.append(next_msg)
+                break
+            chunks.append(next_msg.content)
+            if merge_end:
+                metadata = next_meta
                 break
 
-        merged = OutboundMessage(
-            channel=first_msg.channel,
-            chat_id=first_msg.chat_id,
-            content=combined_content,
-            metadata=final_metadata,
-        )
-        return merged, non_matching
+        if len(chunks) == 1:
+            return first_msg, boundary
+        return replace(first_msg, content="".join(chunks), metadata=dict(metadata)), boundary
 
     async def _send_with_retry(
         self,
@@ -453,8 +461,16 @@ class ChannelManager:
                     )
                     return
                 delay = _SEND_RETRY_DELAYS[min(attempt - 1, len(_SEND_RETRY_DELAYS) - 1)]
+                if isinstance(e, RateLimitedSendError):
+                    delay = max(delay, e.retry_after)
                 if deadline is not None:
-                    delay = min(delay, max(0.0, deadline - loop.time()))
+                    remaining = deadline - loop.time()
+                    if isinstance(e, RateLimitedSendError) and delay > remaining:
+                        logger.warning(
+                            "Rate limit extends beyond delivery deadline for {}", msg.channel
+                        )
+                        return
+                    delay = min(delay, max(0.0, remaining))
                 attempt_label = str(attempt)
                 if deadline is None:
                     attempt_label = f"{attempt}/{max_attempts}"

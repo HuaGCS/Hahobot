@@ -21,7 +21,6 @@ def _make_channel(streaming: bool = True) -> FeishuChannel:
     )
     ch = FeishuChannel(config, MessageBus())
     ch._client = MagicMock()
-    ch._loop = None
     return ch
 
 
@@ -140,8 +139,8 @@ class TestSendDelta:
 
         await ch.send_delta("oc_chat1", "Hello ")
 
-        assert "oc_chat1" in ch._stream_bufs
-        buf = ch._stream_bufs["oc_chat1"]
+        assert ("oc_chat1", None, None) in ch._stream_bufs
+        buf = ch._stream_bufs[("oc_chat1", None, None)]
         assert buf.text == "Hello "
         assert buf.card_id == "card_new"
         assert buf.sequence == 1
@@ -155,7 +154,7 @@ class TestSendDelta:
         buf = _FeishuStreamBuf(
             text="Hello ", card_id="card_1", sequence=1, last_edit=time.monotonic()
         )
-        ch._stream_bufs["oc_chat1"] = buf
+        ch._stream_bufs[("oc_chat1", None, None)] = buf
 
         await ch.send_delta("oc_chat1", "world")
 
@@ -168,7 +167,7 @@ class TestSendDelta:
         buf = _FeishuStreamBuf(
             text="Hello ", card_id="card_1", sequence=1, last_edit=time.monotonic() - 1.0
         )
-        ch._stream_bufs["oc_chat1"] = buf
+        ch._stream_bufs[("oc_chat1", None, None)] = buf
 
         ch._client.cardkit.v1.card_element.content.return_value = _mock_content_response()
         await ch.send_delta("oc_chat1", "world")
@@ -189,13 +188,13 @@ class TestSendDelta:
 
         await ch.send_delta("oc_chat1", "Hello", metadata)
 
-        assert ch._stream_bufs["oc_chat1"].text == "Hello"
+        assert ch._stream_bufs[("oc_chat1", None, None)].text == "Hello"
         assert ch._stream_update_text_sync.call_count == 2
 
     @pytest.mark.asyncio
     async def test_stream_end_sends_final_update(self):
         ch = _make_channel()
-        ch._stream_bufs["oc_chat1"] = _FeishuStreamBuf(
+        ch._stream_bufs[("oc_chat1", None, None)] = _FeishuStreamBuf(
             text="Final content",
             card_id="card_1",
             sequence=3,
@@ -206,7 +205,7 @@ class TestSendDelta:
 
         await ch.send_delta("oc_chat1", "", metadata={"_stream_end": True})
 
-        assert "oc_chat1" not in ch._stream_bufs
+        assert ("oc_chat1", None, None) not in ch._stream_bufs
         ch._client.cardkit.v1.card_element.content.assert_called_once()
         ch._client.cardkit.v1.card.settings.assert_called_once()
         settings_call = ch._client.cardkit.v1.card.settings.call_args[0][0]
@@ -215,7 +214,7 @@ class TestSendDelta:
     @pytest.mark.asyncio
     async def test_stream_end_retry_skips_completed_final_update(self):
         ch = _make_channel()
-        ch._stream_bufs["oc_chat1"] = _FeishuStreamBuf(
+        ch._stream_bufs[("oc_chat1", None, None)] = _FeishuStreamBuf(
             text="Final content",
             card_id="card_1",
             sequence=3,
@@ -227,13 +226,13 @@ class TestSendDelta:
         with pytest.raises(RuntimeError, match="streaming-card close failed"):
             await ch.send_delta("oc_chat1", "", metadata)
 
-        buf = ch._stream_bufs["oc_chat1"]
+        buf = ch._stream_bufs[("oc_chat1", None, None)]
         assert buf.final_update_done is True
         assert ch._stream_update_text_sync.call_count == 1
 
         await ch.send_delta("oc_chat1", "", metadata)
 
-        assert "oc_chat1" not in ch._stream_bufs
+        assert ("oc_chat1", None, None) not in ch._stream_bufs
         assert ch._stream_update_text_sync.call_count == 1
         assert ch._close_streaming_mode_sync.call_count == 2
 
@@ -241,7 +240,7 @@ class TestSendDelta:
     async def test_stream_end_fallback_when_no_card_id(self):
         """If card creation failed, stream_end falls back to a plain card message."""
         ch = _make_channel()
-        ch._stream_bufs["oc_chat1"] = _FeishuStreamBuf(
+        ch._stream_bufs[("oc_chat1", None, None)] = _FeishuStreamBuf(
             text="Fallback content",
             card_id=None,
             sequence=0,
@@ -251,7 +250,7 @@ class TestSendDelta:
 
         await ch.send_delta("oc_chat1", "", metadata={"_stream_end": True})
 
-        assert "oc_chat1" not in ch._stream_bufs
+        assert ("oc_chat1", None, None) not in ch._stream_bufs
         ch._client.cardkit.v1.card_element.content.assert_not_called()
         ch._client.im.v1.message.create.assert_called_once()
 
@@ -263,7 +262,7 @@ class TestSendDelta:
             [{"tag": "markdown", "content": "two"}],
             [{"tag": "markdown", "content": "three"}],
         ]
-        ch._stream_bufs["oc_chat1"] = _FeishuStreamBuf(text="Fallback content")
+        ch._stream_bufs[("oc_chat1", None, None)] = _FeishuStreamBuf(text="Fallback content")
         ch._build_card_elements = MagicMock(return_value=[])
         ch._split_elements_by_table_limit = MagicMock(return_value=chunks)
         ch._send_message_sync = MagicMock(side_effect=["om_1", None, "om_2", "om_3"])
@@ -272,7 +271,7 @@ class TestSendDelta:
         with pytest.raises(RuntimeError, match="fallback streaming card"):
             await ch.send_delta("oc_chat1", "", metadata)
 
-        assert ch._stream_bufs["oc_chat1"].fallback_sent_count == 1
+        assert ch._stream_bufs[("oc_chat1", None, None)].fallback_sent_count == 1
 
         await ch.send_delta("oc_chat1", "", metadata)
 
@@ -280,7 +279,7 @@ class TestSendDelta:
             json.loads(call.args[3])["elements"] for call in ch._send_message_sync.call_args_list
         ]
         assert sent_elements == [chunks[0], chunks[1], chunks[1], chunks[2]]
-        assert "oc_chat1" not in ch._stream_bufs
+        assert ("oc_chat1", None, None) not in ch._stream_bufs
 
     @pytest.mark.asyncio
     async def test_stream_end_without_buf_is_noop(self):
@@ -293,7 +292,7 @@ class TestSendDelta:
         ch = _make_channel()
         await ch.send_delta("oc_chat1", "   ")
 
-        assert "oc_chat1" in ch._stream_bufs
+        assert ("oc_chat1", None, None) in ch._stream_bufs
         ch._client.cardkit.v1.card.create.assert_not_called()
 
     @pytest.mark.asyncio
@@ -302,13 +301,13 @@ class TestSendDelta:
         ch._client = None
         with pytest.raises(RuntimeError, match="client is not initialized"):
             await ch.send_delta("oc_chat1", "text")
-        assert "oc_chat1" not in ch._stream_bufs
+        assert ("oc_chat1", None, None) not in ch._stream_bufs
 
     @pytest.mark.asyncio
     async def test_sequence_increments_correctly(self):
         ch = _make_channel()
         buf = _FeishuStreamBuf(text="a", card_id="card_1", sequence=5, last_edit=0.0)
-        ch._stream_bufs["oc_chat1"] = buf
+        ch._stream_bufs[("oc_chat1", None, None)] = buf
 
         ch._client.cardkit.v1.card_element.content.return_value = _mock_content_response()
         await ch.send_delta("oc_chat1", "b")
@@ -336,3 +335,21 @@ class TestSendMessageReturnsId:
         ch._client.im.v1.message.create.return_value = resp
         result = ch._send_message_sync("chat_id", "oc_chat1", "text", '{"text":"hi"}')
         assert result is None
+
+
+@pytest.mark.asyncio
+async def test_interleaved_segments_close_their_own_card(monkeypatch):
+    ch = _make_channel()
+    cards = iter(("card-a", "card-b"))
+    closed = []
+    monkeypatch.setattr(ch, "_create_streaming_card_sync", lambda *_: next(cards))
+    monkeypatch.setattr(ch, "_stream_update_text_sync", lambda *_: True)
+    monkeypatch.setattr(
+        ch, "_close_streaming_mode_sync", lambda card, _: closed.append(card) or True
+    )
+    for segment in ("a", "b"):
+        await ch.send_delta("oc_chat", segment, {"_stream_id": segment})
+    for segment in ("b", "a"):
+        await ch.send_delta("oc_chat", "", {"_stream_end": True, "_stream_id": segment})
+    assert closed == ["card-b", "card-a"]
+    assert not ch._stream_bufs

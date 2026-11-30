@@ -11,14 +11,12 @@ import uuid
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 import tiktoken
 from loguru import logger
-
-# Module-level encoder instance — tiktoken has its own internal cache but
-# avoiding repeated get_encoding() calls removes the per-call lookup overhead.
 
 
 class _ApproxTokenEncoding:
@@ -32,7 +30,9 @@ class _ApproxTokenEncoding:
         return [0] * approx_tokens
 
 
+@cache
 def _load_token_encoding():
+    """Load the merge table only when token counting is first requested."""
     try:
         return tiktoken.get_encoding("cl100k_base")
     except Exception as exc:
@@ -43,9 +43,6 @@ def _load_token_encoding():
         return _ApproxTokenEncoding()
 
 
-_TIKTOKEN_ENC = _load_token_encoding()
-
-
 def estimate_text_tokens(text: str) -> int:
     """Estimate token count with the shared ``cl100k_base`` encoder.
 
@@ -54,7 +51,7 @@ def estimate_text_tokens(text: str) -> int:
     """
     if not text:
         return 0
-    return len(_TIKTOKEN_ENC.encode(text))
+    return len(_load_token_encoding().encode(text))
 
 
 def strip_think(text: str) -> str:
@@ -185,11 +182,11 @@ def truncate_text_to_tokens(text: str, max_tokens: int) -> str:
     """
     if max_tokens <= 0 or not text:
         return text
-    tokens = _TIKTOKEN_ENC.encode(text)
+    tokens = _load_token_encoding().encode(text)
     if len(tokens) <= max_tokens:
         return text
     try:
-        truncated = _TIKTOKEN_ENC.decode(tokens[:max_tokens])
+        truncated = _load_token_encoding().decode(tokens[:max_tokens])
     except Exception:
         # Approximate fallback encoder cannot round-trip decode; fall back to chars.
         return truncate_text(text, max_tokens * 4)
@@ -491,7 +488,7 @@ def estimate_prompt_tokens(
             parts.append(json.dumps(tools, ensure_ascii=False))
 
         per_message_overhead = len(messages) * 4
-        return len(_TIKTOKEN_ENC.encode("\n".join(parts))) + per_message_overhead
+        return len(_load_token_encoding().encode("\n".join(parts))) + per_message_overhead
     except Exception:
         return 0
 
@@ -528,7 +525,7 @@ def estimate_message_tokens(message: dict[str, Any]) -> int:
     if not payload:
         return 4
     try:
-        return max(4, len(_TIKTOKEN_ENC.encode(payload)) + 4)
+        return max(4, len(_load_token_encoding().encode(payload)) + 4)
     except Exception:
         return max(4, len(payload) // 4 + 4)
 

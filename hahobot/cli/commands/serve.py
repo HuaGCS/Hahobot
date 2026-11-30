@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 import typer
@@ -272,14 +273,12 @@ def gateway(
         )
         http_server.update_runtime_workspace(reloaded.workspace_path)
 
+    restart_requested = asyncio.Event()
+
     async def _restart_runtime_process() -> None:
-        """Schedule an in-place restart after the admin response is flushed."""
-
-        async def _do_restart() -> None:
-            await asyncio.sleep(1)
-            os.execv(sys.executable, [sys.executable, "-m", "hahobot"] + sys.argv[1:])
-
-        asyncio.create_task(_do_restart())
+        # The HTTP handler returns immediately. AppRunner.cleanup() drains the
+        # response and the gateway owner closes its resources before exec.
+        restart_requested.set()
 
     def _pick_heartbeat_target() -> tuple[str, str]:
         """Pick a routable channel/chat target for heartbeat-triggered messages."""
@@ -386,27 +385,44 @@ def gateway(
     )
     console.print(f"[green]✓[/green] Dream: {dream_cfg.describe_schedule()}")
 
-    async def run():
-        try:
+    async def run() -> None:
+        async with AsyncExitStack() as shutdown:
+            # Registered in reverse shutdown order so every owner gets a chance
+            # to close even if another cleanup raises.
+            shutdown.push_async_callback(star_office_tracker.aclose)
+            shutdown.push_async_callback(agent.close_mcp)
+            shutdown.push_async_callback(channels.stop_all)
+            shutdown.push_async_callback(http_server.stop)
+            if webui_broadcaster is not None:
+                shutdown.push_async_callback(webui_broadcaster.close)
+            shutdown.callback(agent.stop)
+            shutdown.callback(cron.stop)
+            shutdown.callback(heartbeat.stop)
+
             await cron.start()
             await heartbeat.start()
             await http_server.start()
             star_office_tracker.publish_current()
-            await asyncio.gather(
-                agent.run(),
-                channels.start_all(),
-            )
-        except KeyboardInterrupt:
-            console.print("\nShutting down...")
-        finally:
-            if webui_broadcaster is not None:
-                await webui_broadcaster.close()
-            await agent.close_mcp()
-            heartbeat.stop()
-            cron.stop()
-            agent.stop()
-            await http_server.stop()
-            await channels.stop_all()
-            await star_office_tracker.aclose()
+            agent_task = asyncio.create_task(agent.run())
+            channel_task = asyncio.create_task(channels.start_all())
+            workers = asyncio.gather(agent_task, channel_task)
+            restart = asyncio.create_task(restart_requested.wait())
+            try:
+                await asyncio.wait((workers, restart), return_when=asyncio.FIRST_COMPLETED)
+                if workers.done():
+                    await workers
+            finally:
+                restart.cancel()
+                agent_task.cancel()
+                channel_task.cancel()
+                await asyncio.gather(
+                    restart, workers, agent_task, channel_task, return_exceptions=True
+                )
 
-    asyncio.run(run())
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        console.print("\nShutting down...")
+        return
+    if restart_requested.is_set():
+        os.execv(sys.executable, [sys.executable, "-m", "hahobot", *sys.argv[1:]])

@@ -14,6 +14,7 @@ from loguru import logger
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import BaseChannel
+from hahobot.channels.streaming import StreamBufferMixin, StreamKey, stream_buffer_key
 from hahobot.command.builtin import build_help_text
 from hahobot.config.paths import get_media_dir
 from hahobot.config.schema import DiscordConfig, DiscordInstanceConfig
@@ -37,14 +38,11 @@ TYPING_INTERVAL_S = 8
 
 
 @dataclass
-class _StreamBuf:
+class _StreamBuf(StreamBufferMixin):
     """Per-chat streaming accumulator for progressive Discord message edits."""
 
-    text: str = ""
     message: Any | None = None
     last_edit: float = 0.0
-    stream_id: str | None = None
-    last_delivery_id: str | None = None
     final_primary_done: bool = False
     final_followup_index: int = 0
 
@@ -288,7 +286,7 @@ class DiscordChannel(BaseChannel):
         self._bot_user_id: str | None = None
         self._pending_reactions: dict[str, Any] = {}
         self._working_emoji_tasks: dict[str, asyncio.Task[None]] = {}
-        self._stream_bufs: dict[str, _StreamBuf] = {}
+        self._stream_bufs: dict[StreamKey, _StreamBuf] = {}
 
     async def start(self) -> None:
         """Start the Discord client."""
@@ -376,32 +374,27 @@ class DiscordChannel(BaseChannel):
             raise RuntimeError("Discord client is not ready")
 
         meta = metadata or {}
-        stream_id = meta.get("_stream_id")
+        key = stream_buffer_key(chat_id, meta)
 
         if meta.get("_stream_end"):
-            buf = self._stream_bufs.get(chat_id)
-            if not buf or not buf.text:
+            buf = self._stream_bufs.get(key)
+            if not buf:
                 return
-            if stream_id is not None and buf.stream_id is not None and buf.stream_id != stream_id:
+            if not buf.text.strip():
+                self._stream_bufs.pop(key, None)
                 return
             if buf.message is None:
                 raise RuntimeError("Discord stream has no primary message")
             await self._finalize_stream(chat_id, buf)
+            self._stream_bufs.pop(key, None)
             return
 
-        buf = self._stream_bufs.get(chat_id)
-        if buf is None or (
-            stream_id is not None and buf.stream_id is not None and buf.stream_id != stream_id
-        ):
-            buf = _StreamBuf(stream_id=stream_id)
-            self._stream_bufs[chat_id] = buf
-        elif buf.stream_id is None:
-            buf.stream_id = stream_id
+        buf = self._stream_bufs.get(key)
+        if buf is None:
+            buf = _StreamBuf()
+            self._stream_bufs[key] = buf
 
-        delivery_id = meta.get("_delivery_id")
-        if delivery_id is None or delivery_id != buf.last_delivery_id:
-            buf.text += delta
-            buf.last_delivery_id = delivery_id
+        buf.append_delta(delta, meta.get("_delivery_id"))
         if not buf.text.strip():
             return
 
@@ -501,7 +494,6 @@ class DiscordChannel(BaseChannel):
         """Commit the final streamed content and flush overflow chunks."""
         chunks = DiscordBotClient._build_chunks(buf.text, [], False)
         if not chunks:
-            self._stream_bufs.pop(chat_id, None)
             return
 
         if not buf.final_primary_done:
@@ -522,7 +514,6 @@ class DiscordChannel(BaseChannel):
                 await target.send(content=chunks[chunk_index])
                 buf.final_followup_index += 1
 
-        self._stream_bufs.pop(chat_id, None)
         await self._stop_typing(chat_id)
         await self._clear_reactions(chat_id)
 

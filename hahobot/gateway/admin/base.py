@@ -16,8 +16,7 @@ from markupsafe import Markup
 
 from hahobot.agent.i18n import language_label, normalize_language_code
 from hahobot.agent.i18n import text as i18n_text
-from hahobot.config.loader import _migrate_config, load_runtime_config
-from hahobot.config.schema import Config
+from hahobot.config.loader import _migrate_config
 from hahobot.gateway.admin.constants import (
     _ADMIN_CONFIG_PATH_KEY,
     _ADMIN_COOKIE,
@@ -29,6 +28,7 @@ from hahobot.gateway.admin.constants import (
     _LEGACY_ADMIN_COOKIE,
     _LEGACY_ADMIN_LANG_COOKIE,
 )
+from hahobot.gateway.admin.request_config import _REQUEST_CONFIG_KEY, _load_current_config
 from hahobot.gateway.admin.security import (
     _LOGIN_CSRF_COOKIE,
     _admin_auth_key,
@@ -49,10 +49,6 @@ def _runtime_workspace(request: web.Request) -> Path:
     return Path(request.app[_ADMIN_WORKSPACE_KEY])
 
 
-def _load_current_config(request: web.Request) -> Config:
-    return load_runtime_config(_current_config_path(request))
-
-
 def _load_raw_config_data(request: web.Request) -> dict[str, Any]:
     path = _current_config_path(request)
     if not path.exists():
@@ -68,6 +64,7 @@ def _save_raw_config_data(request: web.Request, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     content = _pretty_json(data) + "\n"
     _write_text_atomic(path, content, mode_mask=0o600)
+    request.pop(_REQUEST_CONFIG_KEY, None)
 
 
 def _admin_enabled(request: web.Request) -> bool:
