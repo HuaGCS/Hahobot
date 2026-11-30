@@ -58,8 +58,7 @@ class DispatchRuntimeManager:
 
     def turn_key(self, msg: InboundMessage, key: str) -> str:
         if msg.channel == "system":
-            channel, chat_id = self.loop._turn_runtime._system_origin(msg.chat_id)
-            return f"{channel}:{chat_id}"
+            return self.loop._turn_runtime._system_session_key(msg)
         return key
 
     async def run(self) -> None:
@@ -68,13 +67,14 @@ class DispatchRuntimeManager:
         # Connect MCP servers in the background so a slow/hung server cannot block
         # the consume loop from starting (or stall Ctrl+C shutdown). connect() is
         # idempotent and the per-message path reconnects lazily if needed.
-        self.schedule_background(self.loop._connect_mcp())
+        self.loop._schedule_instance_background(self.loop._connect_mcp())
         logger.info("Agent loop started")
 
         while self.loop._running:
-            self.loop.auto_compact.schedule_scan_if_due(
-                self.loop._schedule_background, self.active_session_keys
-            )
+            if not self.loop.workspace_gate.switching:
+                self.loop.auto_compact.schedule_scan_if_due(
+                    self.loop._schedule_background, self.active_session_keys
+                )
             try:
                 msg = await asyncio.wait_for(self.loop.bus.consume_inbound(), timeout=1.0)
             except TimeoutError:
@@ -87,21 +87,38 @@ class DispatchRuntimeManager:
                 logger.warning("Error consuming inbound message: {}, continuing...", exc)
                 continue
 
-            msg = self.loop._normalize_session_message(msg)
-            ctx = self.loop._command_context(
-                msg,
-                session=self.loop.sessions.get_or_create(msg.session_key),
-            )
-            if self.loop._command_router.is_priority(ctx.raw):
-                result = await self.loop._command_router.dispatch_priority(ctx)
-                if result is not None:
-                    await self.loop.bus.publish_outbound(result)
+            if self.loop._command_router.is_priority(msg.content):
+                async with self.loop.workspace_operation(
+                    interrupt=msg.content.strip().lower() == "/stop"
+                ):
+                    msg = self.loop._normalize_session_message(msg)
+                    ctx = self.loop._command_context(
+                        msg, session=self.loop.sessions.get_or_create(msg.session_key)
+                    )
+                    result = await self.loop._command_router.dispatch_priority(ctx)
+                    if result is not None:
+                        await self.loop.bus.publish_outbound(result)
                 continue
 
-            task = asyncio.create_task(self.loop._dispatch(msg))
-            key = self.turn_key(msg, msg.session_key)
-            self.loop._active_tasks.setdefault(key, []).append(task)
-            task.add_done_callback(lambda done, key=key: self.discard_active_task(key, done))
+            routed = self.loop._normalize_session_message(msg)
+            key = self.turn_key(routed, routed.session_key)
+            task = asyncio.create_task(self._dispatch_queued(msg, key))
+            self._track_inbound(key, task)
+
+    def _track_inbound(self, key: str, task: asyncio.Task) -> None:
+        self.loop._active_tasks.setdefault(key, []).append(task)
+        task.add_done_callback(lambda done: self.discard_active_task(key, done))
+
+    async def _dispatch_queued(self, msg: InboundMessage, tracked_key: str) -> None:
+        async with self.loop.workspace_operation():
+            routed = self.loop._normalize_session_message(msg)
+            key = self.turn_key(routed, routed.session_key)
+            if key != tracked_key:
+                # A workspace cutover can drop a /session use override while queued.
+                task = asyncio.current_task()
+                self.discard_active_task(tracked_key, task)
+                self._track_inbound(key, task)
+            await self.loop._dispatch(routed)
 
     async def handle_stop(self, msg: InboundMessage) -> None:
         """Cancel all active tasks and subagents for the session."""
@@ -177,57 +194,65 @@ class DispatchRuntimeManager:
 
     async def dispatch(self, msg: InboundMessage) -> None:
         """Process a message: per-session serial, cross-session concurrent."""
-        msg = self.loop._normalize_session_message(msg)
-        key = self.turn_key(msg, msg.session_key)
-        async with self.turn_guard(msg, key):
-            try:
-                on_stream, on_stream_end = self._stream_callbacks(msg)
-                response = await self.loop._process_message(
-                    msg,
-                    session_key=key,
-                    on_stream=on_stream,
-                    on_stream_end=on_stream_end,
-                )
-                if response is not None:
-                    await self.loop.bus.publish_outbound(response)
-                elif msg.channel == "cli":
+        async with self.loop.workspace_operation():
+            if (
+                msg.channel == "system"
+                and msg.metadata.get("_workspace_generation", self.loop.workspace_gate.generation)
+                != self.loop.workspace_gate.generation
+            ):
+                # The old workspace already holds this durable subagent result.
+                return
+            msg = self.loop._normalize_session_message(msg)
+            key = self.turn_key(msg, msg.session_key)
+            async with self.turn_guard(msg, key):
+                try:
+                    on_stream, on_stream_end = self._stream_callbacks(msg)
+                    response = await self.loop._process_message(
+                        msg,
+                        session_key=key,
+                        on_stream=on_stream,
+                        on_stream_end=on_stream_end,
+                    )
+                    if response is not None:
+                        await self.loop.bus.publish_outbound(response)
+                    elif msg.channel == "cli":
+                        await self.loop.bus.publish_outbound(
+                            OutboundMessage(
+                                channel=msg.channel,
+                                chat_id=msg.chat_id,
+                                content="",
+                                metadata=msg.metadata or {},
+                            )
+                        )
+                except ExternalHookBridgeBlocked as exc:
+                    logger.info("External hook blocked session {}: {}", msg.session_key, exc)
                     await self.loop.bus.publish_outbound(
                         OutboundMessage(
                             channel=msg.channel,
                             chat_id=msg.chat_id,
-                            content="",
-                            metadata=msg.metadata or {},
+                            content=str(exc)
+                            or text(
+                                self.loop._get_session_language(
+                                    self.loop.sessions.get_or_create(msg.session_key)
+                                ),
+                                "generic_error",
+                            ),
                         )
                     )
-            except ExternalHookBridgeBlocked as exc:
-                logger.info("External hook blocked session {}: {}", msg.session_key, exc)
-                await self.loop.bus.publish_outbound(
-                    OutboundMessage(
-                        channel=msg.channel,
-                        chat_id=msg.chat_id,
-                        content=str(exc)
-                        or text(
-                            self.loop._get_session_language(
-                                self.loop.sessions.get_or_create(msg.session_key)
+                except Exception:
+                    logger.exception("Error processing message for session {}", msg.session_key)
+                    await self.loop.bus.publish_outbound(
+                        OutboundMessage(
+                            channel=msg.channel,
+                            chat_id=msg.chat_id,
+                            content=text(
+                                self.loop._get_session_language(
+                                    self.loop.sessions.get_or_create(msg.session_key)
+                                ),
+                                "generic_error",
                             ),
-                            "generic_error",
-                        ),
+                        )
                     )
-                )
-            except Exception:
-                logger.exception("Error processing message for session {}", msg.session_key)
-                await self.loop.bus.publish_outbound(
-                    OutboundMessage(
-                        channel=msg.channel,
-                        chat_id=msg.chat_id,
-                        content=text(
-                            self.loop._get_session_language(
-                                self.loop.sessions.get_or_create(msg.session_key)
-                            ),
-                            "generic_error",
-                        ),
-                    )
-                )
 
     def track_background_task(self, task: asyncio.Task) -> asyncio.Task:
         """Track a background task until completion."""
@@ -237,7 +262,7 @@ class DispatchRuntimeManager:
 
     def schedule_background(self, coro) -> asyncio.Task:
         """Schedule a coroutine as a tracked background task."""
-        task = asyncio.create_task(coro)
+        task = self.loop.workspace_gate.spawn(coro)
         return self.track_background_task(task)
 
     def _stream_callbacks(self, msg: InboundMessage):

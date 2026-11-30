@@ -10,7 +10,7 @@ import time
 import uuid
 from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from datetime import datetime
 from functools import partial
@@ -283,6 +283,7 @@ class CronService:
         max_sleep_ms: int = 300_000,  # 5 minutes
     ):
         self.store_path = store_path
+        self.workspace_gate = None
         self.on_job = on_job
         self._store: CronStore | None = None
         self._last_signature = _EMPTY_STORE_SIGNATURE
@@ -746,7 +747,8 @@ class CronService:
                 return
             self._timer_execution_tasks.add(task)
             try:
-                await self._on_timer()
+                async with self.workspace_gate.use() if self.workspace_gate else nullcontext():
+                    await self._on_timer()
             finally:
                 self._timer_execution_tasks.discard(task)
 
@@ -1037,7 +1039,11 @@ class CronService:
         return job
 
     async def run_job(self, job_id: str, force: bool = False) -> bool:
-        """Manually run a job."""
+        """Manually run a job in its admitted workspace, including outcome persistence."""
+        async with self.workspace_gate.use() if self.workspace_gate else nullcontext():
+            return await self._run_manual_job(job_id, force)
+
+    async def _run_manual_job(self, job_id: str, force: bool) -> bool:
         store_token = _STORE_PATH_OVERRIDE.set(self._effective_store_path())
         detached: CronJob | None = None
         execution_completed = False

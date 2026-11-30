@@ -6,7 +6,8 @@ import asyncio
 import dataclasses
 import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -67,6 +68,7 @@ if TYPE_CHECKING:
     from hahobot.agent.memory import MemoryStore
     from hahobot.config.schema import (
         ChannelsConfig,
+        Config,
         DreamConfig,
         ExecToolConfig,
         ImageGenConfig,
@@ -236,6 +238,7 @@ class AgentLoop:
         unified_session: bool = False,
         disabled_skills: list[str] | None = None,
         dream_config: DreamConfig | None = None,
+        startup_config: Config | None = None,
     ):
         from hahobot.config.schema import (
             DreamConfig,
@@ -333,6 +336,12 @@ class AgentLoop:
             provider=provider,
         )
         self.sessions = session_manager or SessionManager(workspace)
+        self.workspace_gate = self.sessions.workspace_gate
+        if cron_service is not None:
+            cron_service.workspace_gate = self.workspace_gate
+        self.host_config_apply: (
+            Callable[[Config, bool, Callable[[Config], Awaitable[None]]], Awaitable[None]] | None
+        ) = None
         self.runner = AgentRunner(provider)
         self.tools = ToolRegistry()
         self.exec_approval_store = ExecApprovalStore(
@@ -356,6 +365,8 @@ class AgentLoop:
             model_roles=dict(self.subagent_config.models),
             approval_store=self.exec_approval_store,
         )
+        self.subagents.workspace_gate = self.workspace_gate
+        self.subagents.record_result = self._record_subagent_result
         self._tool_runtime = ToolRuntimeManager(
             loop=self,
             tools=self.tools,
@@ -384,7 +395,7 @@ class AgentLoop:
         self._checkpoint_runtime = CheckpointRuntimeManager(self)
         self._background_runtime = BackgroundRuntimeManager(self)
         self._mcp_facade_runtime = MCPFacadeRuntimeManager(self)
-        self._runtime_config = RuntimeConfigManager(self)
+        self._runtime_config = RuntimeConfigManager(self, startup_config)
         self._run_runtime = RunRuntimeManager(self)
         self._response_runtime = ResponseRuntimeManager(self)
         self._session_runtime = SessionRuntimeManager(self)
@@ -404,7 +415,7 @@ class AgentLoop:
                 config,
                 state_root=self._shared_memory_state_root(),
                 persona_names=self.context.list_personas,
-                schedule_background=self._schedule_background,
+                schedule_background=self._schedule_instance_background,
             ),
             memory_router_factory=MemoryRouter,
         )
@@ -675,6 +686,14 @@ class AgentLoop:
         """Apply hot-reloadable config to the current agent instance."""
         return self._runtime_config_manager().apply_runtime_config(config)
 
+    @asynccontextmanager
+    async def workspace_operation(self, *, interrupt: bool = False) -> AsyncIterator[None]:
+        """Apply detected config revisions before admitting an independent turn."""
+        if not self.workspace_gate.using and not (interrupt and not self.workspace_gate.idle):
+            await self._reload_runtime_config_if_needed()
+        async with self.workspace_gate.use(interrupt=interrupt):
+            yield
+
     async def reload_runtime_config(self, config=None, *, force: bool = False) -> None:
         """Public wrapper for applying hot-reloadable runtime config."""
         await self._runtime_config_manager().reload_runtime_config(config, force=force)
@@ -728,6 +747,12 @@ class AgentLoop:
         "handle_mcp_command",
         "Handle MCP inspection commands.",
     )
+
+    def _record_subagent_result(self, msg: InboundMessage) -> None:
+        session = self.sessions.get_or_create(self._turn_runtime._system_session_key(msg))
+        if self._turn_runtime._persist_subagent_followup(session, msg):
+            self.sessions.save(session)
+        msg.metadata["_workspace_generation"] = self.workspace_gate.generation
 
     async def _record_proactive_delivery(self, msg: OutboundMessage) -> None:
         """Persist delivered proactive output into the target channel session."""
@@ -965,6 +990,10 @@ class AgentLoop:
     def _track_background_task(self, task: asyncio.Task) -> asyncio.Task:
         """Track a background task until completion."""
         return self._background_runtime_manager().track_background_task(task)
+
+    def _schedule_instance_background(self, coro) -> asyncio.Task:
+        """Shared Mem0 state and its retry workers belong to the instance."""
+        return self._track_background_task(asyncio.create_task(coro))
 
     def _schedule_background(self, coro) -> asyncio.Task:
         """Schedule a coroutine as a tracked background task (drained on shutdown)."""

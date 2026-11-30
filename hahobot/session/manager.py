@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import copy
 import json
 import os
 import shutil
@@ -18,10 +19,33 @@ from loguru import logger
 
 from hahobot.config.paths import get_legacy_sessions_dir
 from hahobot.session.temporary import is_temporary_session_key
+from hahobot.session.workspace import WorkspaceGate
 from hahobot.utils.helpers import ensure_dir, find_legal_message_start, safe_filename
 
 SESSION_CACHE_MAX_SIZE = 128
 TEMPORARY_SESSION_CACHE_MAX_SIZE = 32
+_TURN_RECOVERY_KEYS = {
+    "pending_user_turn",
+    "runtime_checkpoint",
+    "_pending_user_turn",
+    "_runtime_checkpoint",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _StorageBinding:
+    root: Path
+    manager: int
+    generation: int
+
+
+class _TranscriptBinding:
+    """Shared by live handles, including snapshots made before deletion or clear."""
+
+    retired = False
+
+    def __deepcopy__(self, memo):
+        return self
 
 
 @dataclass
@@ -37,6 +61,12 @@ class Session:
     _persisted_message_count: int = field(default=0, init=False, repr=False)
     _persisted_metadata_state: str = field(default="", init=False, repr=False)
     _requires_full_save: bool = field(default=False, init=False, repr=False)
+    _transcript: _TranscriptBinding | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _storage_binding: _StorageBinding | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         # Persisted sessions can contain ``"metadata": null`` (or another
@@ -150,10 +180,13 @@ class SessionManager:
     """
 
     def __init__(self, workspace: Path):
+        self.workspace_gate = WorkspaceGate()
+        self._storage_binding = _StorageBinding(workspace.resolve(), id(self), 0)
         self.workspace = workspace
         self.sessions_dir = ensure_dir(self.workspace / "sessions")
         self.legacy_sessions_dir = get_legacy_sessions_dir()
         self._turn_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._transcripts: WeakValueDictionary[str, _TranscriptBinding] = WeakValueDictionary()
         self._cache: OrderedDict[str, Session] = OrderedDict()
         # Evicted sessions that active callers still hold stay discoverable by
         # identity, without keeping inactive sessions alive indefinitely.
@@ -168,6 +201,7 @@ class SessionManager:
         return self._turn_locks.setdefault(key, asyncio.Lock())
 
     def _remember_temporary(self, session: Session) -> None:
+        self._bind(session)
         self._temporary_sessions[session.key] = session
         self._temporary_sessions.move_to_end(session.key)
         while len(self._temporary_sessions) > TEMPORARY_SESSION_CACHE_MAX_SIZE:
@@ -175,12 +209,25 @@ class SessionManager:
 
     def _remember(self, session: Session) -> None:
         """Keep recent sessions strongly cached without duplicating live objects."""
+        self._bind(session)
         self._overflow_cache.pop(session.key, None)
         self._cache[session.key] = session
         self._cache.move_to_end(session.key)
         while len(self._cache) > self._max_cached_sessions:
             key, evicted = self._cache.popitem(last=False)
             self._overflow_cache[key] = evicted
+
+    def _bind(self, session: Session) -> None:
+        session._storage_binding = self._storage_binding
+        binding = self._transcripts.get(session.key)
+        if binding is None:
+            binding = self._transcripts[session.key] = _TranscriptBinding()
+        session._transcript = binding
+
+    def _retire_transcript(self, key: str) -> None:
+        binding = self._transcripts.pop(key, None)
+        if binding is not None:
+            binding.retired = True
 
     def _cached(self, key: str) -> Session | None:
         session = self._cache.get(key)
@@ -195,8 +242,18 @@ class SessionManager:
 
     def rebind_workspace(self, workspace: Path) -> None:
         """Repoint session storage to a new workspace root."""
+        root = workspace.resolve()
+        if root != self._storage_binding.root and not self.workspace_gate.idle:
+            raise RuntimeError(
+                "Cannot rebind session storage while workspace operations are active"
+            )
+        new_directory = ensure_dir(workspace / "sessions")
+        if root != self._storage_binding.root:
+            self.workspace_gate.generation += 1
+            self._transcripts.clear()
+        self._storage_binding = _StorageBinding(root, id(self), self.workspace_gate.generation)
         self.workspace = workspace
-        self.sessions_dir = ensure_dir(self.workspace / "sessions")
+        self.sessions_dir = new_directory
         self._cache.clear()
         self._overflow_cache.clear()
         self._temporary_sessions.clear()
@@ -574,7 +631,16 @@ class SessionManager:
             return None
 
     def save(self, session: Session) -> None:
-        """Save a session to disk."""
+        """Save a session to the workspace that admitted it."""
+        if session._transcript is not None and session._transcript.retired:
+            raise ValueError("Session has been cleared or deleted")
+        owner = session._storage_binding
+        if owner is not None and (
+            owner.root != self._storage_binding.root
+            or owner.manager == id(self)
+            and owner.generation != self.workspace_gate.generation
+        ):
+            raise ValueError("Session belongs to a different workspace generation")
         if is_temporary_session_key(session.key):
             self._remember_temporary(session)
             return
@@ -614,6 +680,38 @@ class SessionManager:
         self._cache.pop(key, None)
         self._overflow_cache.pop(key, None)
 
+    def clear_session(self, key: str) -> None:
+        """Reset a settled conversation while retaining its persona and preferences."""
+        source = self.get_or_create(key)
+        discarded = _TURN_RECOVERY_KEYS | {"working_checkpoint", "_last_summary"}
+        cleared = Session(
+            key=key,
+            created_at=source.created_at,
+            metadata={k: v for k, v in source.metadata.items() if k not in discarded},
+        )
+        cleared._requires_full_save = True
+        self.save(cleared)
+        self._retire_transcript(key)
+        self._bind(cleared)
+
+    def fork_session(self, source_key: str, fork_key: str) -> None:
+        """Persist an independent snapshot without giving the copy a pending turn."""
+        if self._cached(fork_key) is not None or self._get_session_path(fork_key).exists():
+            raise FileExistsError(f"Session already exists: {fork_key}")
+        source = self.get_or_create(source_key)
+        fork = Session(
+            key=fork_key,
+            messages=copy.deepcopy(source.messages),
+            metadata=copy.deepcopy(source.metadata),
+            last_consolidated=source.last_consolidated,
+        )
+        for marker in _TURN_RECOVERY_KEYS:
+            fork.metadata.pop(marker, None)
+        working = fork.metadata.get("working_checkpoint")
+        if isinstance(working, dict) and working.get("status") in ("pending", "running"):
+            fork.metadata.pop("working_checkpoint")
+        self.save(fork)
+
     def delete_session(self, key: str) -> bool:
         """Delete a session's persisted file(s) and drop it from the cache.
 
@@ -622,23 +720,25 @@ class SessionManager:
         reappear via :meth:`list_sessions`. Returns True if any file was removed.
         """
         if is_temporary_session_key(key):
+            self._retire_transcript(key)
             return self._temporary_sessions.pop(key, None) is not None
 
-        self._cache.pop(key, None)
-        self._overflow_cache.pop(key, None)
         removed = False
-        for path in (
-            self._get_session_path(key),
-            self._get_legacy_lossy_path(key),
-            self._get_legacy_session_path(key),
-        ):
+        # Remove legacy locations first so a failed unlink cannot resurrect old
+        # history through the migration path after the primary file is deleted.
+        primary = self._get_session_path(key)
+        for path in (self._get_legacy_lossy_path(key), self._get_legacy_session_path(key), primary):
+            if path != primary and path.exists():
+                stored_key = self._stored_key_for_path(path)
+                if stored_key and stored_key != key:
+                    continue
             try:
                 path.unlink()
                 removed = True
             except FileNotFoundError:
                 continue
-            except OSError:
-                continue
+        self.invalidate(key)
+        self._retire_transcript(key)
         return removed
 
     def list_sessions(self) -> list[dict[str, Any]]:

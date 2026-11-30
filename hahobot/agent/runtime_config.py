@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -10,14 +12,17 @@ from hahobot.agent.tools.policy import RuntimeToolPolicy
 
 if TYPE_CHECKING:
     from hahobot.agent.loop import AgentLoop
-    from hahobot.config.schema import MemoryConfig
+    from hahobot.config.schema import Config, MemoryConfig
 
 
 class RuntimeConfigManager:
     """Own hot-reloadable runtime config application for one AgentLoop."""
 
-    def __init__(self, loop: AgentLoop) -> None:
+    def __init__(self, loop: AgentLoop, startup_config: Config | None = None) -> None:
         self.loop = loop
+        self._reload_lock = asyncio.Lock()
+        self._applied_config = startup_config.model_copy(deep=True) if startup_config else None
+        self._workspace_override = startup_config._workspace_override if startup_config else None
 
     def sync_tool_runtime_state(self) -> None:
         """Keep the delegated tool runtime aligned with mutable loop settings."""
@@ -48,6 +53,8 @@ class RuntimeConfigManager:
 
     def rebind_runtime_workspace(self, workspace: Path) -> None:
         """Switch runtime-bound workspace references in place."""
+        # Prepare the new transcript directory before changing any other bindings.
+        self.loop.sessions.rebind_workspace(workspace)
         self.loop.workspace = workspace
         self.loop._mcp_runtime.update_runtime(workspace=workspace)
         self.loop.voice_replies.update_runtime(
@@ -60,7 +67,6 @@ class RuntimeConfigManager:
             disabled_skills=self.loop._disabled_skills,
         )
         self.sync_tool_runtime_state()
-        self.loop.sessions.rebind_workspace(workspace)
         self.loop.memory_consolidator.rebind_runtime(
             workspace=workspace,
             sessions=self.loop.sessions,
@@ -187,43 +193,86 @@ class RuntimeConfigManager:
 
     async def reload_runtime_config(self, config=None, *, force: bool = False) -> None:
         """Public wrapper for applying hot-reloadable runtime config."""
-        if config is not None:
-            if self.loop.config_path and self.loop.config_path.exists():
-                self.loop._runtime_config_mtime_ns = self.loop.config_path.stat().st_mtime_ns
-            if self.apply_runtime_config(config):
-                await self.loop._reset_mcp_connections()
-            await self.loop.memory_router.start()
+        gate = self.loop.workspace_gate
+        if gate.using:
+            if config is not None or force:
+                raise RuntimeError(
+                    "Cannot reload runtime config inside an active workspace operation"
+                )
             return
-        await self.reload_runtime_config_if_needed(force=force)
+        if config is None and self.loop.config_path is None:
+            return
+
+        def file_revision() -> int | None:
+            if self.loop.config_path is not None:
+                try:
+                    return self.loop.config_path.stat().st_mtime_ns
+                except FileNotFoundError:
+                    pass
+            return None
+
+        if config is None and not force and file_revision() == self.loop._runtime_config_mtime_ns:
+            return
+        async with self._reload_lock:
+            revision = file_revision()
+            if config is None:
+                if not force and revision == self.loop._runtime_config_mtime_ns:
+                    return
+                if revision is None:
+                    await self.loop._reset_mcp_connections()
+                    self.loop._mcp_servers = {}
+                    self.loop._runtime_config_mtime_ns = None
+                    return
+                from hahobot.config.loader import load_runtime_config
+
+                config = load_runtime_config(
+                    self.loop.config_path, workspace_override=self._workspace_override
+                )
+
+            changed = config.workspace_path.resolve() != self.loop.workspace.resolve()
+            async with gate.switch() if changed else nullcontext():
+                # MCP transports belong to the old execution environment. Cancellation or
+                # failure during their shutdown must leave every published workspace at A.
+                if changed:
+                    await self.loop._reset_mcp_connections()
+
+                async def apply_agent(settings: Config) -> None:
+                    if self.apply_runtime_config(settings) and not changed:
+                        await self.loop._reset_mcp_connections()
+                    await self.loop.memory_router.start()
+
+                if self.loop.host_config_apply is not None:
+                    await self.loop.host_config_apply(config, changed, apply_agent)
+                else:
+                    previous_workspace = self.loop.workspace
+                    if changed and self.loop.cron_service is not None:
+                        await self.loop.cron_service.rebind_store_async(
+                            config.workspace_path / "cron" / "jobs.json"
+                        )
+                    try:
+                        await apply_agent(config)
+                    except BaseException:
+                        if changed:
+                            if self.loop.cron_service is not None:
+                                await self.loop.cron_service.rebind_store_async(
+                                    previous_workspace / "cron" / "jobs.json"
+                                )
+                            if self.loop.workspace != previous_workspace:
+                                restored = self._applied_config
+                                if restored is None:
+                                    # Direct AgentLoop construction may not have a Config.
+                                    restored = config.model_copy(deep=True)
+                                    restored.agents.defaults.workspace = str(previous_workspace)
+                                self.apply_runtime_config(restored)
+                        raise
+                if changed:
+                    self.loop._session_route_overrides.clear()
+                    self.loop.exec_approval_store.discard_workspace_requests()
+                self._applied_config = config.model_copy(deep=True)
+                self.loop._runtime_config_mtime_ns = revision
 
     async def reload_runtime_config_if_needed(self, *, force: bool = False) -> None:
-        """Reload hot-reloadable config from the active config file when it changes."""
-        if self.loop.config_path is None:
-            return
-
-        try:
-            mtime_ns = self.loop.config_path.stat().st_mtime_ns
-        except FileNotFoundError:
-            mtime_ns = None
-
-        if not force and mtime_ns == self.loop._runtime_config_mtime_ns:
-            return
-
-        from hahobot.config.loader import load_runtime_config
-
-        if mtime_ns is None:
-            self.loop._runtime_config_mtime_ns = None
-            await self.loop._reset_mcp_connections()
-            self.loop._mcp_servers = {}
-            return
-
-        reloaded = load_runtime_config(self.loop.config_path)
-        mcp_changed = self.apply_runtime_config(reloaded)
-        # Publish the applied revision before yielding to another turn.
-        self.loop._runtime_config_mtime_ns = mtime_ns
-        if mcp_changed:
-            await self.loop._reset_mcp_connections()
-        await self.loop.memory_router.start()
+        await self.reload_runtime_config(force=force)
 
     async def reload_mcp_servers_if_needed(self, *, force: bool = False) -> None:
         """Backward-compatible wrapper for runtime config reloads."""
@@ -236,6 +285,6 @@ class RuntimeConfigManager:
 
     async def connect_mcp(self) -> None:
         """Connect to configured MCP servers (one-time, lazy)."""
-        await self.reload_mcp_servers_if_needed()
-        await self.loop.memory_router.start()
-        await self.loop._mcp_runtime.connect()
+        async with self.loop.workspace_operation():
+            await self.loop.memory_router.start()
+            await self.loop._mcp_runtime.connect()

@@ -10,13 +10,13 @@ channel so behavior stays consistent across surfaces.
 from __future__ import annotations
 
 import asyncio
-import copy
+import hashlib
 import json
 import re
 import secrets
 import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote
@@ -99,6 +99,24 @@ def _agent(request: web.Request):
 
 def _session_manager(request: web.Request):
     return request.app.get(_WEBUI_SESSION_MANAGER_KEY)
+
+
+def _workspace_operation(request: web.Request):
+    agent = _agent(request)
+    if operation := getattr(agent, "workspace_operation", None):
+        return operation()
+    sm = _session_manager(request)
+    return sm.workspace_gate.use() if sm is not None else nullcontext()
+
+
+def _workspace_scope(workspace: Path) -> str:
+    """Bind a rendered view to its workspace without exposing a filesystem path in URLs."""
+    return hashlib.sha256(bytes(workspace.resolve())).hexdigest()
+
+
+def _require_workspace_scope(request: web.Request, scope: object) -> None:
+    if scope is not None and scope != _workspace_scope(_runtime_workspace(request)):
+        raise web.HTTPConflict(text=_t(request, "webui_workspace_changed"))
 
 
 def _broadcaster(request: web.Request) -> WebUIBroadcaster | None:
@@ -211,7 +229,7 @@ def _media_url_for(raw: str, root: Path) -> str | None:
     except (ValueError, OSError):
         return None
     parts = "/".join(quote(part) for part in rel.parts)
-    return f"/app/media/{parts}"
+    return f"/app/media/{parts}?workspace={_workspace_scope(root.parent)}"
 
 
 def _media_urls(media: list[str] | None, root: Path) -> list[str]:
@@ -241,7 +259,7 @@ def _media_view_items(media: list[str] | None, root: Path) -> list[dict[str, Any
             {
                 "url": url,
                 "is_image": bool(_IMAGE_MEDIA_RE.search(path_without_query)),
-                "label": url.rsplit("/", 1)[-1],
+                "label": path_without_query.rsplit("/", 1)[-1],
             }
         )
     return items
@@ -251,6 +269,12 @@ async def webui_media(request: web.Request) -> web.StreamResponse:
     _require_webui(request)
     if not _is_authenticated(request):
         raise web.HTTPUnauthorized()
+    async with _workspace_operation(request):
+        _require_workspace_scope(request, request.query.get("workspace"))
+        return _serve_media(request)
+
+
+def _serve_media(request: web.Request) -> web.StreamResponse:
     name = request.match_info.get("name", "")
     root = _media_root(request).resolve()
     try:
@@ -411,6 +435,11 @@ async def webui_transcribe(request: web.Request) -> web.Response:
 
 async def webui_index(request: web.Request) -> web.Response:
     _require_webui_auth(request)
+    async with _workspace_operation(request):
+        return _render_chat(request)
+
+
+def _render_chat(request: web.Request) -> web.Response:
     session_key = _normalize_session_key(request.query.get("session"))
     cfg = _load_current_config(request)
     sessions = _list_webui_sessions(request)
@@ -433,6 +462,7 @@ async def webui_index(request: web.Request) -> web.Response:
         logout_label=_t(request, "admin_nav_logout"),
         language_switch_html=_markup(_language_switch(request)),
         active_session=session_key,
+        workspace_scope=_workspace_scope(_runtime_workspace(request)),
         sessions=sessions,
         messages=messages,
         image_media_pattern=_IMAGE_MEDIA_RE.pattern,
@@ -502,6 +532,11 @@ def _token_usage(request: web.Request) -> dict[str, int]:
 
 async def webui_settings(request: web.Request) -> web.Response:
     _require_webui_auth(request)
+    async with _workspace_operation(request):
+        return _render_settings(request)
+
+
+def _render_settings(request: web.Request) -> web.Response:
     cfg = _load_current_config(request)
     workspace = _runtime_workspace(request)
     agent = _agent(request)
@@ -563,6 +598,7 @@ async def webui_settings(request: web.Request) -> web.Response:
 async def webui_session_new(request: web.Request) -> web.Response:
     _require_webui_auth(request)
     form = await request.post()
+    _require_workspace_scope(request, form.get("workspace"))
     name = str(form.get("name", "")).strip()
     ident = _SESSION_ID_RE.sub("-", name).strip("-") if name else ""
     if not ident:
@@ -578,8 +614,11 @@ async def webui_session_new_temporary(request: web.Request) -> web.Response:
     _require_webui_auth(request)
     key = f"{TEMPORARY_WEBUI_SESSION_PREFIX}{secrets.token_hex(4)}"
     sm = _session_manager(request)
-    if sm is not None:
-        sm.get_or_create(key)
+    form = await request.post()
+    async with _workspace_operation(request):
+        _require_workspace_scope(request, form.get("workspace"))
+        if sm is not None:
+            sm.get_or_create(key)
     raise _redirect(request, f"/app?session={quote(key)}")
 
 
@@ -587,14 +626,10 @@ async def webui_session_clear(request: web.Request) -> web.Response:
     _require_webui_auth(request)
     form = await request.post()
     key = _normalize_session_key(str(form.get("session", "")))
-    agent = _agent(request)
-    if approval_store := getattr(agent, "exec_approval_store", None):
-        approval_store.clear_session(key)
     sm = _session_manager(request)
     if sm is not None:
-        session = sm.get_or_create(key)
-        session.clear()
-        sm.save(session)
+        async with _session_mutation(request, key, form.get("workspace"), destructive=True):
+            sm.clear_session(key)
     raise _redirect(request, f"/app?session={quote(key)}")
 
 
@@ -604,12 +639,10 @@ async def webui_session_delete(request: web.Request) -> web.Response:
     form = await request.post()
     key = _normalize_session_key(str(form.get("session", "")))
     current = _normalize_session_key(str(form.get("current", "")))
-    agent = _agent(request)
-    if approval_store := getattr(agent, "exec_approval_store", None):
-        approval_store.clear_session(key)
     sm = _session_manager(request)
     if sm is not None:
-        sm.delete_session(key)
+        async with _session_mutation(request, key, form.get("workspace"), destructive=True):
+            sm.delete_session(key)
     # Stay on the conversation being viewed unless it is the one just deleted,
     # in which case fall back to the default session.
     dest = _DEFAULT_WEBUI_SESSION if key == current else current
@@ -625,19 +658,42 @@ async def webui_session_fork(request: web.Request) -> web.Response:
     if sm is None:
         raise _redirect(request, f"/app?session={quote(source_key)}")
 
-    source = sm.get_or_create(source_key)
     if is_temporary_session_key(source_key):
-        fork_key = f"{_WEBUI_SESSION_PREFIX}saved-{secrets.token_hex(4)}"
+        fork_key = f"{_WEBUI_SESSION_PREFIX}saved-{secrets.token_hex(12)}"
     else:
         base_ident = source_key.split(":", 1)[1]
-        fork_key = f"{_WEBUI_SESSION_PREFIX}{base_ident}-fork-{secrets.token_hex(3)}"
-    fork = sm.get_or_create(fork_key)
-    fork.messages = copy.deepcopy(source.messages)
-    fork.metadata = copy.deepcopy(source.metadata)
-    fork.last_consolidated = source.last_consolidated
-    fork._requires_full_save = True
-    sm.save(fork)
+        fork_key = f"{_WEBUI_SESSION_PREFIX}{base_ident}-fork-{secrets.token_hex(12)}"
+    async with _session_mutation(request, source_key, form.get("workspace")):
+        sm.fork_session(source_key, fork_key)
     raise _redirect(request, f"/app?session={quote(fork_key)}")
+
+
+@asynccontextmanager
+async def _session_mutation(request: web.Request, key: str, scope: object, *, destructive=False):
+    """Finish previously accepted turns before taking the transcript and archive locks."""
+    sm = _session_manager(request)
+    generation = sm.workspace_gate.generation
+    broadcaster = _broadcaster(request)
+    agent = _agent(request)
+    consolidator = getattr(agent, "memory_consolidator", None)
+    async with broadcaster.admission_lock(key):
+        await broadcaster.wait_for_turn(key)
+        async with _workspace_operation(request):
+            if generation != sm.workspace_gate.generation:
+                raise web.HTTPConflict(text=_t(request, "webui_workspace_changed"))
+            _require_workspace_scope(request, scope)
+            async with (
+                sm.get_turn_lock(key),
+                consolidator.get_lock(key) if consolidator is not None else nullcontext(),
+            ):
+                yield
+                if destructive:
+                    # Only invalidate work after the synchronous disk mutation succeeds,
+                    # and revoke the old generation before allowing a task to resume.
+                    if approval_store := getattr(agent, "exec_approval_store", None):
+                        approval_store.clear_session(key)
+                    if subagents := getattr(agent, "subagents", None):
+                        await subagents.cancel_by_session(key)
 
 
 async def webui_schedule(request: web.Request) -> web.Response:
@@ -664,16 +720,18 @@ async def webui_schedule(request: web.Request) -> web.Response:
         from hahobot.cron.types import CronSchedule
 
         at_ms = int(time.time() * 1000) + int(delay_min * 60_000)
-        await cron.run_store_io(
-            cron.add_job,
-            name="webui-reminder",
-            schedule=CronSchedule(kind="at", at_ms=at_ms),
-            message=message,
-            deliver=True,
-            channel="webui",
-            to=chat_id,
-            delete_after_run=True,
-        )
+        async with _workspace_operation(request):
+            _require_workspace_scope(request, form.get("workspace"))
+            await cron.run_store_io(
+                cron.add_job,
+                name="webui-reminder",
+                schedule=CronSchedule(kind="at", at_ms=at_ms),
+                message=message,
+                deliver=True,
+                channel="webui",
+                to=chat_id,
+                delete_after_run=True,
+            )
     raise _redirect(request, f"/app?session={quote(key)}")
 
 
@@ -695,8 +753,26 @@ async def webui_chat_ws(request: web.Request) -> web.WebSocketResponse:
     session_key = _normalize_session_key(request.query.get("session"))
     chat_id = session_key.split(":", 1)[1]
 
+    sm = _session_manager(request)
+    generation = sm.workspace_gate.generation if sm is not None else None
+    view_scope = request.query.get("workspace")
+    bound_scope = _workspace_scope(_runtime_workspace(request))
+
+    def stale_view() -> bool:
+        return bound_scope != _workspace_scope(_runtime_workspace(request)) or (
+            sm is not None and generation != sm.workspace_gate.generation
+        )
+
     ws = web.WebSocketResponse(heartbeat=25.0, max_msg_size=_MAX_WS_MSG_BYTES)
     await ws.prepare(request)
+    # HTTP root and SessionManager generation are published under the switch gate.
+    # A handshake begun between those updates cannot claim the destination session.
+    async with _workspace_operation(request):
+        expired = stale_view() or (view_scope is not None and view_scope != bound_scope)
+    if expired:
+        await ws.send_json({"event": "workspace_changed"})
+        await ws.close(code=WSCloseCode.GOING_AWAY)
+        return ws
     sockets = request.app[_WEBUI_SOCKETS_KEY]
     sockets.add(ws)
 
@@ -738,8 +814,87 @@ async def webui_chat_ws(request: web.Request) -> web.WebSocketResponse:
                 return
             try:
                 await ws.send_json(frame)
+                if frame.get("event") == "workspace_changed":
+                    await ws.close(code=WSCloseCode.GOING_AWAY)
+                    return
             except (ConnectionResetError, RuntimeError):
                 return
+
+    async def _run_turn(turn_text: str, turn_request_id: str, display_user: bool) -> None:
+        turn_released = False
+
+        async def on_stream(delta: str) -> None:
+            if delta:
+                await _emit({"event": "delta", "text": delta})
+
+        async def on_progress(hint: str, tool_hint: bool = False) -> None:
+            if hint:
+                await _emit({"event": "progress", "text": hint, "tool_hint": tool_hint})
+            # The in-flight working checkpoint is written to session metadata as
+            # the turn advances; surface it live so the panel reflects progress
+            # instead of only catching up at stream_end (or on a manual refresh).
+            await _emit_checkpoint(_working_checkpoint(request, session_key))
+
+        try:
+            await _emit(
+                {
+                    "event": "accepted",
+                    "request_id": turn_request_id,
+                    "text": turn_text,
+                    "display_user": display_user,
+                }
+            )
+            try:
+                resp = await agent.process_direct(
+                    turn_text,
+                    session_key=session_key,
+                    channel="webui",
+                    chat_id=chat_id,
+                    on_progress=on_progress,
+                    on_stream=on_stream,
+                )
+            except Exception as exc:  # noqa: BLE001 - report failures to the client
+                logger.exception("webui chat turn failed")
+                if broadcaster is not None:
+                    broadcaster.end_turn(session_key)
+                    turn_released = True
+                await _emit(
+                    {
+                        "event": "error",
+                        "text": str(exc),
+                        "request_id": turn_request_id,
+                    }
+                )
+                return
+
+            media = _media_urls(
+                getattr(resp, "media", None) if resp else None, _media_root(request)
+            )
+            final_checkpoint = _working_checkpoint(request, session_key)
+            cp_cursor["sig"] = (
+                json.dumps(final_checkpoint, sort_keys=True, ensure_ascii=False)
+                if final_checkpoint
+                else None
+            )
+            # Publish the completion receipt before the terminal frame.
+            # A connection opened in this tiny interval will reload the
+            # persisted result instead of attaching to a turn whose final
+            # broadcast already happened.
+            if broadcaster is not None:
+                broadcaster.end_turn(session_key, completed=True)
+                turn_released = True
+            await _emit(
+                {
+                    "event": "stream_end",
+                    "text": resp.content if resp else "",
+                    "media": media,
+                    "checkpoint": final_checkpoint,
+                    "request_id": turn_request_id,
+                }
+            )
+        finally:
+            if broadcaster is not None and not turn_released:
+                broadcaster.end_turn(session_key)
 
     writer_task = asyncio.create_task(_writer()) if conn is not None else None
     if broadcaster is not None and conn is not None:
@@ -777,107 +932,42 @@ async def webui_chat_ws(request: web.Request) -> web.WebSocketResponse:
             if not request_id:
                 request_id = secrets.token_hex(12)
             display_user = data.get("display_user") is not False
-            if broadcaster is not None:
-                active_turn = broadcaster.active_turn(session_key)
-                if active_turn is not None and active_turn.get("request_id") == request_id:
-                    await _emit_local({"event": "accepted", **active_turn})
-                    continue
-                if broadcaster.completed_request_id(session_key) == request_id:
-                    await _emit_local({"event": "completed", "request_id": request_id})
-                    continue
-            turn_claimed = (
-                broadcaster.begin_turn(
-                    session_key,
-                    request_id=request_id,
-                    text=text,
-                    display_user=display_user,
-                )
+            async with (
+                broadcaster.admission_lock(session_key)
                 if broadcaster is not None
-                else True
-            )
-            if not turn_claimed:
-                await _emit_local({"event": "busy"})
-                continue
-            await _emit(
-                {
-                    "event": "accepted",
-                    "request_id": request_id,
-                    "text": text,
-                    "display_user": display_user,
-                }
-            )
-
-            async def _run_turn(turn_text: str = text, turn_request_id: str = request_id) -> None:
-                turn_released = False
-
-                async def on_stream(delta: str) -> None:
-                    if delta:
-                        await _emit({"event": "delta", "text": delta})
-
-                async def on_progress(hint: str, tool_hint: bool = False) -> None:
-                    if hint:
-                        await _emit({"event": "progress", "text": hint, "tool_hint": tool_hint})
-                    # The in-flight working checkpoint is written to session metadata as
-                    # the turn advances; surface it live so the panel reflects progress
-                    # instead of only catching up at stream_end (or on a manual refresh).
-                    await _emit_checkpoint(_working_checkpoint(request, session_key))
-
-                try:
-                    try:
-                        resp = await agent.process_direct(
-                            turn_text,
-                            session_key=session_key,
-                            channel="webui",
-                            chat_id=chat_id,
-                            on_progress=on_progress,
-                            on_stream=on_stream,
-                        )
-                    except Exception as exc:  # noqa: BLE001 - report failures to the client
-                        logger.exception("webui chat turn failed")
-                        if broadcaster is not None:
-                            broadcaster.end_turn(session_key)
-                            turn_released = True
-                        await _emit(
-                            {
-                                "event": "error",
-                                "text": str(exc),
-                                "request_id": turn_request_id,
-                            }
-                        )
-                        return
-
-                    media = _media_urls(
-                        getattr(resp, "media", None) if resp else None, _media_root(request)
+                else nullcontext(),
+                _workspace_operation(request),
+            ):
+                if stale_view():
+                    await _emit_local({"event": "workspace_changed"})
+                    break
+                if broadcaster is not None:
+                    active_turn = broadcaster.active_turn(session_key)
+                    if active_turn is not None and active_turn.get("request_id") == request_id:
+                        await _emit_local({"event": "accepted", **active_turn})
+                        continue
+                    if broadcaster.completed_request_id(session_key) == request_id:
+                        await _emit_local({"event": "completed", "request_id": request_id})
+                        continue
+                turn_claimed = (
+                    broadcaster.begin_turn(
+                        session_key,
+                        request_id=request_id,
+                        text=text,
+                        display_user=display_user,
                     )
-                    final_checkpoint = _working_checkpoint(request, session_key)
-                    cp_cursor["sig"] = (
-                        json.dumps(final_checkpoint, sort_keys=True, ensure_ascii=False)
-                        if final_checkpoint
-                        else None
-                    )
-                    # Publish the completion receipt before the terminal frame.
-                    # A connection opened in this tiny interval will reload the
-                    # persisted result instead of attaching to a turn whose final
-                    # broadcast already happened.
-                    if broadcaster is not None:
-                        broadcaster.end_turn(session_key, completed=True)
-                        turn_released = True
-                    await _emit(
-                        {
-                            "event": "stream_end",
-                            "text": resp.content if resp else "",
-                            "media": media,
-                            "checkpoint": final_checkpoint,
-                            "request_id": turn_request_id,
-                        }
-                    )
-                finally:
-                    if broadcaster is not None and not turn_released:
-                        broadcaster.end_turn(session_key)
-
-            turn_task = asyncio.create_task(_run_turn(), name=f"webui-turn:{session_key}")
-            if broadcaster is not None:
-                broadcaster.track_turn_task(session_key, turn_task)
+                    if broadcaster is not None
+                    else True
+                )
+                if not turn_claimed:
+                    await _emit_local({"event": "busy"})
+                    continue
+                if sm is not None:
+                    turn_task = sm.workspace_gate.spawn(_run_turn(text, request_id, display_user))
+                else:
+                    turn_task = asyncio.create_task(_run_turn(text, request_id, display_user))
+                if broadcaster is not None:
+                    broadcaster.track_turn_task(session_key, turn_task)
     finally:
         sockets.discard(ws)
         if broadcaster is not None and conn is not None:

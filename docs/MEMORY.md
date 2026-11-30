@@ -29,7 +29,12 @@ Memory moves through nanobot in two stages.
 
 When a conversation grows large enough to pressure the context window, nanobot does not try to carry every old message forever.
 
-Instead, the `Consolidator` summarizes the oldest safe slice of the conversation and appends that summary to `memory/history.jsonl`.
+The `Consolidator` archives the oldest safe slice under `memory/archive/chunks/` and
+publishes its entry in `memory/archive/index.jsonl`. It verifies that the entry resolves to
+the complete privacy-filtered batch before moving the live cursor. Its summary goes to
+`memory/history.jsonl`. A failed archive write leaves the transcript available for retry.
+For new batches the history record carries an `archiveId` so recovery can recognize a
+summary it has already written.
 
 This file is:
 

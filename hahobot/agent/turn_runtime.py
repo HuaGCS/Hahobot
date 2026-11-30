@@ -38,33 +38,47 @@ class TurnRuntimeManager:
         on_stream_end: Callable[..., Awaitable[None]] | None = None,
     ) -> OutboundMessage | None:
         """Process one inbound message and return the outbound payload."""
-        with tool_context_scope():
-            self._start_message_tool_turn()
-            await self.loop._reload_runtime_config_if_needed()
-            if msg.channel != "system":
-                msg = self.loop._normalize_session_message(msg)
+        async with self.loop.workspace_operation():
+            with tool_context_scope():
+                self._start_message_tool_turn()
+                if msg.channel != "system":
+                    msg = self.loop._normalize_session_message(msg)
 
-            if msg.channel == "system":
-                return await self._process_system_message(msg)
-            return await self._process_chat_message(
-                msg,
-                session_key=session_key,
-                on_progress=on_progress,
-                on_stream=on_stream,
-                on_stream_end=on_stream_end,
-            )
+                if msg.channel == "system":
+                    return await self._process_system_message(msg)
+                return await self._process_chat_message(
+                    msg,
+                    session_key=session_key,
+                    on_progress=on_progress,
+                    on_stream=on_stream,
+                    on_stream_end=on_stream_end,
+                )
 
     @staticmethod
     def _system_origin(chat_id: str) -> tuple[str, str]:
         """Parse system-message origin from `channel:chat_id`."""
         return msg_parts if len(msg_parts := chat_id.split(":", 1)) == 2 else ("cli", chat_id)
 
+    @classmethod
+    def _system_session_key(cls, msg: InboundMessage) -> str:
+        if msg.sender_id == "subagent" and msg.metadata.get("_subagent_session_key"):
+            return msg.metadata["_subagent_session_key"]
+        channel, chat_id = cls._system_origin(msg.chat_id)
+        return f"{channel}:{chat_id}"
+
     async def _process_system_message(self, msg: InboundMessage) -> OutboundMessage | None:
         """Process one background/system message routed back into a chat session."""
         channel, chat_id = self._system_origin(msg.chat_id)
+        key = self._system_session_key(msg)
+        if msg.sender_id == "subagent" and "_subagent_generation" in msg.metadata:
+            if msg.metadata[
+                "_subagent_generation"
+            ] != self.loop.exec_approval_store.session_generation(key):
+                # A result already queued before clear/delete must not recreate history.
+                return None
         logger.info("Processing system message from {}", msg.sender_id)
         state = self.loop._load_session_turn_state(
-            key=f"{channel}:{chat_id}",
+            key=key,
             channel=channel,
             chat_id=chat_id,
         )

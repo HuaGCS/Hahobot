@@ -17,11 +17,13 @@
         </div>
         <form method="post" action="/app/session/new" class="new-session">
           {{ csrf_field }}
+          <input type="hidden" name="workspace" value="{{ workspace_scope }}">
           <input type="text" name="name" placeholder="{{ new_session_placeholder }}" autocomplete="off">
           <button type="submit">{{ new_session_label }}</button>
         </form>
         <form method="post" action="/app/session/new-temporary" class="temporary-session-form">
           {{ csrf_field }}
+          <input type="hidden" name="workspace" value="{{ workspace_scope }}">
           <button type="submit" class="ghost">{{ temporary_new_label }}</button>
         </form>
         <ul class="session-list">
@@ -35,6 +37,7 @@
             <form method="post" action="/app/session/delete" class="session-delete"
                   onsubmit='return confirm({{ delete_confirm | tojson }});'>
               {{ csrf_field }}
+              <input type="hidden" name="workspace" value="{{ workspace_scope }}">
               <input type="hidden" name="session" value="{{ s.key }}">
               <input type="hidden" name="current" value="{{ active_session }}">
               <button type="submit" class="session-delete-btn" title="{{ delete_label }}"
@@ -53,7 +56,7 @@
         </ul>
       </aside>
 
-      <main class="chat" data-session="{{ active_session }}">
+      <main class="chat" data-session="{{ active_session }}" data-workspace="{{ workspace_scope }}">
         <button id="scroll-latest" type="button" class="scroll-latest" title="{{ scroll_latest_label }}" hidden>↓</button>
         {% if temporary %}
         <div class="temporary-notice" role="status">{{ temporary_notice }}</div>
@@ -87,6 +90,7 @@
           <summary>{{ schedule_label }}</summary>
           <form method="post" action="/app/schedule" class="schedule-form">
             {{ csrf_field }}
+            <input type="hidden" name="workspace" value="{{ workspace_scope }}">
             <input type="hidden" name="session" value="{{ active_session }}">
             <input type="number" name="delay" min="0.1" step="0.1" value="10"
                    title="{{ schedule_delay_label }}" aria-label="{{ schedule_delay_label }}">
@@ -100,12 +104,14 @@
         <div class="composer">
           <form method="post" action="/app/session/fork" class="clear-form">
             {{ csrf_field }}
+            <input type="hidden" name="workspace" value="{{ workspace_scope }}">
             <input type="hidden" name="session" value="{{ active_session }}">
             <button type="submit" class="ghost" title="{% if temporary %}{{ temporary_save_label }}{% else %}{{ fork_label }}{% endif %}">{% if temporary %}{{ temporary_save_label }}{% else %}{{ fork_label }}{% endif %}</button>
           </form>
           {% if temporary %}
           <form method="post" action="/app/session/delete" class="clear-form">
             {{ csrf_field }}
+            <input type="hidden" name="workspace" value="{{ workspace_scope }}">
             <input type="hidden" name="session" value="{{ active_session }}">
             <input type="hidden" name="current" value="{{ active_session }}">
             <button type="submit" class="ghost" title="{{ temporary_close_label }}">{{ temporary_close_label }}</button>
@@ -113,6 +119,7 @@
           {% endif %}
           <form method="post" action="/app/session/clear" class="clear-form">
             {{ csrf_field }}
+            <input type="hidden" name="workspace" value="{{ workspace_scope }}">
             <input type="hidden" name="session" value="{{ active_session }}">
             <button type="submit" class="ghost" title="{{ clear_label }}">{{ clear_label }}</button>
           </form>
@@ -146,14 +153,22 @@
       const micBtn = document.getElementById("mic-btn");
       const scrollLatestBtn = document.getElementById("scroll-latest");
       const sessionKey = chat.getAttribute("data-session");
+      const workspaceScope = chat.getAttribute("data-workspace");
       const CONNECTING = {{ connecting_label | tojson }};
       const RECONNECTING = {{ reconnecting_label | tojson }};
       const OFFLINE = {{ offline_label | tojson }};
       const BUSY = {{ busy_label | tojson }};
       const PROCESSING = {{ processing_label | tojson }};
       const IMAGE_RE = new RegExp({{ image_media_pattern | tojson }}, "i");
-      const DRAFT_KEY = "hahobot:webui:draft:" + sessionKey;
-      const PENDING_KEY = "hahobot:webui:pending:" + sessionKey;
+      let storageKey = workspaceScope + ":" + sessionKey;
+      // Keep existing draft keys for this tab's initial workspace. Other roots are isolated.
+      try {
+        const key = "hahobot:webui:initial-workspace";
+        if (!sessionStorage.getItem(key)) sessionStorage.setItem(key, workspaceScope);
+        if (sessionStorage.getItem(key) === workspaceScope) storageKey = sessionKey;
+      } catch (_) {}
+      const DRAFT_KEY = "hahobot:webui:draft:" + storageKey;
+      const PENDING_KEY = "hahobot:webui:pending:" + storageKey;
       const PENDING_TEXT_KEY = PENDING_KEY + ":text";
 
       function esc(s) {
@@ -297,7 +312,7 @@
             a.href = url;
             a.target = "_blank";
             a.rel = "noopener";
-            a.textContent = url.split("/").pop();
+            a.textContent = url.split("?")[0].split("/").pop();
             bubble.appendChild(a);
           }
         });
@@ -336,7 +351,7 @@
       function connect() {
         if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
         const proto = location.protocol === "https:" ? "wss:" : "ws:";
-        const socket = new WebSocket(proto + "//" + location.host + "/app/ws?session=" + encodeURIComponent(sessionKey));
+        const socket = new WebSocket(proto + "//" + location.host + "/app/ws?session=" + encodeURIComponent(sessionKey) + "&workspace=" + encodeURIComponent(workspaceScope));
         ws = socket;
         connected = false;
         updateControls();
@@ -356,6 +371,11 @@
           if (ws !== socket) return;
           let data;
           try { data = JSON.parse(evt.data); } catch (e) { return; }
+          if (data.event === "workspace_changed") {
+            ws = null;
+            location.reload();
+            return;
+          }
           if (data.event === "ready") {
             connected = true;
             reconnectAttempts = 0;

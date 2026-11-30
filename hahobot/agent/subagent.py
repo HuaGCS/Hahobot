@@ -25,6 +25,7 @@ from hahobot.bus.events import InboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.config.schema import ExecToolConfig
 from hahobot.providers.base import LLMProvider
+from hahobot.session.workspace import WorkspaceGate
 from hahobot.utils.prompt_templates import render_template
 
 
@@ -112,6 +113,8 @@ class SubagentManager:
         self.model_roles = dict(model_roles or {})
         self.approval_store = approval_store or ExecApprovalStore()
         self.runner = AgentRunner(provider)
+        self.workspace_gate: WorkspaceGate | None = None
+        self.record_result: Callable[[InboundMessage], None] | None = None
         self._running_tasks: dict[str, asyncio.Task[None]] = {}
         self._session_tasks: dict[str, set[str]] = {}  # session_key -> {task_id, ...}
         self._task_meta: dict[str, dict[str, str]] = {}
@@ -230,7 +233,10 @@ class SubagentManager:
             "model_source": model_source or "default",
         }
 
-        bg_task = asyncio.create_task(
+        create_task = (
+            self.workspace_gate.spawn if self.workspace_gate is not None else asyncio.create_task
+        )
+        bg_task = create_task(
             self._run_subagent(
                 task_id,
                 task,
@@ -350,6 +356,11 @@ class SubagentManager:
         status: str,
     ) -> None:
         """Announce the subagent result to the main agent via the message bus."""
+        context = origin.get("approval_context")
+        if isinstance(context, ExecApprovalContext) and not self.approval_store.context_is_current(
+            context
+        ):
+            return
         status_text = "completed successfully" if status == "ok" else "failed"
 
         announce_content = render_template(
@@ -375,6 +386,27 @@ class SubagentManager:
             },
         )
 
+        if isinstance(context, ExecApprovalContext):
+            # Delivery stays on the original channel/chat. Transcript ownership can
+            # differ (a thread, temporary conversation, or unified session).
+            msg.metadata["_subagent_session_key"] = context.session_key
+            msg.metadata["_subagent_generation"] = context.generation
+        if self.record_result is not None:
+            self.record_result(msg)
+            if self.workspace_gate is not None and self.bus.inbound.full():
+                # The durable result remains in A. Never hold its workspace lease
+                # while an SDK without an inbound consumer is trying to switch.
+                queued = asyncio.create_task(self.bus.publish_inbound(msg))
+                switch = asyncio.create_task(self.workspace_gate.wait_for_switch())
+                try:
+                    await asyncio.wait((queued, switch), return_when=asyncio.FIRST_COMPLETED)
+                    if queued.done():
+                        await queued
+                finally:
+                    queued.cancel()
+                    switch.cancel()
+                    await asyncio.gather(queued, switch, return_exceptions=True)
+                return
         await self.bus.publish_inbound(msg)
         logger.debug(
             "Subagent [{}] announced result to {}:{}", task_id, origin["channel"], origin["chat_id"]

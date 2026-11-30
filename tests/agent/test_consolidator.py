@@ -119,7 +119,8 @@ async def test_archive_retries_and_raw_fallback_belong_to_one_batch(
         task = asyncio.create_task(consolidator.archive_messages(failing, failing.messages))
         for attempt in (1, 2, 3):
             assert await attempts.get() == attempt
-            assert await consolidator.archive_messages(successful, successful.messages)
+            successful.add_message("user", f"new B input {attempt}")
+            assert await consolidator.archive_messages(successful, successful.messages[-1:])
             resume.set()
         assert await task
 

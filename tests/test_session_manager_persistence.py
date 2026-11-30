@@ -265,6 +265,79 @@ def test_delete_session_missing_is_noop(tmp_path: Path) -> None:
     assert manager.delete_session("webui:never") is False
 
 
+@pytest.mark.parametrize("key", ["webui:stale", f"{TEMPORARY_WEBUI_SESSION_PREFIX}stale"])
+@pytest.mark.parametrize("action", ["clear_session", "delete_session"])
+def test_destructive_session_changes_invalidate_issued_handles(tmp_path, key, action):
+    from copy import deepcopy
+
+    sm = SessionManager(tmp_path)
+    sm.legacy_sessions_dir = tmp_path / "legacy-sessions"
+    old = sm.get_or_create(key)
+    old.add_message("user", "previous")
+    sm.save(old)
+    snapshot = deepcopy(old)
+    sm.invalidate(key)
+    getattr(sm, action)(key)
+    for handle in [old, snapshot]:
+        handle.add_message("assistant", "late reply")
+        with pytest.raises(ValueError, match="cleared or deleted"):
+            sm.save(handle)
+    if action == "delete_session":
+        assert not sm._get_session_path(key).exists()
+        assert key not in sm._temporary_sessions
+    current = sm.get_or_create(key)
+    assert current.messages == []
+    current.add_message("user", "new turn")
+    sm.save(current)
+
+
+def test_failed_clear_keeps_original_handle_writable(tmp_path, monkeypatch):
+    sm = SessionManager(tmp_path)
+    session = sm.get_or_create("webui:failed")
+    session.add_message("user", "keep")
+    sm.save(session)
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            raise OSError("unavailable")
+
+        patch.setattr(sm, "_rewrite_session_file", fail)
+        with pytest.raises(OSError, match="unavailable"):
+            sm.clear_session(session.key)
+    session.add_message("assistant", "still current")
+    sm.save(session)
+    assert [
+        msg["content"] for msg in SessionManager(tmp_path).get_or_create(session.key).messages
+    ] == [
+        "keep",
+        "still current",
+    ]
+
+
+def test_interrupted_session_copy_and_clear_cannot_replay_source_turn(tmp_path: Path):
+    manager = SessionManager(tmp_path)
+    key, fork_key = "webui:interrupted", "webui:copy"
+    source = manager.get_or_create(key)
+    source.add_message("user", "unfinished question")
+    source.metadata = {
+        "persona": "Aria",
+        "runtime_checkpoint": {"phase": "awaiting_tools"},
+        "_pending_user_turn": True,
+        "working_checkpoint": {"status": "running"},
+        "_last_summary": {"text": "prior turn"},
+    }
+    manager.save(source)
+    manager.fork_session(key, fork_key)
+    fresh = SessionManager(tmp_path)
+    fork = fresh.get_or_create(fork_key)
+    assert fork.messages == source.messages
+    assert fork.metadata == {"persona": "Aria", "_last_summary": {"text": "prior turn"}}
+    assert fresh.get_or_create(key).metadata == source.metadata
+    manager.clear_session(key)
+    cleared = SessionManager(tmp_path).get_or_create(key)
+    assert not cleared.messages and cleared.metadata == {"persona": "Aria"}
+
+
 def test_temporary_session_stays_in_memory_without_creating_jsonl(tmp_path: Path) -> None:
     manager = SessionManager(tmp_path)
     key = f"{TEMPORARY_WEBUI_SESSION_PREFIX}abc123"

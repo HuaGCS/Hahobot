@@ -115,14 +115,12 @@ class ExecApprovalStore:
     ) -> ExecApprovalContext:
         """Capture the current generation for one turn/subagent origin."""
         normalized_session = str(session_key or "")
-        with self._lock:
-            generation = self._session_generations.get(normalized_session, 0)
         return ExecApprovalContext(
             session_key=normalized_session,
             sender_id=str(sender_id or ""),
             channel=str(channel or ""),
             chat_id=str(chat_id or ""),
-            generation=generation,
+            generation=self.session_generation(normalized_session),
         )
 
     def bind_context(self, context: ExecApprovalContext) -> None:
@@ -136,8 +134,12 @@ class ExecApprovalStore:
 
     def context_is_current(self, context: ExecApprovalContext) -> bool:
         """Return False after a reset invalidated the context's generation."""
+        return context.generation == self.session_generation(context.session_key)
+
+    def session_generation(self, session_key: str) -> int:
+        """Generation captured by work that may finish after a session reset."""
         with self._lock:
-            return context.generation == self._session_generations.get(context.session_key, 0)
+            return self._session_generations.get(session_key, 0)
 
     def enqueue(
         self,
@@ -260,6 +262,11 @@ class ExecApprovalStore:
             for request_id in targets:
                 self._pending.pop(request_id, None)
             return len(targets)
+
+    def discard_workspace_requests(self) -> None:
+        """Drop pending commands tied to the workspace whose operations have drained."""
+        with self._lock:
+            self._pending.clear()
 
     def discard(self, request_id: str) -> bool:
         """Remove one newly queued request that cannot be shown without truncation."""

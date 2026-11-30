@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from typing import Any
+from weakref import WeakValueDictionary
 
 from loguru import logger
 
@@ -46,6 +47,12 @@ class WebUIConnection:
         except asyncio.QueueFull:
             pass
 
+    def workspace_changed(self) -> None:
+        """Replace pending frames with a terminal refresh for the old browser view."""
+        while not self.queue.empty():
+            self.queue.get_nowait()
+        self.enqueue({"event": "workspace_changed"})
+
 
 class WebUIBroadcaster:
     """Registry of live WebUI connections keyed by session key."""
@@ -55,7 +62,26 @@ class WebUIBroadcaster:
         self._active_turns: dict[str, dict[str, Any]] = {}
         self._turn_tasks: dict[str, asyncio.Task[None]] = {}
         self._completed_turns: OrderedDict[str, str] = OrderedDict()
+        self._admission_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._closed = False
+
+    def admission_lock(self, session_key: str) -> asyncio.Lock:
+        """Serialize accepting turns with management operations for the same key."""
+        return self._admission_locks.setdefault(session_key, asyncio.Lock())
+
+    async def wait_for_turn(self, session_key: str) -> None:
+        """Wait under the admission lock without transferring cancellation to the turn."""
+        task = self._turn_tasks.get(session_key)
+        if task is not None:
+            await asyncio.wait((task,))
+
+    def reset_workspace(self) -> None:
+        """Retire the drained workspace's browser connections and request receipts."""
+        for conns in self._conns.values():
+            for conn in conns:
+                conn.workspace_changed()
+        self._conns.clear()
+        self._completed_turns.clear()
 
     def register(self, conn: WebUIConnection) -> None:
         self._conns.setdefault(conn.session_key, set()).add(conn)
@@ -112,6 +138,8 @@ class WebUIBroadcaster:
         def _discard(done: asyncio.Task[None]) -> None:
             if self._turn_tasks.get(session_key) is done:
                 self._turn_tasks.pop(session_key, None)
+                # Cancellation before the coroutine's first instruction skips its finally.
+                self.end_turn(session_key)
             try:
                 error = done.exception()
             except asyncio.CancelledError:

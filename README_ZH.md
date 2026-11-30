@@ -1184,7 +1184,7 @@ AnyIO cancel scope 在跨 task 关闭时造成 CPU 占用或资源泄漏。重�
 
 [Memorix](https://github.com/AVIDS2/memorix) 更适合作为工作区 / 代码库记忆层，而不是用户长期画像记忆。
 建议通过 `tools.mcpServers` 接入，并继续保留当前文件式 `memory/MEMORY.md` 作为用户长期记忆主路径。
-旧对话在被压缩归档时，hahobot 现在也会把结构化副本写到 `memory/archive/`，这样 agent 可以通过 `history_search` / `history_timeline` / `history_expand` 回放历史细节，而不只依赖 `HISTORY.md` 的 grep 检索。
+旧对话压缩时，Hahobot 将脱敏后的原文写入 `memory/archive/`，并通过索引回读确认，随后才推进游标或裁剪历史。写入或回读失败时保留原文；重启后重试同一批次会复用原 ID，避免重复写入归档、摘要和事实。旧归档 ID 仍可用 `history_expand` 读取。持久会话执行 `/new` 或切换角色时先保存可回读的原文，模型摘要可在后台完成。
 如果需要更快的本地归档检索，可以设置 `memory.archive.indexBackend: "sqlite"` 启用 persona-local SQLite FTS 派生索引；`index.jsonl` 与 `chunks/*.json` 仍是事实来源，`hahobot memory index rebuild` 可随时重建 `memory/archive/index.sqlite`。
 `history_search` 的 `since` 与 `until` 均包含端点，两个后端统一按 UTC 比较。当 `until` 只有日期、没有时分秒时，包含该 UTC 日期的全天；
 日期无效或起止颠倒会返回错误。
@@ -1599,7 +1599,7 @@ allowlist、SSRF 检查、workspace 边界、超时或 sandbox；真正执行前
 - 带实时工作检查点面板（读取会话 `working_checkpoint`），以及语音输入（麦克风 → `/app/transcribe`，
   复用已配置的转写 provider：`channels.transcriptionProvider` + `providers.openai`/`groq` 的 key）。
   转写需要登录，每次上传最多 16 个 multipart 分段，字段内容合计上限为 25 MiB，整个请求体另留 64 KiB 给分隔符和标头
-- 支持会话分叉（`/app/session/fork` 复制当前会话为新分支）、回到最新按钮与移动端自适应布局
+- 清空、删除、分叉和临时会话的“保存副本”都会等待服务端已接受的回复完成。副本包含这次回复；删除成功后旧回复无法重建会话。切换工作区后，原聊天页面须刷新才能继续修改。界面支持回到最新消息和移动端布局。
 - 支持断线恢复：按会话把输入草稿保存在浏览器 session storage 中，离线/重连期间禁用发送，使用有界
   指数退避重连，并通过 request-id 回执重新附着到仍在执行的 turn，避免重复提交同一条消息
 - 支持仅保存在当前进程内的临时聊天：不写 session JSONL，不进入 Dream/历史归档、共享记忆提交或
@@ -1746,6 +1746,8 @@ Bearer Token。
 ```
 
 ## 多实例
+
+更改 `agents.defaults.workspace` 时，当前实例暂停接收新轮次，等待已进入的请求和相关后台写入完成。Gateway 还会排空已有出站投递，再一起切换会话、工具、cron、渠道和 HTTP 使用的目录。Admin 保存和运行时检测到的配置文件变更共用此流程。成功切换后，旧工作区的待确认命令和手工会话路由失效。通过 CLI 或 SDK 显式指定的工作区在重读配置文件时仍优先。协调范围限于本进程。
 
 可通过不同的 `--config` 和 `--workspace` 同时运行多个 hahobot 实例。
 如果只传 `--config`，默认工作空间会跟随该配置文件目录，使用 `<config-dir>/workspace`。

@@ -103,25 +103,28 @@ class RunRuntimeManager:
         on_stream_end: Callable[..., Awaitable[None]] | None = None,
     ) -> OutboundMessage | None:
         """Process a message directly and return the outbound payload."""
-        await self.loop._connect_mcp()
-        msg = InboundMessage(channel=channel, sender_id="user", chat_id=chat_id, content=content)
-        dispatch = self.loop._dispatch_runtime_manager()
-        key = dispatch.turn_key(msg, session_key)
-        if channel != "system" and self.loop._command_router.is_priority(content):
-            ctx = self.loop._command_context(
-                replace(msg, session_key_override=key),
-                session=self.loop.sessions.get_or_create(key),
-                key=key,
+        async with self.loop.workspace_operation(interrupt=content.strip().lower() == "/stop"):
+            await self.loop._connect_mcp()
+            msg = InboundMessage(
+                channel=channel, sender_id="user", chat_id=chat_id, content=content
             )
-            return await self.loop._command_router.dispatch_priority(ctx)
-        async with dispatch.turn_guard(msg, key):
-            return await self.loop._process_message(
-                msg,
-                session_key=session_key,
-                on_progress=on_progress,
-                on_stream=on_stream,
-                on_stream_end=on_stream_end,
-            )
+            dispatch = self.loop._dispatch_runtime_manager()
+            key = dispatch.turn_key(msg, session_key)
+            if channel != "system" and self.loop._command_router.is_priority(content):
+                ctx = self.loop._command_context(
+                    replace(msg, session_key_override=key),
+                    session=self.loop.sessions.get_or_create(key),
+                    key=key,
+                )
+                return await self.loop._command_router.dispatch_priority(ctx)
+            async with dispatch.turn_guard(msg, key):
+                return await self.loop._process_message(
+                    msg,
+                    session_key=session_key,
+                    on_progress=on_progress,
+                    on_stream=on_stream,
+                    on_stream_end=on_stream_end,
+                )
 
     def _build_run_spec(
         self,

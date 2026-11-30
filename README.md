@@ -288,6 +288,14 @@ hahobot companion doctor --persona Aria
 The workspace is the runtime brain. Hahobot reads and writes files there directly instead of
 hiding behavior in opaque internal state.
 
+Changing `agents.defaults.workspace` pauses admission of new turns for that runtime. The
+gateway lets admitted turns and their background writes finish, drains queued outbound
+deliveries, then switches the session, tool, cron, channel and HTTP roots together. An Admin
+save and a detected edit of the active config file use the same switch procedure. A successful
+switch expires pending shell approvals and session routing overrides from the previous workspace.
+An explicit CLI or SDK workspace override stays in effect when the config file is reread. This
+coordination is local to one process.
+
 Typical layout:
 
 ```text
@@ -719,7 +727,12 @@ for faster archive lookup. The JSONL index and chunk files remain the source of 
 For `history_search`, `since` and `until` are inclusive UTC bounds on each entry's `timeEnd`. A date-only `until`
 includes the whole day. Invalid dates and reversed ranges return an error in either backend.
 
-This gives hahobot a lossless recall path without keeping every old turn in the active prompt.
+Before advancing the consolidation cursor or removing old messages, Hahobot reads the
+privacy-filtered messages back through the archive index. If the chunk or index cannot be
+saved or read, it retains the original messages for retry. The same batch reuses its ID across
+restarts, so retrying does not add a second archive entry, summary or set of facts. Older archive
+IDs remain readable. For a persistent chat, `/new` and persona switches first capture the
+outgoing transcript locally. The model summary can finish in the background.
 Subagent completion follow-ups are also persisted into session history before the next model call,
 so background-task results survive retries or crashes instead of existing only as transient prompt
 injections.
@@ -906,7 +919,10 @@ Notable gateway features:
       **Save copy** (tool-created files and external side effects remain explicit durable actions)
     - inline PNG, JPEG, GIF, WebP and BMP images from `workspace/out` via `/app/media/...`.
       Other local files, including SVG, are downloads. Media-only messages survive refresh
-    - an in-chat persona selector, a live working-checkpoint panel, and conversation forking
+    - an in-chat persona selector, a live working-checkpoint panel, and conversation forking.
+      Clear, Delete, Fork and Save copy wait for a reply the server has already accepted. A fork
+      gets the settled history; a deleted chat cannot be recreated by that reply. After a
+      workspace switch, reload an old chat page before submitting another change
     - resilient connection recovery: per-session drafts stay in browser session storage, sending is
       disabled while offline/reconnecting, reconnects use bounded exponential backoff, and a
       request-id receipt reattaches to an in-flight turn without submitting it twice

@@ -3,9 +3,18 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from aiohttp import web
+
+
+@dataclass(slots=True)
+class _AdminWorkspace:
+    """Active root shared by HTTP handlers after aiohttp freezes the application."""
+
+    path: Path
+
 
 _ADMIN_COOKIE = "hahobot_admin_session"
 _LEGACY_ADMIN_COOKIE = "nanobot_admin_session"
@@ -15,7 +24,7 @@ _ADMIN_COOKIE_TTL_S = 12 * 60 * 60
 _ADMIN_LANG_COOKIE_TTL_S = 365 * 24 * 60 * 60
 _DEFAULT_ADMIN_LANG = "zh"
 _ADMIN_CONFIG_PATH_KEY = web.AppKey("admin_config_path", Path)
-_ADMIN_WORKSPACE_KEY = web.AppKey("admin_workspace_path", Path)
+_ADMIN_WORKSPACE_KEY = web.AppKey("admin_workspace_path", _AdminWorkspace)
 _ADMIN_RELOAD_RUNTIME_KEY = web.AppKey("admin_reload_runtime", object)
 _ADMIN_RESTART_RUNTIME_KEY = web.AppKey("admin_restart_runtime", object)
 _ADMIN_RESTART_BASELINE_KEY = web.AppKey("admin_restart_baseline", object)

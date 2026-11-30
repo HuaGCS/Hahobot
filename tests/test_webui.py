@@ -18,6 +18,7 @@ from hahobot.config.loader import save_config
 from hahobot.config.schema import Config
 from hahobot.gateway.admin.base import _build_session_cookie
 from hahobot.gateway.http import create_http_app
+from hahobot.gateway.webui.app import _workspace_scope
 from hahobot.session.manager import SessionManager
 
 try:
@@ -97,6 +98,7 @@ def _make_app(
     webui_enabled: bool,
     admin_enabled: bool = True,
     agent=None,
+    session_manager=None,
     broadcaster=None,
     cron_service=None,
     status_enabled: bool = False,
@@ -114,7 +116,7 @@ def _make_app(
         config_path=config_path,
         workspace=workspace,
         agent=agent,
-        session_manager=SessionManager(workspace),
+        session_manager=session_manager or SessionManager(workspace),
         webui_broadcaster=broadcaster,
         webui_cron_service=cron_service,
     )
@@ -810,6 +812,235 @@ async def test_webui_ws_emits_live_checkpoint_during_turn(tmp_path: Path, client
 # --- Phase 4c: session forking --------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("action", "key"),
+    [
+        ("delete", "webui:blocked"),
+        ("clear", "webui:blocked"),
+        ("fork", "webui:blocked"),
+        ("fork", "webui:__temporary__-blocked"),
+    ],
+)
+async def test_webui_mutation_settles_accepted_turn(
+    tmp_path, client_factory, monkeypatch, action, key
+):
+    """Exercise the real socket, HTTP form, turn locks, persistence and temporary save-copy."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from hahobot.agent.loop import AgentLoop
+    from hahobot.bus.queue import MessageBus
+    from hahobot.gateway.webui.broadcast import WebUIBroadcaster
+    from hahobot.providers.base import GenerationSettings, LLMResponse
+    from hahobot.session.temporary import is_temporary_session_key
+
+    workspace = tmp_path / "workspace"
+    sm = SessionManager(workspace)
+    sm.legacy_sessions_dir = tmp_path / "legacy-sessions"
+    model_entered, finish_model, mutation_entered = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    provider = MagicMock()
+    provider.generation = GenerationSettings(max_tokens=0)
+    provider.estimate_prompt_tokens.return_value = (64, "test")
+
+    async def reply(**_):
+        model_entered.set()
+        await finish_model.wait()
+        return LLMResponse(content="final reply")
+
+    provider.chat_stream_with_retry = AsyncMock(side_effect=reply)
+    agent = AgentLoop(MessageBus(), provider, workspace, model="local-test", session_manager=sm)
+    b = WebUIBroadcaster()
+    wait_for_turn = b.wait_for_turn
+
+    async def observed_wait(session_key):
+        mutation_entered.set()
+        await wait_for_turn(session_key)
+
+    monkeypatch.setattr(b, "wait_for_turn", observed_wait)
+    app = _make_app(tmp_path, webui_enabled=True, agent=agent, session_manager=sm, broadcaster=b)
+    client = await client_factory(app)
+    ws = await client.ws_connect(f"/app/ws?session={key}", headers={"Cookie": _cookie_header()})
+    async with asyncio.timeout(10):
+        try:
+            assert (await ws.receive_json())["event"] == "ready"
+            # Even a turn accepted before process_direct takes its transcript lock owns its place.
+            async with sm.get_turn_lock(key):
+                await ws.send_json({"event": "message", "text": "question", "request_id": "r"})
+                assert (await ws.receive_json())["event"] == "accepted"
+                mutation = asyncio.create_task(
+                    _browser_post(
+                        client,
+                        f"/app/session/{action}",
+                        data={"session": key},
+                        allow_redirects=False,
+                    )
+                )
+                await mutation_entered.wait()
+                assert not model_entered.is_set() and not mutation.done()
+            await model_entered.wait()
+            assert not mutation.done()
+            finish_model.set()
+            result = await mutation
+            assert result.status == 302
+            while (frame := await ws.receive_json())["event"] != "stream_end":
+                assert frame["event"] != "error"
+            assert frame["request_id"] == "r"
+        finally:
+            finish_model.set()
+            await ws.close()
+            await agent.close_mcp()
+
+    disk = SessionManager(workspace)
+    if action == "delete":
+        assert not disk._get_session_path(key).exists()
+        assert key not in sm._cache
+    elif action == "clear":
+        assert not disk.get_or_create(key).messages
+        assert "working_checkpoint" not in disk.get_or_create(key).metadata
+    else:
+        fork_key = unquote(result.headers["Location"].split("session=")[1])
+        assert fork_key != key
+        fork = disk.get_or_create(fork_key)
+        assert [m["content"] for m in fork.messages] == ["question", "final reply"]
+        assert (
+            "runtime_checkpoint" not in fork.metadata and "pending_user_turn" not in fork.metadata
+        )
+        if is_temporary_session_key(key):
+            assert fork_key.startswith("webui:saved-")
+            assert not disk._get_session_path(key).exists()
+    assert b.completed_request_id(key) == "r"
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_webui_handshake_during_partial_workspace_publication(
+    tmp_path, client_factory, scoped
+):
+    from contextlib import asynccontextmanager
+
+    from hahobot.gateway.http import GatewayHttpServer
+
+    a, other = tmp_path / "a", tmp_path / "b"
+    sm = SessionManager(a)
+    handshake = asyncio.Event()
+
+    class ObservedAgent(_StreamingAgent):
+        @asynccontextmanager
+        async def workspace_operation(self):
+            handshake.set()
+            async with sm.workspace_gate.use():
+                yield
+
+    config = Config()
+    config.gateway.admin.enabled, config.gateway.admin.auth_key = True, AUTH_KEY
+    config.gateway.webui.enabled = True
+    path = tmp_path / "config.json"
+    save_config(config, path)
+    agent = ObservedAgent()
+    server = GatewayHttpServer(
+        "127.0.0.1", 0, config_path=path, workspace=a, agent=agent, session_manager=sm
+    )
+    client = await client_factory(server._app)
+    url = "/app/ws?session=webui:same"
+    if scoped:
+        url += f"&workspace={_workspace_scope(a)}"
+    async with asyncio.timeout(5):
+        async with sm.workspace_gate.switch():
+            sm.rebind_workspace(other)
+            # The old HTTP view is still visible while SessionManager already points to B.
+            ws = await client.ws_connect(url, headers={"Cookie": _cookie_header()})
+            await ws.send_json({"event": "message", "text": "from A", "request_id": "A"})
+            await handshake.wait()
+            server.update_runtime_workspace(other)
+        frame = await ws.receive_json()
+        assert frame == {"event": "workspace_changed"}
+        await ws.close()
+    assert not agent.calls
+    assert sm.list_sessions() == []
+
+
+async def test_webui_workspace_change_expires_old_scope(tmp_path, client_factory):
+    from hahobot.gateway.http import GatewayHttpServer
+    from hahobot.gateway.webui.broadcast import WebUIBroadcaster
+
+    a, other = tmp_path / "a", tmp_path / "b"
+    config = Config()
+    config.gateway.admin.enabled, config.gateway.admin.auth_key = True, AUTH_KEY
+    config.gateway.webui.enabled = True
+    path = tmp_path / "config.json"
+    save_config(config, path)
+    sm, b, cron = SessionManager(a), WebUIBroadcaster(), _FakeCron()
+    for workspace in (a, other):
+        (workspace / "out").mkdir(parents=True)
+        (workspace / "out" / "report.png").write_bytes(workspace.name.encode())
+    old_session = sm.get_or_create("webui:same")
+    old_session.add_message("assistant", "old image", media=[str(a / "out" / "report.png")])
+    sm.save(old_session)
+    server = GatewayHttpServer(
+        "127.0.0.1",
+        0,
+        config_path=path,
+        workspace=a,
+        agent=_StreamingAgent(),
+        session_manager=sm,
+        webui_broadcaster=b,
+        webui_cron_service=cron,
+    )
+    client = await client_factory(server._app)
+    cookies = _auth_cookies()
+    page = await client.get("/app", cookies=cookies)
+    body = await page.text()
+    scope = re.search(r'data-workspace="([^"]+)"', body)[1]
+    old_page = await client.get("/app?session=webui:same", cookies=cookies)
+    old_media = re.search(r'src="(/app/media/report[^"]+)"', await old_page.text())[1]
+    assert await (await client.get(old_media, cookies=cookies)).read() == b"a"
+    csrf = _page_token(body)
+    ws = await client.ws_connect(
+        f"/app/ws?session=webui:same&workspace={scope}", headers={"Cookie": _cookie_header()}
+    )
+    assert (await ws.receive_json())["event"] == "ready"
+    await ws.send_json({"event": "message", "text": "hello", "request_id": "A"})
+    while (await ws.receive_json())["event"] != "stream_end":
+        pass
+    assert b.completed_request_id("webui:same") == "A"
+    async with sm.workspace_gate.switch():
+        sm.rebind_workspace(other)
+        server.update_runtime_workspace(other)
+    assert b.completed_request_id("webui:same") is None
+    assert (await client.get(old_media, cookies=cookies)).status == 409
+    # Legacy links use the active workspace; a scoped A link cannot serve B's file.
+    assert await (await client.get("/app/media/report.png", cookies=cookies)).read() == b"b"
+    assert (await ws.receive_json())["event"] == "workspace_changed"
+    await ws.close()
+    current = sm.get_or_create("webui:same")
+    current.add_message("user", "belongs to B")
+    sm.save(current)
+    for route in [
+        "/app/session/clear",
+        "/app/session/delete",
+        "/app/session/fork",
+        "/app/session/new-temporary",
+        "/app/schedule",
+    ]:
+        result = await client.post(
+            route,
+            data={
+                "workspace": scope,
+                "csrf_token": csrf,
+                "session": "webui:same",
+                "message": "must not schedule in B",
+                "delay": "2",
+            },
+            cookies=cookies,
+            allow_redirects=False,
+        )
+        assert result.status == 409
+    assert sm.get_or_create("webui:same").messages[0]["content"] == "belongs to B"
+    assert not cron.jobs and not sm.list_temporary_sessions()
+
+
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
 @pytest.mark.asyncio
 async def test_webui_fork_copies_conversation(tmp_path: Path, client_factory) -> None:
@@ -1114,7 +1345,10 @@ def test_media_url_for_maps_and_rejects(tmp_path: Path) -> None:
     inside.parent.mkdir(parents=True)
     inside.write_bytes(b"x")
 
-    assert _media_url_for(str(inside), root) == "/app/media/image_gen/pic.png"
+    assert (
+        _media_url_for(str(inside), root)
+        == f"/app/media/image_gen/pic.png?workspace={_workspace_scope(root.parent)}"
+    )
     # remote URLs pass through
     assert _media_url_for("https://cdn.example.com/x.png", root) == "https://cdn.example.com/x.png"
     # files outside workspace/out are rejected
@@ -1156,7 +1390,7 @@ async def test_webui_ws_stream_end_includes_media(tmp_path: Path, client_factory
             end = frame
             break
     await ws.close()
-    assert end["media"] == ["/app/media/image_gen/pic.png"]
+    assert end["media"] == [f"/app/media/image_gen/pic.png?workspace={_workspace_scope(workspace)}"]
 
 
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
@@ -1197,12 +1431,13 @@ async def test_webui_refresh_renders_persisted_media(tmp_path: Path, client_fact
     assert resp.status == 200
     body = await resp.text()
 
-    assert 'src="/app/media/image_gen/saved%20image.png"' in body
+    scope = _workspace_scope(workspace)
+    assert f'src="/app/media/image_gen/saved%20image.png?workspace={scope}"' in body
     assert 'src="https://cdn.example.com/remote.webp?sig=1"' in body
-    assert 'href="/app/media/reports/result.pdf"' in body
+    assert f'href="/app/media/reports/result.pdf?workspace={scope}"' in body
     assert ">result.pdf</a>" in body
-    assert 'href="/app/media/diagram.svg"' in body
-    assert 'src="/app/media/diagram.svg"' not in body
+    assert f'href="/app/media/diagram.svg?workspace={scope}"' in body
+    assert f'src="/app/media/diagram.svg?workspace={scope}"' not in body
     assert 'href="https://cdn.example.com/archive.zip"' in body
     assert ">archive.zip</a>" in body
     assert "secret.png" not in body
@@ -1310,7 +1545,7 @@ async def test_webui_channel_send_maps_frame(tmp_path: Path) -> None:
     frame = conn.queue.get_nowait()
     assert frame["event"] == "push"
     assert frame["text"] == "reminder"
-    assert frame["media"] == ["/app/media/pic.png"]
+    assert frame["media"] == [f"/app/media/pic.png?workspace={_workspace_scope(workspace)}"]
     # No session manager wired → no checkpoint attached (must not raise).
     assert frame["checkpoint"] is None
 
@@ -1435,7 +1670,9 @@ async def test_proactive_push_routes_through_channel_manager(tmp_path: Path) -> 
 
     assert frame["event"] == "push"
     assert frame["text"] == "scheduled ping"
-    assert frame["media"] == ["/app/media/new.png"]
+    assert frame["media"] == [
+        f"/app/media/new.png?workspace={_workspace_scope(new_file.parent.parent)}"
+    ]
 
 
 # --- schedule form (reminder → cron → webui push) -------------------------

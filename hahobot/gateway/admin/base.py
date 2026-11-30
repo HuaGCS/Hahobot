@@ -47,7 +47,7 @@ def _current_config_path(request: web.Request) -> Path:
 
 
 def _runtime_workspace(request: web.Request) -> Path:
-    return Path(request.app[_ADMIN_WORKSPACE_KEY])
+    return request.app[_ADMIN_WORKSPACE_KEY].path
 
 
 def _load_raw_config_data(request: web.Request) -> dict[str, Any]:

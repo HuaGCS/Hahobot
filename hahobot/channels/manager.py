@@ -184,6 +184,30 @@ class ChannelManager:
                     f'Set ["*"] to allow everyone, or add specific user IDs.'
                 )
 
+    async def drain_outbound_for_workspace_switch(self) -> None:
+        """Finish old deliveries before replacing the workspace used to resolve media."""
+        if not self.channels:
+            return
+        dispatcher = self._dispatch_task
+        if dispatcher is None or dispatcher.done():
+            if (
+                not self.bus.outbound.empty()
+                or self._outbound_heads
+                or any(not queue.empty() for queue in self._outbound_queues.values())
+            ):
+                raise RuntimeError("Cannot switch workspace with undelivered channel messages")
+            return
+
+        drained = asyncio.create_task(self.bus.outbound.join())
+        try:
+            await asyncio.wait((drained, dispatcher), return_when=asyncio.FIRST_COMPLETED)
+            if dispatcher.done():
+                raise RuntimeError("Outbound dispatcher stopped during workspace switch")
+            await drained
+        finally:
+            drained.cancel()
+            await asyncio.gather(drained, return_exceptions=True)
+
     def apply_runtime_config(self, config: Config) -> None:
         """Update runtime-configurable manager/channel state in place."""
         self.config = config

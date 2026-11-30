@@ -110,14 +110,12 @@ def _load_runtime_config(
             console.print(f"[dim]Using config: {config_path}[/dim]")
 
     try:
-        loaded = load_runtime_config(config_path)
+        loaded = load_runtime_config(config_path, workspace_override=workspace or None)
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(1) from None
     loaded.bind_config_path(config_path or loaded._config_path)
     _warn_deprecated_config_keys(config_path, quiet=quiet)
-    if workspace:
-        loaded.agents.defaults.workspace = workspace
     return loaded
 
 

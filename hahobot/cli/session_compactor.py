@@ -53,6 +53,7 @@ def _status_message(status: str) -> str:
         "empty": "Session has no messages to compact.",
         "temporary": "Temporary sessions stay in memory and skip compaction.",
         "disabled": "Compaction is unavailable because contextWindowTokens is disabled.",
+        "archive_failed": "Archive commit failed. The uncommitted messages remain in the session.",
         "no_safe_boundary": "Session is over budget, but no safe user-turn boundary was found.",
     }.get(status, status)
 
@@ -177,7 +178,7 @@ async def compact_session_locked(session: Session, loop: Any) -> SessionCompactR
             status="disabled",
         )
 
-    await consolidator.maybe_consolidate_by_tokens(session)
+    committed = await consolidator.maybe_consolidate_by_tokens(session)
 
     after_cursor = session.last_consolidated
     live_after = max(0, message_count - after_cursor)
@@ -186,7 +187,9 @@ async def compact_session_locked(session: Session, loop: Any) -> SessionCompactR
             session
         )
 
-    if after_cursor > before_cursor:
+    if committed is False:
+        status = "archive_failed"
+    elif after_cursor > before_cursor:
         status = "compacted"
     elif prompt_tokens_before is not None and prompt_tokens_before > budget_tokens:
         status = "no_safe_boundary"

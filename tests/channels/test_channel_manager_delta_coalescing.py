@@ -58,6 +58,63 @@ def manager(config, bus):
     return manager
 
 
+async def test_workspace_change_drains_queued_and_inflight_media(manager, bus, tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for workspace in (a, b):
+        (workspace / "out").mkdir(parents=True)
+        (workspace / "out" / "report.txt").write_text(workspace.name)
+    config = Config()
+    config.agents.defaults.workspace = str(a)
+    manager.apply_runtime_config(config)
+    channel = manager.channels["mock"]
+    started, release, switching = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def send(msg):
+        started.set()
+        await release.wait()
+        seen.append((msg.content, channel.resolve_outbound_media(msg.media[0]).read_text()))
+
+    async def rebind():
+        switching.set()
+        await manager.drain_outbound_for_workspace_switch()
+        config_b = Config()
+        config_b.agents.defaults.workspace = str(b)
+        manager.apply_runtime_config(config_b)
+
+    channel._send_mock.side_effect = send
+    manager._dispatch_task = asyncio.create_task(manager._dispatch_outbound())
+    try:
+        for label in ("first", "second"):
+            await bus.publish_outbound(
+                OutboundMessage("mock", "chat", label, media=["out/report.txt"])
+            )
+        await asyncio.wait_for(started.wait(), 1)
+        change = asyncio.create_task(rebind())
+        await switching.wait()
+        assert not change.done()
+        release.set()
+        await asyncio.wait_for(change, 2)
+        await bus.publish_outbound(
+            OutboundMessage("mock", "chat", "third", media=["out/report.txt"])
+        )
+        await asyncio.wait_for(bus.outbound.join(), 1)
+        assert seen == [("first", "a"), ("second", "a"), ("third", "b")]
+    finally:
+        release.set()
+        await manager.stop_all()
+
+
+async def test_workspace_drain_keeps_backlog_if_dispatcher_is_offline(manager, bus):
+    await manager.drain_outbound_for_workspace_switch()
+    msg = OutboundMessage("mock", "chat", "pending")
+    await bus.publish_outbound(msg)
+    with pytest.raises(RuntimeError, match="undelivered"):
+        await manager.drain_outbound_for_workspace_switch()
+    assert await bus.consume_outbound() is msg
+    bus.outbound.task_done()
+
+
 class TestDeltaCoalescing:
     """Tests for _stream_delta message coalescing."""
 

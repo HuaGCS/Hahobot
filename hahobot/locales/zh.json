@@ -2,6 +2,7 @@
     "texts": {
         "response_content_filtered": "模型服务商的内容过滤已终止本次回复。",
         "current_marker": "当前",
+        "memory_archive_reset_failed": "会话原文归档失败，已保留当前会话。请重试。",
         "new_session_started": "已开始新的会话。",
         "memory_archival_failed_session": "记忆归档失败，会话未清空，请稍后重试。",
         "memory_archival_failed_persona": "已切换人格，但后台归档上一个人格的记忆失败，部分最近消息可能未保存。",
@@ -304,6 +305,7 @@
         "webui_connecting": "连接中…",
         "webui_reconnecting": "连接已断开，正在重连… 输入草稿已保留。",
         "webui_offline": "当前离线，输入草稿已保留；重连后才能发送。",
+        "webui_workspace_changed": "工作区已切换，请刷新会话后重试。",
         "webui_busy": "这个会话正在处理另一条消息。",
         "webui_persona_label": "人格",
         "webui_checkpoint_heading": "工作检查点",

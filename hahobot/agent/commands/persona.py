@@ -64,17 +64,16 @@ class PersonaCommandHandler:
         if target == current:
             return self._response(msg, text(language, "persona_already_active", persona=target))
 
-        # Archiving the outgoing persona's tail can make a blocking LLM call, which
-        # used to stall the switch confirmation for seconds. Detach a snapshot that
-        # still carries the OLD persona metadata so archival/flush write to the
-        # previous persona's store even after the live session is switched below,
-        # then hand it to a background task. The archive path has a raw-dump
-        # fallback, so backgrounding it does not risk losing the tail.
+        # Capture the outgoing persona's raw transcript before reset; enrich it off the reply path.
         if (
             not is_temporary_session_key(session.key)
             and session.messages[session.last_consolidated :]
         ):
             outgoing = copy.deepcopy(session)
+            if not self.loop.memory_consolidator.capture_before_reset(
+                outgoing, source="persona_switch"
+            ):
+                return self._response(msg, text(language, "memory_archive_reset_failed"))
             self.loop._schedule_background(
                 self._archive_outgoing(outgoing, msg, persona=current, language=language)
             )

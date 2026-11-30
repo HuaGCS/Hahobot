@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING
 
 from hahobot import __version__
@@ -51,18 +52,27 @@ class SystemCommandHandler:
         )
 
     def new_session(self, msg: InboundMessage, session: Session, language: str) -> OutboundMessage:
-        snapshot = session.messages[session.last_consolidated :]
+        outgoing = None
+        if session.messages[session.last_consolidated :] and not is_temporary_session_key(
+            session.key
+        ):
+            outgoing = copy.deepcopy(session)
+            if not self.loop.memory_consolidator.capture_before_reset(
+                outgoing, source="new_session"
+            ):
+                return self._response(msg, text(language, "memory_archive_reset_failed"))
+
         self.loop.exec_approval_store.clear_session(session.key)
         session.clear()
         self.loop._clear_working_checkpoint(session)
         self.loop.sessions.save(session)
         self.loop.sessions.invalidate(session.key)
 
-        if snapshot and not is_temporary_session_key(session.key):
+        if outgoing is not None:
             self.loop._schedule_background(
                 self.loop.memory_consolidator.archive_messages(
-                    session,
-                    snapshot,
+                    outgoing,
+                    outgoing.messages[outgoing.last_consolidated :],
                     source="new_session",
                 )
             )

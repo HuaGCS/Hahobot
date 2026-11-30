@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Coroutine
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -113,6 +114,7 @@ class HeartbeatService:
         timezone: str | None = None,
     ):
         self.workspace = workspace
+        self.workspace_gate = None
         self.provider = provider
         self.model = model
         self.on_execute = on_execute
@@ -261,6 +263,10 @@ class HeartbeatService:
 
     async def _tick(self) -> None:
         """Execute a single heartbeat tick."""
+        async with self.workspace_gate.use() if self.workspace_gate else nullcontext():
+            await self._run_tick()
+
+    async def _run_tick(self) -> None:
         content = self._read_heartbeat_file()
         if not content:
             self._set_status("missing", "HEARTBEAT.md missing or empty", checked=True)
@@ -302,15 +308,16 @@ class HeartbeatService:
 
     async def trigger_now(self) -> str | None:
         """Manually trigger a heartbeat."""
-        content = self._read_heartbeat_file()
-        if not content:
-            self._set_status("missing", "HEARTBEAT.md missing or empty", checked=True)
-            return None
-        action, tasks = await self._decide(content)
-        if action != "run" or not self.on_execute:
-            self._set_status("skipped", "No active heartbeat tasks detected", checked=True)
-            return None
-        self._set_status("running", tasks or "Heartbeat tasks found, executing", checked=True)
-        result = await self.on_execute(tasks)
-        self._set_status("ok", result or tasks or "Heartbeat tasks completed", checked=True)
-        return result
+        async with self.workspace_gate.use() if self.workspace_gate else nullcontext():
+            content = self._read_heartbeat_file()
+            if not content:
+                self._set_status("missing", "HEARTBEAT.md missing or empty", checked=True)
+                return None
+            action, tasks = await self._decide(content)
+            if action != "run" or not self.on_execute:
+                self._set_status("skipped", "No active heartbeat tasks detected", checked=True)
+                return None
+            self._set_status("running", tasks or "Heartbeat tasks found, executing", checked=True)
+            result = await self.on_execute(tasks)
+            self._set_status("ok", result or tasks or "Heartbeat tasks completed", checked=True)
+            return result

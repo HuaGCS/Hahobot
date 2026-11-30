@@ -19,6 +19,7 @@ def _make_loop():
     """Create a minimal AgentLoop with mocked dependencies."""
     from hahobot.agent.loop import AgentLoop
     from hahobot.bus.queue import MessageBus
+    from hahobot.session.workspace import WorkspaceGate
 
     bus = MessageBus()
     provider = MagicMock()
@@ -28,9 +29,10 @@ def _make_loop():
 
     with (
         patch("hahobot.agent.loop.ContextBuilder"),
-        patch("hahobot.agent.loop.SessionManager"),
+        patch("hahobot.agent.loop.SessionManager") as session_manager,
         patch("hahobot.agent.loop.SubagentManager"),
     ):
+        session_manager.return_value.workspace_gate = WorkspaceGate()
         loop = AgentLoop(bus=bus, provider=provider, workspace=workspace)
     return loop, bus
 

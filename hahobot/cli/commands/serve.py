@@ -19,6 +19,7 @@ from hahobot.cli.commands.interactive import console
 from hahobot.config.paths import is_default_workspace
 
 _GATEWAY_CLOSE_TIMEOUT_S = 5.0
+_CONFIG_POLL_SECONDS = 1.0
 
 
 async def _close_gateway_step(name: str, close: Callable[[], Awaitable[object]]) -> None:
@@ -145,7 +146,7 @@ def gateway(
     from hahobot.bootstrap import build_agent_loop
     from hahobot.bus.queue import MessageBus
     from hahobot.channels.manager import ChannelManager
-    from hahobot.config.loader import get_config_path, load_runtime_config
+    from hahobot.config.loader import get_config_path
     from hahobot.cron.service import CronService
     from hahobot.cron.types import CronJob
     from hahobot.gateway.http import GatewayHttpServer
@@ -273,26 +274,46 @@ def gateway(
             webui_broadcaster, bus, config.workspace_path, session_manager
         )
 
+    active_config = config
+
+    async def apply_gateway_config(settings, changing_workspace, apply_agent) -> None:
+        nonlocal active_config
+
+        async def apply(target):
+            if changing_workspace:
+                await cron.rebind_store_async(target.workspace_path / "cron" / "jobs.json")
+            cron.apply_runtime_config(target.gateway.cron.max_sleep_ms)
+            await apply_agent(target)
+            runtime_status_tracker.set_model(agent.model)
+            channels.apply_runtime_config(target)
+            star_office_tracker.apply_push_settings(
+                StarOfficePushSettings.from_status_config(target.gateway.status)
+            )
+            await heartbeat.apply_runtime_config(
+                workspace=target.workspace_path,
+                model=agent.model,
+                interval_s=target.gateway.heartbeat.interval_s,
+                enabled=target.gateway.heartbeat.enabled,
+                timezone=target.agents.defaults.timezone,
+            )
+            http_server.update_runtime_workspace(target.workspace_path)
+
+        runtime.sync_workspace_templates(settings.workspace_path, silent=True)
+        if changing_workspace:
+            await channels.drain_outbound_for_workspace_switch()
+        try:
+            await apply(settings)
+        except BaseException:
+            if changing_workspace:
+                await apply(active_config)
+            raise
+        active_config = settings
+
+    agent.host_config_apply = apply_gateway_config
+
     async def _reload_runtime_state() -> None:
-        """Force-reload runtime-configurable state after admin config saves."""
-        reloaded = load_runtime_config(runtime_config_path)
-        runtime.sync_workspace_templates(reloaded.workspace_path, silent=True)
-        await cron.rebind_store_async(reloaded.workspace_path / "cron" / "jobs.json")
-        cron.apply_runtime_config(reloaded.gateway.cron.max_sleep_ms)
-        await agent.reload_runtime_config(reloaded)
-        runtime_status_tracker.set_model(agent.model)
-        channels.apply_runtime_config(reloaded)
-        star_office_tracker.apply_push_settings(
-            StarOfficePushSettings.from_status_config(reloaded.gateway.status)
-        )
-        await heartbeat.apply_runtime_config(
-            workspace=reloaded.workspace_path,
-            model=agent.model,
-            interval_s=reloaded.gateway.heartbeat.interval_s,
-            enabled=reloaded.gateway.heartbeat.enabled,
-            timezone=reloaded.agents.defaults.timezone,
-        )
-        http_server.update_runtime_workspace(reloaded.workspace_path)
+        """Admin saves and file-mtime changes use the same runtime coordinator."""
+        await agent.reload_runtime_config(force=True)
 
     restart_requested = asyncio.Event()
 
@@ -364,6 +385,8 @@ def gateway(
         timezone=config.agents.defaults.timezone,
     )
 
+    heartbeat.workspace_gate = getattr(session_manager, "workspace_gate", None)
+
     http_server = GatewayHttpServer(
         config.gateway.host,
         port,
@@ -406,6 +429,17 @@ def gateway(
     )
     console.print(f"[green]✓[/green] Dream: {dream_cfg.describe_schedule()}")
 
+    async def watch_config() -> None:
+        # An idle gateway can receive only cron or heartbeat work. Their reads
+        # already belong to the old generation and must never initiate its drain.
+        while True:
+            await asyncio.sleep(_CONFIG_POLL_SECONDS)
+            try:
+                await agent.reload_runtime_config()
+            except Exception as exc:
+                logger.warning("Gateway config reload failed: {}", type(exc).__name__)
+                await asyncio.sleep(5)
+
     async def run_services() -> None:
         async with AsyncExitStack() as shutdown:
             # Registered in reverse shutdown order so every owner gets a chance
@@ -428,6 +462,7 @@ def gateway(
             star_office_tracker.publish_current()
             agent_task = asyncio.create_task(agent.run())
             channel_task = asyncio.create_task(channels.start_all())
+            watcher = asyncio.create_task(watch_config())
             workers = asyncio.gather(agent_task, channel_task)
             restart = asyncio.create_task(restart_requested.wait())
             try:
@@ -436,12 +471,13 @@ def gateway(
                     await workers
             finally:
                 restart.cancel()
+                watcher.cancel()
                 agent_task.cancel()
                 channel_task.cancel()
                 await _close_gateway_step(
                     "workers",
                     lambda: asyncio.gather(
-                        restart, workers, agent_task, channel_task, return_exceptions=True
+                        restart, watcher, workers, agent_task, channel_task, return_exceptions=True
                     ),
                 )
 

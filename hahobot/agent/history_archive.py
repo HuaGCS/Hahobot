@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -15,7 +20,7 @@ from hahobot.agent.history_dates import entry_datetime, parse_datetime, parse_se
 from hahobot.agent.history_sqlite import HistoryArchiveSQLiteIndex
 from hahobot.agent.personas import DEFAULT_PERSONA, persona_workspace, resolve_persona_name
 from hahobot.agent.privacy import strip_private_messages, strip_private_text
-from hahobot.utils.helpers import ensure_dir, safe_filename
+from hahobot.utils.helpers import _write_text_atomic, ensure_dir, safe_filename
 
 _BACKTICK_RE = re.compile(r"`([^`\n]{1,80})`")
 _SLASH_CMD_RE = re.compile(r"(?<!\w)(/[A-Za-z][\w-]{0,31})")
@@ -93,6 +98,41 @@ def tokenize_query(query: str) -> list[str]:
     return tokens
 
 
+@dataclass(frozen=True)
+class ArchiveBatch:
+    id: str
+    session_key: str
+    messages: list[dict[str, Any]]
+    source: str
+
+    @classmethod
+    def from_transcript(
+        cls, key: str, messages: list[dict], source: str, *, origin: str
+    ) -> ArchiveBatch:
+        safe_messages = strip_private_messages(messages)
+        identity = json.dumps(
+            [key, origin, safe_messages], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return cls("batch-" + hashlib.sha256(identity).hexdigest(), key, safe_messages, source)
+
+
+@contextmanager
+def _archive_lock(directory: Path) -> Iterator[None]:
+    """Serialize chunk, index and memory updates from CLI and gateway writers."""
+    with (directory / ".commit.lock").open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Closing the descriptor releases the OS lock, including on process exit.
+        yield
+
+
 class HistoryArchiveStore:
     """Manage persona-scoped archived history chunks and their index."""
 
@@ -140,15 +180,108 @@ class HistoryArchiveStore:
         if not messages:
             return None
 
+        stamp = datetime.now().astimezone().isoformat()
+        _, time_end = self._time_bounds(messages, fallback=stamp)
+        batch = ArchiveBatch(
+            self._build_archive_id(time_end, session_key),
+            session_key,
+            strip_private_messages(messages),
+            source,
+        )
+        self.commit_batch(
+            batch, {"history_entry": history_entry, "new_facts": "", "raw_archive": raw_archive}
+        )
+        return batch.id
+
+    def has_batch(self, batch: ArchiveBatch) -> bool:
+        return (self._chunks_dir / f"{batch.id}.json").exists()
+
+    def commit_batch(
+        self,
+        batch: ArchiveBatch,
+        payload: dict[str, Any] | None = None,
+        *,
+        apply_memory: Callable[..., None] | None = None,
+    ) -> dict[str, Any] | None:
+        """Publish or recover one batch. Empty payload captures a reset before summarization."""
         ensure_dir(self._chunks_dir)
-        archived_at = datetime.now().astimezone().isoformat()
-        time_start, time_end = self._time_bounds(messages, fallback=archived_at)
-        archive_id = self._build_archive_id(time_end, session_key)
+        path = self._chunks_dir / f"{batch.id}.json"
+        with _archive_lock(self._archive_dir):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                record = None
+            if record is not None and (
+                record["id"] != batch.id
+                or record["sessionKey"] != batch.session_key
+                or record["messages"] != batch.messages
+            ):
+                raise ValueError(f"Archive chunk identity mismatch for {batch.id}")
+
+            if record is None or (record.get("consolidation") is None and payload is not None):
+                stamp = record["archivedAt"] if record else datetime.now().astimezone().isoformat()
+                record = self._batch_record(batch, payload, stamp)
+                _write_text_atomic(path, json.dumps(record, ensure_ascii=False))
+
+            entry = record["entry"]
+            self._publish_index_entry(entry)
+            visible = self.load_entry(batch.id)
+            if (
+                visible is None
+                or visible.get("entry") != entry
+                or visible.get("messages") != batch.messages
+            ):
+                raise OSError(f"Published archive batch is not readable: {batch.id}")
+            saved = record.get("consolidation")
+            if saved is not None and apply_memory is not None and not record.get("memoryApplied"):
+                apply_memory(saved, archive_id=batch.id, archived_at=record["archivedAt"])
+                # If this final write fails, the projection's own batch markers make a retry safe.
+                record["memoryApplied"] = True
+                _write_text_atomic(path, json.dumps(record, ensure_ascii=False))
+            return saved
+
+    def _publish_index_entry(self, entry: dict[str, Any]) -> None:
+        try:
+            text = self._index_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            _write_text_atomic(self._index_path, json.dumps(entry, ensure_ascii=False) + "\n")
+            return
+        encoded = json.dumps(entry, ensure_ascii=False) + "\n"
+        # Enrich a previously captured raw batch in place, keeping legacy/malformed rows intact.
+        if entry["id"] in text:
+            lines = text.splitlines(keepends=True)
+            for i, line in enumerate(lines):
+                if entry["id"] not in line:
+                    continue
+                try:
+                    previous = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(previous, dict) and previous.get("id") == entry["id"]:
+                    if previous != entry:
+                        lines[i] = encoded
+                        _write_text_atomic(self._index_path, "".join(lines))
+                    return
+        # An interrupted older append may have left a partial final line.
+        with self._index_path.open("a", encoding="utf-8") as handle:
+            if text and not text.endswith("\n"):
+                handle.write("\n")
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def _batch_record(
+        self, batch: ArchiveBatch, payload: dict[str, Any] | None, archived_at: str
+    ) -> dict[str, Any]:
+        archive_id, session_key, source = batch.id, batch.session_key, batch.source
+        normalized_messages = batch.messages
+        time_start, time_end = self._time_bounds(normalized_messages, fallback=archived_at)
+        history_entry = payload["history_entry"] if payload else ""
+        raw_archive = payload["raw_archive"] if payload else True
         summary = (
             strip_private_text(history_entry).strip()
-            or f"[{time_end[:16]}] Archived {len(messages)} messages."
+            or f"[{time_end[:16]}] Archived {len(normalized_messages)} messages."
         )
-        normalized_messages = strip_private_messages(messages)
         tools = self._extract_tools(normalized_messages)
         files = self._extract_files(normalized_messages, summary)
         facts = self._extract_facts(summary)
@@ -177,10 +310,7 @@ class HistoryArchiveStore:
             },
         }
         chunk_name = f"{archive_id}.json"
-        chunk_path = self._chunks_dir / chunk_name
-        chunk_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        entry = {
+        record["entry"] = {
             "id": archive_id,
             "version": 1,
             "persona": self._persona,
@@ -200,9 +330,13 @@ class HistoryArchiveStore:
             "tools": tools,
             "chunkPath": f"{self.CHUNKS_DIRNAME}/{chunk_name}",
         }
-        with open(self._index_path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        return archive_id
+        if payload is not None:
+            record["consolidation"] = {
+                "history_entry": summary,
+                "new_facts": strip_private_text(payload.get("new_facts", "")).strip(),
+                "raw_archive": raw_archive,
+            }
+        return record
 
     def search(
         self,

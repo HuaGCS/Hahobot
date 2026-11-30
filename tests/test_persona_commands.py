@@ -486,17 +486,15 @@ async def test_archive_retry_and_sidecar_keep_original_persona(tmp_path, monkeyp
     release = asyncio.Event()
     attempts = []
 
-    async def consolidate(store, messages, provider, model, *, on_archive):
+    async def summarize(store, messages, provider, model):
         attempts.append(store.workspace)
         if len(attempts) == 1:
             entered.set()
             await release.wait()
-            return False
-        store.append_history("coder-only summary")
-        on_archive({"history_entry": "coder-only summary"})
-        return True
+            return None
+        return {"history_entry": "coder-only summary", "new_facts": "", "raw_archive": False}
 
-    monkeypatch.setattr(MemoryStore, "consolidate", consolidate)
+    monkeypatch.setattr(MemoryStore, "summarize", summarize)
     job = asyncio.create_task(
         loop.memory_consolidator.archive_messages(session, session.messages[:])
     )

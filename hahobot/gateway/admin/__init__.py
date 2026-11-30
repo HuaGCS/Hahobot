@@ -28,6 +28,7 @@ from hahobot.gateway.admin.constants import (
     _ADMIN_SUBAGENT_MANAGER_KEY,
     _ADMIN_WEIXIN_LOGIN_SESSIONS_KEY,
     _ADMIN_WORKSPACE_KEY,
+    _AdminWorkspace,
 )
 from hahobot.gateway.admin.dashboard import (
     _admin_commands_page,
@@ -87,7 +88,7 @@ def register_admin_routes(
     # first opens the config page.
     validate_admin_config_specs()
     app[_ADMIN_CONFIG_PATH_KEY] = config_path
-    app[_ADMIN_WORKSPACE_KEY] = workspace
+    app[_ADMIN_WORKSPACE_KEY] = _AdminWorkspace(workspace)
     app[_ADMIN_RESTART_BASELINE_KEY] = _restart_required_field_values(
         load_runtime_config(config_path)
     )
@@ -154,4 +155,4 @@ def register_admin_routes(
 
 def update_admin_runtime_workspace(app: web.Application, workspace: Path) -> None:
     """Update the runtime-workspace pointer used by the admin UI."""
-    app[_ADMIN_WORKSPACE_KEY] = workspace
+    app[_ADMIN_WORKSPACE_KEY].path = workspace

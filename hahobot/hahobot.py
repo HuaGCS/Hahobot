@@ -73,9 +73,7 @@ class Hahobot:
             if not resolved.exists():
                 raise FileNotFoundError(f"Config not found: {resolved}")
 
-        config: Config = load_runtime_config(resolved)
-        if workspace is not None:
-            config.agents.defaults.workspace = str(Path(workspace).expanduser().resolve())
+        config: Config = load_runtime_config(resolved, workspace_override=workspace)
 
         provider = _make_provider(config)
         return cls(build_agent_loop(config, bus=MessageBus(), provider=provider))

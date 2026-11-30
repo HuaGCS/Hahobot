@@ -19,13 +19,14 @@ from hahobot.gateway.admin.base import (
     _admin_language,
     _require_admin_auth,
     _require_admin_enabled,
+    _runtime_workspace,
     _set_lang_cookie,
 )
 from hahobot.gateway.admin.constants import _ADMIN_WORKSPACE_KEY
 from hahobot.gateway.admin.security import _require_csrf
 from hahobot.gateway.runtime_status import GatewayRuntimeSnapshot, GatewayRuntimeStatusTracker
 from hahobot.gateway.webui import register_webui_routes
-from hahobot.gateway.webui.app import _require_webui_auth
+from hahobot.gateway.webui.app import _WEBUI_BROADCASTER_KEY, _require_webui_auth
 from hahobot.heartbeat.service import HeartbeatService, HeartbeatStatusSnapshot
 from hahobot.star_office import StarOfficeStatusTracker
 from hahobot.utils.html_templates import render_html_template
@@ -221,7 +222,7 @@ def create_http_app(
                 else _default_heartbeat_snapshot()
             )
             html = _render_status_page(
-                workspace=request.app.get(_ADMIN_WORKSPACE_KEY),
+                workspace=_runtime_workspace(request),
                 runtime_snapshot=runtime_tracker.snapshot(star_snapshot),
                 heartbeat_snapshot=heartbeat_snapshot,
                 language=_admin_language(request),
@@ -299,7 +300,15 @@ class GatewayHttpServer:
         self._site: web.TCPSite | None = None
 
     def update_runtime_workspace(self, workspace: Path) -> None:
-        """Update the admin UI runtime-workspace pointer after a hot reload."""
+        """Publish the new root and retire WebUI connections from the drained workspace."""
+        previous = self._app.get(_ADMIN_WORKSPACE_KEY)
+        broadcaster = self._app.get(_WEBUI_BROADCASTER_KEY)
+        if (
+            broadcaster is not None
+            and previous is not None
+            and previous.path.resolve() != workspace.resolve()
+        ):
+            broadcaster.reset_workspace()
         update_admin_runtime_workspace(self._app, workspace)
 
     async def start(self) -> None:

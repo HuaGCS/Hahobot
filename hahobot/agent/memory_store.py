@@ -16,7 +16,7 @@ from hahobot.agent.memory_facts_sqlite import extract_fragment_header, parse_mem
 from hahobot.agent.personas import DEFAULT_PERSONA, list_personas, persona_workspace
 from hahobot.agent.privacy import strip_private_text
 from hahobot.utils.gitstore import GitStore
-from hahobot.utils.helpers import ensure_dir, strip_think, truncate_text
+from hahobot.utils.helpers import _write_text_atomic, ensure_dir, strip_think, truncate_text
 
 if TYPE_CHECKING:
     from hahobot.providers.base import LLMProvider
@@ -101,7 +101,9 @@ def _normalize_tag(tag: str | None) -> str:
     return token
 
 
-def _format_new_facts_as_fragments(text: str, *, src: str, now_iso: str) -> str:
+def _format_new_facts_as_fragments(
+    text: str, *, src: str, now_iso: str, archive_id: str | None = None
+) -> str:
     """Wrap each blank-line-separated block with a server-controlled metadata header.
 
     LLM-emitted ``<!-- tag:WORD -->`` headers are honored for the ``tag`` field;
@@ -124,7 +126,8 @@ def _format_new_facts_as_fragments(text: str, *, src: str, now_iso: str) -> str:
             body = block.strip()
         if not body:
             continue
-        header = f"<!-- ts:{now_iso} tag:{tag} src:{src} -->"
+        receipt = f" archive:{archive_id}" if archive_id else ""
+        header = f"<!-- ts:{now_iso} tag:{tag} src:{src}{receipt} -->"
         formatted.append(f"{header}\n{body}")
     return "\n\n".join(formatted)
 
@@ -420,7 +423,7 @@ class MemoryStore:
         return self.read_file(self.memory_file)
 
     def write_memory(self, content: str) -> None:
-        _atomic_write_text(self.memory_file, content)
+        _write_text_atomic(self.memory_file, content)
 
     def append_memory(self, fragment: str, *, max_chars: int = _MEMORY_APPEND_MAX_CHARS) -> None:
         """Append newly learned facts to MEMORY.md.
@@ -487,8 +490,14 @@ class MemoryStore:
 
     # -- history.jsonl — append-only, JSONL format ---------------------------
 
-    def append_history(self, entry: str, *, max_chars: int | None = None) -> int:
+    def append_history(
+        self, entry: str, *, max_chars: int | None = None, archive_id: str | None = None
+    ) -> int:
         """Append *entry* to history.jsonl and return its auto-incrementing cursor."""
+        if archive_id is not None:
+            for saved in self._read_entries():
+                if saved.get("archiveId") == archive_id:
+                    return saved["cursor"]
         cursor = self._next_cursor()
         ts = datetime.now().strftime("%Y-%m-%d %H:%M")
         raw = strip_private_text(entry.rstrip())
@@ -504,11 +513,24 @@ class MemoryStore:
             payload = None
         if isinstance(payload, dict):
             for key, value in payload.items():
-                if key not in {"cursor", "timestamp", "content"}:
+                if key not in {"cursor", "timestamp", "content", "archiveId"}:
                     record[key] = value
-        with open(self.history_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        self._cursor_file.write_text(str(cursor), encoding="utf-8")
+        if archive_id:
+            record["archiveId"] = archive_id
+        line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        with self.history_file.open("a+b") as handle:
+            if handle.tell():
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    line = b"\n" + line  # Preserve and isolate a previously interrupted row.
+            handle.write(line)
+            if archive_id:
+                handle.flush()
+                os.fsync(handle.fileno())
+        if archive_id:
+            _write_text_atomic(self._cursor_file, str(cursor))
+        else:
+            self._cursor_file.write_text(str(cursor), encoding="utf-8")
         return cursor
 
     @staticmethod
@@ -696,6 +718,25 @@ class MemoryStore:
         if not messages:
             return True
 
+        payload = await self.summarize(messages, provider, model)
+        if payload is None:
+            return False
+        try:
+            if on_archive is not None:
+                on_archive(payload)
+            self.apply_archive(payload)
+            return True
+        except Exception:
+            logger.exception("Memory consolidation write failed")
+            return False
+
+    async def summarize(
+        self,
+        messages: list[dict],
+        provider: LLMProvider,
+        model: str,
+    ) -> dict[str, Any] | None:
+        """Generate a projection without modifying any files."""
         current_memory = self.read_long_term()
         prompt = f"""Process this conversation and call the save_memory tool with your consolidation.
 
@@ -752,53 +793,69 @@ Fragment format for `new_facts`:
                     len(response.content or ""),
                     (response.content or "")[:200],
                 )
-                return False
+                return None
 
             args = _normalize_save_memory_args(response.tool_calls[0].arguments)
             if args is None:
                 logger.warning("Memory consolidation: unexpected save_memory arguments")
-                return False
+                return None
 
             if "history_entry" not in args:
                 logger.warning("Memory consolidation: save_memory payload missing history_entry")
-                return False
+                return None
 
             entry = args["history_entry"]
             if entry is None:
                 logger.warning("Memory consolidation: save_memory payload has null history_entry")
-                return False
+                return None
 
             entry = _ensure_text(entry).strip()
             if not entry:
                 logger.warning("Memory consolidation: history_entry is empty after normalization")
-                return False
+                return None
 
-            self.append_history(entry, max_chars=_ARCHIVE_SUMMARY_MAX_CHARS)
-            new_facts = _ensure_text(args.get("new_facts") or "").strip()
-            if new_facts:
-                wrapped = _format_new_facts_as_fragments(
-                    new_facts,
-                    src="turn",
-                    now_iso=datetime.now().strftime("%Y-%m-%dT%H:%M"),
-                )
-                self.append_memory(wrapped or new_facts)
-            if on_archive is not None:
-                try:
-                    on_archive(
-                        {
-                            "history_entry": entry,
-                            "new_facts": new_facts,
-                            "raw_archive": False,
-                        }
-                    )
-                except Exception:
-                    logger.exception("History archive callback failed after consolidation")
-
-            logger.info("Memory consolidation done for {} messages", len(messages))
-            return True
+            return {
+                "history_entry": entry,
+                "new_facts": _ensure_text(args.get("new_facts") or "").strip(),
+                "raw_archive": False,
+            }
         except Exception:
             logger.exception("Memory consolidation failed")
-            return False
+            return None
+
+    def apply_archive(
+        self,
+        payload: dict[str, Any],
+        *,
+        archive_id: str | None = None,
+        archived_at: str | None = None,
+    ) -> None:
+        """Apply the saved projection, detecting partial writes from a previous attempt."""
+        self.append_history(
+            payload["history_entry"],
+            max_chars=None if payload["raw_archive"] else _ARCHIVE_SUMMARY_MAX_CHARS,
+            archive_id=archive_id,
+        )
+        facts = payload.get("new_facts") or ""
+        if not facts:
+            return
+        if archive_id and f" archive:{archive_id} -->" in self.read_memory():
+            return
+        stamp = archived_at[:16] if archived_at else datetime.now().strftime("%Y-%m-%dT%H:%M")
+        wrapped = _format_new_facts_as_fragments(
+            facts, src="turn", now_iso=stamp, archive_id=archive_id
+        )
+        if wrapped or not archive_id:
+            self.append_memory(wrapped or facts)
+
+    def raw_summary(self, messages: list[dict]) -> dict[str, Any]:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+        formatted = truncate_text(self._format_messages(messages), _RAW_ARCHIVE_MAX_CHARS)
+        return {
+            "history_entry": f"[{ts}] [RAW] {len(messages)} messages\n{formatted}",
+            "new_facts": "",
+            "raw_archive": True,
+        }
 
     def raw_archive(
         self,
@@ -807,19 +864,8 @@ Fragment format for `new_facts`:
         on_archive: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         """Fallback: dump raw messages to HISTORY.md without LLM summarization."""
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M")
-        formatted = truncate_text(self._format_messages(messages), _RAW_ARCHIVE_MAX_CHARS)
-        entry = f"[{ts}] [RAW] {len(messages)} messages\n{formatted}"
-        self.append_history(entry)
+        payload = self.raw_summary(messages)
         if on_archive is not None:
-            try:
-                on_archive(
-                    {
-                        "history_entry": entry,
-                        "new_facts": "",
-                        "raw_archive": True,
-                    }
-                )
-            except Exception:
-                logger.exception("History archive callback failed after raw archive fallback")
+            on_archive(payload)
+        self.apply_archive(payload)
         logger.warning("Memory consolidation degraded: raw-archived {} messages", len(messages))

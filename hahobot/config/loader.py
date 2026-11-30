@@ -93,9 +93,15 @@ def load_config(config_path: Path | None = None) -> Config:
     return Config().bind_config_path(target_path)
 
 
-def load_runtime_config(config_path: Path | None = None) -> Config:
-    """Load an instance for execution. Editors use load_config to retain env references."""
-    return resolve_config_env_vars(load_config(config_path))
+def load_runtime_config(
+    config_path: Path | None = None, *, workspace_override: str | Path | None = None
+) -> Config:
+    """Load the runtime view; workspace overrides belong to this process, not the file."""
+    config = resolve_config_env_vars(load_config(config_path))
+    if workspace_override is not None:
+        config._workspace_override = Path(workspace_override).expanduser().resolve()
+        config.agents.defaults.workspace = str(config._workspace_override)
+    return config
 
 
 def save_config(config: Config, config_path: Path | None = None) -> None:
@@ -129,6 +135,7 @@ def resolve_config_env_vars(config: Config) -> Config:
     # round-trip, so downstream code still resolves the correct workspace.
     if hasattr(config, "_config_path") and config._config_path is not None:
         resolved.bind_config_path(config._config_path)
+    resolved._workspace_override = config._workspace_override
     return resolved
 
 

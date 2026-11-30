@@ -46,7 +46,7 @@ class BackgroundRuntimeManager:
         if existing and not existing.done():
             return existing
 
-        task = asyncio.create_task(
+        task = self.loop.workspace_gate.spawn(
             self.loop.memory_consolidator.maybe_consolidate_by_tokens(session)
         )
         self.loop._token_consolidation_tasks[session.key] = task

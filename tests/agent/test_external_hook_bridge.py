@@ -20,6 +20,7 @@ from hahobot.agent.hook_bridge import (
 from hahobot.bus.events import InboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.providers.base import LLMResponse, ToolCallRequest
+from hahobot.session.workspace import WorkspaceGate
 
 
 def _python_hook(script: str) -> list[str]:
@@ -157,11 +158,12 @@ async def test_external_hook_bridge_block_message_reaches_bus_clients(tmp_path: 
 
     with (
         patch("hahobot.agent.loop.ContextBuilder"),
-        patch("hahobot.agent.loop.SessionManager"),
+        patch("hahobot.agent.loop.SessionManager") as sessions,
         patch("hahobot.agent.loop.SubagentManager") as mock_sub_mgr,
         patch("hahobot.agent.loop.Consolidator") as mock_consolidator,
         patch("hahobot.agent.loop.Dream"),
     ):
+        sessions.return_value.workspace_gate = WorkspaceGate()
         mock_sub_mgr.return_value.cancel_by_session = AsyncMock(return_value=0)
         mock_consolidator.return_value.maybe_consolidate_by_tokens = AsyncMock(return_value=None)
         loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, hooks=[hook])

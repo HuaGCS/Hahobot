@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
-from hahobot.agent.history_archive import HistoryArchiveStore
+from hahobot.agent.history_archive import ArchiveBatch, HistoryArchiveStore
 from hahobot.agent.i18n import DEFAULT_LANGUAGE, resolve_language
 from hahobot.agent.memory_store import MemoryStore
 from hahobot.agent.personas import DEFAULT_PERSONA, persona_workspace, resolve_persona_name
@@ -106,40 +106,31 @@ class Consolidator:
     async def consolidate_messages(self, messages: list[dict[str, object]]) -> bool:
         """Archive a selected message chunk into persistent memory."""
         store = self._active_store.get() or self._get_default_store()
-        return await store.consolidate(
-            messages,
-            self.provider,
-            self.model,
-            on_archive=self._archive_callbacks.get(),
-        )
+        callback = self._archive_callbacks.get()
+        if callback is None:
+            return await store.consolidate(messages, self.provider, self.model)
+        payload = await store.summarize(messages, self.provider, self.model)
+        if payload is None:
+            return False
+        callback(payload)
+        return True
 
-    def _make_archive_callback(
-        self,
-        session: Session,
-        messages: list[dict[str, object]],
-        *,
-        source: str,
-        extra_callback: Callable[[dict[str, Any]], None] | None = None,
-    ) -> Callable[[dict[str, Any]], None]:
-        """Build the sidecar archive writer for one chunk."""
+    @staticmethod
+    def _batch(session: Session, messages: list[dict], source: str) -> ArchiveBatch:
+        origin = f"{session.created_at.isoformat()}:{session.last_consolidated}"
+        return ArchiveBatch.from_transcript(session.key, messages, source, origin=origin)
 
-        archive_store = self._get_archive_store(session)
-
-        def _callback(payload: dict[str, Any]) -> None:
-            archive_store.write_archive(
-                session_key=session.key,
-                messages=messages,
-                history_entry=str(payload.get("history_entry", "")).strip(),
-                source=source,
-                raw_archive=bool(payload.get("raw_archive")),
-            )
-            if extra_callback is not None:
-                try:
-                    extra_callback(payload)
-                except Exception:
-                    logger.exception("Extra archive callback failed")
-
-        return _callback
+    def capture_before_reset(self, session: Session, *, source: str) -> bool:
+        """Make the outgoing tail discoverable before clearing it; leave the LLM off this path."""
+        tail = session.messages[session.last_consolidated :]
+        if not tail or is_temporary_session_key(session.key):
+            return True
+        try:
+            self._get_archive_store(session).commit_batch(self._batch(session, tail, source))
+        except (OSError, ValueError, TypeError, KeyError):
+            logger.exception("Could not capture {} before reset", session.key)
+            return False
+        return True
 
     def pick_consolidation_boundary(
         self,
@@ -193,17 +184,35 @@ class Consolidator:
         """Archive messages with guaranteed persistence (retries until raw-dump fallback)."""
         if not messages:
             return False
-        token = self._active_store.set(self._get_store(session))
-        cb_token = self._archive_callbacks.set(
-            self._make_archive_callback(
-                session,
-                messages,
-                source=source,
-                extra_callback=on_archive,
-            )
-        )
+        store = self._get_store(session)
+        archive = self._get_archive_store(session)
+        batch = self._batch(session, messages, source)
+
+        def report(payload: dict[str, Any]) -> None:
+            if on_archive is not None:
+                try:
+                    on_archive(payload)
+                except Exception:
+                    logger.exception("Optional archive observer failed for {}", session.key)
+
+        def commit(payload: dict[str, Any]) -> None:
+            saved = archive.commit_batch(batch, payload, apply_memory=store.apply_archive)
+            assert saved is not None
+            report(saved)
+
+        token = self._active_store.set(store)
+        cb_token = self._archive_callbacks.set(commit)
         try:
+            # Recover an interrupted post-summary write or reuse a completed batch.
+            if archive.has_batch(batch):
+                saved = archive.commit_batch(batch, apply_memory=store.apply_archive)
+                if saved is not None:
+                    report(saved)
+                    return True
             return await self.archive(messages)
+        except (OSError, ValueError, TypeError, KeyError):
+            logger.exception("Archive commit failed for {}; retaining transcript", session.key)
+            return False
         finally:
             self._archive_callbacks.reset(cb_token)
             self._active_store.reset(token)
@@ -217,7 +226,10 @@ class Consolidator:
         for _ in range(self._MAX_ARCHIVE_ATTEMPTS):
             if await self.consolidate_messages(messages):
                 return True
-        store.raw_archive(messages, on_archive=self._archive_callbacks.get())
+        if callback := self._archive_callbacks.get():
+            callback(store.raw_summary(messages))
+        else:
+            store.raw_archive(messages)
         return True
 
     async def archive_messages(
@@ -262,8 +274,8 @@ class Consolidator:
                 on_archive=on_archive,
             )
 
-    async def maybe_consolidate_by_tokens(self, session: Session) -> None:
-        """Loop: archive old messages until prompt fits within safe budget.
+    async def maybe_consolidate_by_tokens(self, session: Session) -> bool:
+        """Loop: archive old messages until prompt fits within safe budget. Return False if a batch could not be committed.
 
         The budget reserves space for completion tokens and a safety buffer
         so the LLM request never exceeds the context window.
@@ -273,19 +285,19 @@ class Consolidator:
             or not session.messages
             or self.context_window_tokens <= 0
         ):
-            return
+            return True
 
         lock = self.get_lock(session.key)
         async with lock:
             # Refresh session reference: AutoCompact may have truncated it while we waited for the lock.
             session = self.sessions.get_or_create(session.key)
             if not session.messages:
-                return
+                return True
             budget = self.context_window_tokens - self.max_completion_tokens - self._SAFETY_BUFFER
             target = budget // 2
             estimated, source = self.estimate_session_prompt_tokens(session)
             if estimated <= 0:
-                return
+                return True
             if estimated < budget:
                 logger.debug(
                     "Token consolidation idle {}: {}/{} via {}",
@@ -294,11 +306,11 @@ class Consolidator:
                     self.context_window_tokens,
                     source,
                 )
-                return
+                return True
 
             for round_num in range(self._MAX_CONSOLIDATION_ROUNDS):
                 if estimated <= target:
-                    return
+                    return True
 
                 boundary = self.pick_consolidation_boundary(session, max(1, estimated - target))
                 if boundary is None:
@@ -307,13 +319,13 @@ class Consolidator:
                         session.key,
                         round_num,
                     )
-                    return
+                    return True
 
                 end_idx = boundary[0]
                 start_idx = session.last_consolidated
                 chunk = session.messages[start_idx:end_idx]
                 if not chunk:
-                    return
+                    return True
 
                 logger.info(
                     "Token consolidation round {} for {}: {}/{} via {}, chunk={} msgs",
@@ -327,7 +339,7 @@ class Consolidator:
                 if not await self._archive_messages_locked(
                     session, chunk, source="token_consolidation"
                 ):
-                    return
+                    return False
                 # A timeout leaves preflight running in the background. /new or a
                 # persona switch may replace its transcript before the LLM returns.
                 if (
@@ -335,13 +347,19 @@ class Consolidator:
                     or session.last_consolidated != start_idx
                     or session.messages[start_idx:end_idx] != chunk
                 ):
-                    return
+                    return True
                 session.last_consolidated = end_idx
-                self.sessions.save(session)
+                try:
+                    self.sessions.save(session)
+                except OSError:
+                    session.last_consolidated = start_idx
+                    raise
 
                 estimated, source = self.estimate_session_prompt_tokens(session)
                 if estimated <= 0:
-                    return
+                    return True
+
+        return True
 
 
 MemoryConsolidator = Consolidator

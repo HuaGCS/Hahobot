@@ -56,6 +56,7 @@ def build_agent_loop(
         session_manager=session_manager,
         cron_service=cron_service,
         hooks=hooks,
+        startup_config=config,
     )
 
 

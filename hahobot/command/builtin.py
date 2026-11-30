@@ -301,24 +301,7 @@ async def cmd_new(ctx: CommandContext) -> OutboundMessage:
     """Start a fresh session."""
     loop = ctx.loop
     session = ctx.session or loop.sessions.get_or_create(ctx.key)
-    snapshot = session.messages[session.last_consolidated :]
-    session.clear()
-    loop.sessions.save(session)
-    loop.sessions.invalidate(session.key)
-    if snapshot and not is_temporary_session_key(session.key):
-        loop._schedule_background(
-            loop.memory_consolidator.archive_messages(
-                session,
-                snapshot,
-                source="new_session",
-            )
-        )
-    return OutboundMessage(
-        channel=ctx.msg.channel,
-        chat_id=ctx.msg.chat_id,
-        content="New session started.",
-        metadata=dict(ctx.msg.metadata or {}),
-    )
+    return loop._system_commands.new_session(ctx.msg, session, loop._get_session_language(session))
 
 
 _DREAM_USAGE = (

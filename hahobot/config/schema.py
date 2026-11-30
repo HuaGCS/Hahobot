@@ -1033,6 +1033,7 @@ class Config(FileConfig, BaseSettings):
     """Instance settings, including legacy nested environment overrides."""
 
     _config_path: Path | None = PrivateAttr(default=None)
+    _workspace_override: Path | None = PrivateAttr(default=None)
 
     def bind_config_path(self, config_path: Path | None) -> "Config":
         """Attach the source config path used to load or save this config."""

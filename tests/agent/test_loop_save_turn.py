@@ -612,6 +612,36 @@ async def test_process_system_subagent_followup_dedupes_same_task_id(tmp_path: P
     assert len(followups) == 1
 
 
+@pytest.mark.parametrize("key", ["webui:review", "webui:__temporary__-review"])
+async def test_subagent_followups_cannot_recreate_a_reset_session(tmp_path, monkeypatch, key):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    loop = _make_full_loop(tmp_path / "workspace")
+    # The physical chat and the owning conversation can differ (e.g. a thread).
+    origin = {"channel": "webui", "chat_id": "transport"}
+    context = loop.exec_approval_store.make_context(
+        session_key=key, sender_id="user", channel="webui", chat_id="transport"
+    )
+    origin["approval_context"] = context
+    await loop.subagents._announce_result("one", "job", "test", "done", origin, "ok")
+    queued = await loop.bus.consume_inbound()
+    assert loop._dispatch_runtime.turn_key(queued, queued.session_key) == key
+    assert loop.sessions.get_or_create(key).messages[-1]["subagent_task_id"] == "one"
+    assert loop.sessions.file_revision("webui:transport") is None
+    assert (loop.sessions.file_revision(key) is None) == key.startswith("webui:__temporary__-")
+
+    loop.exec_approval_store.clear_session(key)
+    assert loop.sessions.delete_session(key)
+    await loop._dispatch(queued)
+    # A later result from an already-started subagent must also be discarded
+    # before its eager persistence step.
+    await loop.subagents._announce_result("two", "job", "test", "late", origin, "ok")
+    loop.provider.chat_with_retry.assert_not_awaited()
+    assert loop.bus.inbound.empty()
+    assert loop.bus.outbound.empty()
+    assert loop.sessions.file_revision(key) is None
+    assert loop.sessions.list_temporary_sessions() == []
+
+
 @pytest.mark.asyncio
 async def test_next_turn_after_crash_closes_pending_user_turn_before_new_input(
     tmp_path: Path,
