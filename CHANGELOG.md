@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.13] - 2026-12-01
+
+### Fixed
+
+- **Workspace switching and session history.** Admitted turns, background writes and queued
+  channel deliveries finish in their original workspace before a switch. WebUI clear, delete,
+  fork and save-copy operations wait for accepted replies. Stale browser views and subagent
+  completions cannot write into a replacement conversation.
+- **Recoverable archives.** Before trimming a persistent transcript or advancing its cursor,
+  Hahobot reads the privacy-filtered batch back through the archive index. A failed write
+  preserves the original messages. Retrying the same batch after a restart reuses its archive,
+  summary and facts.
+- **Standalone SDK and HTTP delivery.** Tool progress no longer fills an unconsumed channel
+  queue in the SDK, OpenAI-compatible API or A2A server. The SDK accepts a per-run
+  `on_progress` observer and an optional `on_outbound` receiver for proactive messages.
+  Without a receiver the `message` tool reports the delivery error and the caller can still
+  receive the final reply.
+
+### Changed
+
+- **Inbound overload.** The gateway's default limit of 1,000 waiting messages includes turns
+  waiting for session locks or execution slots. Interactive channels can decline excess work
+  and send a busy notice. An exact `/stop` has a reserved slot. Internal publishers and
+  committed email batches continue to wait for capacity.
+- **Process restarts.** Gateway `/restart` and successful chat updates now use the same shutdown
+  procedure as an Admin restart. Interactive CLI restores its terminal before replacing the
+  process. The SDK, standalone HTTP/A2A server and one-shot CLI leave mutating updates and
+  restarts to their host. `/update check` remains available in those entry points.
+
 ## [0.1.12] - 2026-11-30
 
 ### Security
@@ -198,6 +227,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Initial tagged release of Hahobot, the workspace-first local agent runtime
   (CLI agent, multi-channel gateway, OpenAI-compatible API).
 
+[0.1.13]: https://github.com/HuaGCS/Hahobot/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/HuaGCS/Hahobot/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/HuaGCS/Hahobot/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/HuaGCS/Hahobot/compare/v0.1.9...v0.1.10
