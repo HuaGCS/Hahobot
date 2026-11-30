@@ -58,6 +58,9 @@ jobs:
     - name: Install system dependencies
       run: sudo apt-get update && sudo apt-get install -y libolm-dev build-essential
     - name: Install locked dependencies
+      env:
+        # python-olm builds its bundled libolm from source on Python 3.13.
+        CMAKE_POLICY_VERSION_MINIMUM: "3.5"
       run: uv sync --frozen --all-extras
     - name: Lint
       run: uv run --no-sync ruff check .
