@@ -122,7 +122,7 @@ On Linux, set `"tools.exec.sandbox": "bwrap"` to wrap every shell command in a [
   the sandbox's home, system path, locale and terminal. Explicit `tools.exec.allowedEnvKeys`
   and `pathAppend` still apply inside the sandbox. Network access remains available.
 
-Requires `bwrap` installed (`apt install bubblewrap`). Pre-installed in the official Docker image. **Not available on macOS or Windows** — bubblewrap depends on Linux kernel namespaces.
+Requires `bwrap` installed (`apt install bubblewrap`). The Docker image includes bubblewrap. The default Compose services drop all Linux capabilities. Operators enabling the gateway sandbox can apply `docker-compose.bwrap.yml` to grant its gateway service SYS_ADMIN and relax its seccomp and AppArmor profiles. **Not available on macOS or Windows** — bubblewrap depends on Linux kernel namespaces.
 
 Enabling the sandbox also automatically activates `restrictToWorkspace` for file tools.
 

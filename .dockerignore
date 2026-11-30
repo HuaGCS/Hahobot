@@ -8,6 +8,14 @@ build/
 .git
 .env
 .assets
-node_modules/
+**/node_modules/
 bridge/dist/
 workspace/
+
+.venv/
+.uv-cache/
+.pytest_cache/
+.ruff_cache/
+todo/
+AGENTS.md
+!hahobot/templates/AGENTS.md

@@ -74,6 +74,12 @@ pip install -e .
 uv tool install /path/to/Hahobot
 ```
 
+开发检出可用 `uv sync --frozen` 安装基础运行时，已包含 HTTP 网关和兼容 OpenAI 的 API，原有 `[api]` 安装命令继续可用。
+升级已有实例时，请为已启用的渠道指定 extra。例如，使用 Discord 和飞书时运行
+`uv sync --frozen --extra discord --extra feishu`。钉钉、QQ 和 Mochat 对应 `dingtalk`、`qq`、`mochat`，
+Matrix、个人微信和企业微信对应 `matrix`、`weixin`、`wecom`。
+全量开发环境使用 `uv sync --frozen --all-extras`；编译 Matrix 加密绑定可能需要系统的 `libolm-dev`。
+
 Windows 安装会通过条件依赖 `tzdata` 补齐 IANA 时区数据库，因此 cron、heartbeat 和配置的
 `ZoneInfo` 时区不再依赖系统是否自带时区数据。
 
@@ -2161,14 +2167,21 @@ docker compose down
 
 ```bash
 docker build -t hahobot .
-docker run -v ~/.hahobot:/root/.hahobot --rm hahobot onboard
-docker run -v ~/.hahobot:/root/.hahobot -p 18790:18790 hahobot gateway
-docker run -v ~/.hahobot:/root/.hahobot --rm hahobot agent -m "Hello!"
+docker run -v ~/.hahobot:/home/hahobot/.hahobot --rm hahobot onboard
+docker run -v ~/.hahobot:/home/hahobot/.hahobot -p 18790:18790 hahobot gateway
+docker run -v ~/.hahobot:/home/hahobot/.hahobot --rm hahobot agent -m "Hello!"
+```
+
+默认服务移除全部 Linux capabilities。镜像使用 `uv.lock` 安装依赖，包含 API 及 Discord、飞书、钉钉、QQ、Mochat SDK。
+如果网关配置了 `tools.exec.sandbox=bwrap`，使用仅对网关生效的权限覆盖文件启动：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.bwrap.yml up -d hahobot-gateway
 ```
 
 补充说明：
 
-- `-v ~/.hahobot:/root/.hahobot` 用于把宿主机配置和工作区挂进容器
+- `-v ~/.hahobot:/home/hahobot/.hahobot` 用于把宿主机配置和工作区挂进容器
 - 如果要跑 WhatsApp，多实例通常还需要多个 bridge 进程
 - 如果走代理，记得把代理环境变量传进容器或 bridge 进程
 

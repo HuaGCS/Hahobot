@@ -9,13 +9,6 @@ x-common-config: &common-config
     - ~/.hahobot:/home/hahobot/.hahobot
   cap_drop:
     - ALL
-  cap_add:
-    # bubblewrap (skill sandboxing) needs SYS_ADMIN to create user namespaces.
-    - SYS_ADMIN
-  security_opt:
-    # bubblewrap sets up its own seccomp/namespaces; host profiles would block it.
-    - apparmor=unconfined
-    - seccomp=unconfined
 
 # Shared resource limits for the long-running services.
 x-deploy: &default-deploy

@@ -1,5 +1,7 @@
 """Feishu/Lark channel implementation using lark-oapi SDK with WebSocket long connection."""
 
+from __future__ import annotations
+
 import asyncio
 import importlib.util
 import json
@@ -10,9 +12,8 @@ import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from lark_oapi.api.im.v1.model import MentionEvent, P2ImMessageReceiveV1
 from loguru import logger
 
 from hahobot.bus.events import OutboundMessage
@@ -22,6 +23,9 @@ from hahobot.channels.feishu_ws import receive_feishu_events
 from hahobot.channels.streaming import StreamBufferMixin, StreamKey, stream_buffer_key
 from hahobot.config.paths import get_media_dir
 from hahobot.config.schema import FeishuConfig, FeishuInstanceConfig
+
+if TYPE_CHECKING:
+    from lark_oapi.api.im.v1.model import MentionEvent, P2ImMessageReceiveV1
 
 FEISHU_AVAILABLE = importlib.util.find_spec("lark_oapi") is not None
 
@@ -342,6 +346,8 @@ class FeishuChannel(BaseChannel):
             self._running = False
 
     async def _receive_events(self, handlers: set[asyncio.Task]) -> None:
+        from lark_oapi.api.im.v1.model import P2ImMessageReceiveV1
+
         # lark.ws.Client.start() owns a process-global loop and has no stop API.
         # Spawn gives each account its own loop, including during SDK reconnects.
         ctx = multiprocessing.get_context("spawn")

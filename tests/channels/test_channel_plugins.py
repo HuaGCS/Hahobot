@@ -167,6 +167,26 @@ def test_discover_all_includes_external_plugin():
     assert result["line"] is _FakePlugin
 
 
+def test_discovery_only_imports_selected_channel_and_plugin():
+    from unittest.mock import Mock
+
+    from hahobot.channels import registry
+
+    available = ["telegram", "feishu"]
+    selected = SimpleNamespace(name="selected", load=Mock(return_value=_FakePlugin))
+    disabled = SimpleNamespace(name="disabled", load=Mock())
+    with (
+        patch.object(registry, "discover_channel_names", return_value=available),
+        patch.object(registry, "load_channel_class", return_value=_FakeTelegram) as load,
+        patch(_EP_TARGET, return_value=[selected, disabled]),
+    ):
+        channels = registry.discover_all({"telegram", "selected"})
+    assert channels == {"telegram": _FakeTelegram, "selected": _FakePlugin}
+    load.assert_called_once_with("telegram")
+    selected.load.assert_called_once()
+    disabled.load.assert_not_called()
+
+
 def test_discover_all_builtin_shadows_plugin():
     from hahobot.channels.registry import discover_all
 
@@ -350,10 +370,9 @@ async def test_manager_skips_disabled_plugin():
         providers=SimpleNamespace(groq=SimpleNamespace(api_key="")),
     )
 
-    with patch(
-        "hahobot.channels.registry.discover_all",
-        return_value={"fakeplugin": _FakePlugin},
-    ):
+    disabled_loader = AsyncMock()
+    ep = SimpleNamespace(name="fakeplugin", load=disabled_loader)
+    with patch(_EP_TARGET, return_value=[ep]):
         mgr = ChannelManager.__new__(ChannelManager)
         mgr.config = fake_config
         mgr.bus = MessageBus()
@@ -361,6 +380,7 @@ async def test_manager_skips_disabled_plugin():
         mgr._dispatch_task = None
         mgr._init_channels()
 
+    disabled_loader.assert_not_called()
     assert "fakeplugin" not in mgr.channels
 
 

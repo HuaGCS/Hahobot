@@ -71,13 +71,13 @@ class ChannelManager:
         transcription_key = self._resolve_transcription_key(transcription_provider)
         transcription_language = self.config.channels.transcription_language
 
-        for name, cls in discover_all().items():
+        enabled_names = {
+            name
+            for name, section in self.config.channels
+            if self._config_field(section, "enabled", False)
+        }
+        for name, cls in discover_all(enabled_names).items():
             section = getattr(self.config.channels, name, None)
-            if section is None:
-                continue
-            enabled = self._config_field(section, "enabled", False)
-            if not enabled:
-                continue
             try:
                 instances = self._config_field(section, "instances")
                 if instances is not None:

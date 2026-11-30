@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import pkgutil
+from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -37,12 +38,14 @@ def load_channel_class(module_name: str) -> type[BaseChannel]:
     raise ImportError(f"No BaseChannel subclass in hahobot.channels.{module_name}")
 
 
-def discover_plugins() -> dict[str, type[BaseChannel]]:
+def discover_plugins(names: Collection[str] | None = None) -> dict[str, type[BaseChannel]]:
     """Discover external channel plugins registered via entry_points."""
     from importlib.metadata import entry_points
 
     plugins: dict[str, type[BaseChannel]] = {}
     for ep in entry_points(group="hahobot.channels"):
+        if names is not None and ep.name not in names:
+            continue
         try:
             cls = ep.load()
             plugins[ep.name] = cls
@@ -51,19 +54,24 @@ def discover_plugins() -> dict[str, type[BaseChannel]]:
     return plugins
 
 
-def discover_all() -> dict[str, type[BaseChannel]]:
-    """Return all channels: built-in (pkgutil) merged with external (entry_points).
+def discover_all(names: Collection[str] | None = None) -> dict[str, type[BaseChannel]]:
+    """Load selected channels, or enumerate installed channels when names is omitted.
 
     Built-in channels take priority — an external plugin cannot shadow a built-in name.
     """
+    if names is not None and not names:
+        return {}
+
     builtin: dict[str, type[BaseChannel]] = {}
     for modname in discover_channel_names():
+        if names is not None and modname not in names:
+            continue
         try:
             builtin[modname] = load_channel_class(modname)
         except ImportError as e:
             logger.debug("Skipping built-in channel '{}': {}", modname, e)
 
-    external = discover_plugins()
+    external = discover_plugins(names)
     shadowed = set(external) & set(builtin)
     if shadowed:
         logger.warning("Plugin(s) shadowed by built-in channels (ignored): {}", shadowed)

@@ -1,4 +1,4 @@
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS runtime-base
 
 # Install Node.js 20 for the WhatsApp bridge
 RUN apt-get update && \
@@ -12,23 +12,26 @@ RUN apt-get update && \
     apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*
 
+FROM runtime-base
+
 WORKDIR /app
+ENV UV_PROJECT_ENVIRONMENT=/opt/hahobot-venv UV_LINK_MODE=copy
+ENV PATH="/opt/hahobot-venv/bin:${PATH}"
+# Keep the API and previously bundled channel SDKs available in the shared image.
+ARG HAHOBOT_EXTRAS="--extra api --extra discord --extra feishu --extra dingtalk --extra qq --extra mochat"
+COPY pyproject.toml uv.lock README.md LICENSE ./
+RUN --mount=type=cache,id=hahobot-uv,target=/root/.cache/uv,sharing=locked \
+    uv sync --frozen --no-dev --no-install-project $HAHOBOT_EXTRAS
 
-# Install Python dependencies first (cached layer)
-COPY pyproject.toml README.md LICENSE ./
-RUN mkdir -p hahobot bridge && touch hahobot/__init__.py && \
-    uv pip install --system --no-cache . && \
-    rm -rf hahobot bridge
-
-# Copy the full source and install
 COPY hahobot/ hahobot/
+COPY nanobot/ nanobot/
 COPY bridge/ bridge/
-RUN uv pip install --system --no-cache .
+RUN --mount=type=cache,id=hahobot-uv,target=/root/.cache/uv,sharing=locked \
+    uv sync --frozen --no-dev --no-editable $HAHOBOT_EXTRAS
 
-# Create non-root user and config directory
+# Install the application read-only for the unprivileged runtime user.
 RUN useradd -m -u 1000 -s /bin/bash hahobot && \
-    mkdir -p /home/hahobot/.hahobot && \
-    chown -R hahobot:hahobot /home/hahobot /app
+    install -d -o hahobot -g hahobot /home/hahobot/.hahobot
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh && chmod +x /usr/local/bin/entrypoint.sh

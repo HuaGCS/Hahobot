@@ -84,15 +84,18 @@ This local project is source-first. The repository itself is the distribution.
 
 ```bash
 cd /path/to/Hahobot
-uv sync --extra api --extra matrix --extra weixin --extra dev
+uv sync --frozen --all-extras
 ```
 
-Use fewer extras if you do not need them:
+For a base installation, run `uv sync --frozen`. Add the extras for the channels you use, for
+example `uv sync --frozen --extra discord --extra feishu`. When upgrading an existing installation,
+include its enabled channels in the sync command.
 
-- `api`: `hahobot serve` / gateway HTTP dependencies
-- `matrix`: Matrix support
-- `weixin`: Weixin QR login helpers
-- `dev`: pytest, ruff, and local development tooling
+- `discord`, `feishu`, `dingtalk`, `qq` and `mochat` install the corresponding platform SDKs.
+- `matrix` includes end-to-end encryption. Building its Python bindings can require `libolm-dev`.
+- `weixin` and `wecom` install their channel dependencies.
+- The base installation includes the gateway and OpenAI-compatible HTTP API. Existing `[api]` installs remain valid.
+- `dev` installs pytest, Ruff and mypy.
 
 ### Option 2: editable install with `pip`
 
@@ -110,6 +113,18 @@ pip install -e .
 When `python -m hahobot` or `hahobot` runs directly from this source checkout, the displayed version
 comes from `pyproject.toml` even if the environment still contains stale installed distribution
 metadata. Installed wheels continue to report their packaged metadata version.
+
+### Docker Compose
+
+Run `docker compose run --rm hahobot-cli onboard` to initialize the mounted config under
+`~/.hahobot`, then `docker compose up -d hahobot-gateway`. The shared image installs its
+dependencies from `uv.lock` and includes the API and the Discord, Feishu, DingTalk, QQ and Mochat SDKs.
+The default services drop all Linux capabilities. For a gateway configured with
+`tools.exec.sandbox=bwrap`, start it with the gateway-only security override:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.bwrap.yml up -d hahobot-gateway
+```
 
 ### Optional runtime requirements
 
@@ -1287,7 +1302,7 @@ High-level layout:
 Set up the development environment:
 
 ```bash
-uv sync --extra api --extra matrix --extra weixin --extra dev
+uv sync --frozen --all-extras
 ```
 
 Run tests:
@@ -1306,7 +1321,8 @@ Lint and format check (run both before committing — CI runs the same):
 
 ```bash
 uv run ruff check .
-uv run ruff format --check .
+uv run ruff format --check hahobot tests
+uv run mypy --follow-imports=silent hahobot/bus
 ```
 
 `ruff check` only lints; it does not catch formatting. CI fails if
@@ -1320,7 +1336,7 @@ Build the WhatsApp bridge:
 
 ```bash
 cd bridge
-npm install
+npm ci
 npm run build
 ```
 

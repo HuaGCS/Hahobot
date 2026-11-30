@@ -1,0 +1,9 @@
+# Opt in for a gateway configured with tools.exec.sandbox=bwrap:
+# docker compose -f docker-compose.yml -f docker-compose.bwrap.yml up -d hahobot-gateway
+services:
+  hahobot-gateway:
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor=unconfined
+      - seccomp=unconfined

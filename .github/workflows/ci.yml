@@ -7,34 +7,83 @@ on:
     branches: [ main, nightly ]
 
 jobs:
+  base-install:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
+    - uses: astral-sh/setup-uv@v4
+    - name: Install the locked base wheel
+      run: |
+        uv lock --check
+        uv sync --frozen --no-dev --no-editable
+    - name: Check installed entry points and gateway without channel extras
+      working-directory: ${{ runner.temp }}
+      run: |
+        bin="$GITHUB_WORKSPACE/.venv/bin"
+        "$bin/hahobot" --version
+        "$bin/nanobot" --version
+        "$bin/openclaw" --version
+        "$bin/python" -I - <<'PY'
+        from importlib.util import find_spec
+        from nanobot import Nanobot
+        from hahobot.api import server
+        from hahobot.bus.queue import MessageBus
+        from hahobot.channels.manager import ChannelManager
+        from hahobot.config.schema import Config
+        from hahobot.gateway.http import create_http_app
+
+        assert not ChannelManager(Config(), MessageBus()).enabled_channels
+        assert all(find_spec(name) is None for name in ("discord", "lark_oapi", "botpy", "socketio"))
+        PY
+
   test:
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
-
     steps:
     - uses: actions/checkout@v4
-
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
+    - uses: actions/setup-python@v5
       with:
         python-version: ${{ matrix.python-version }}
-
-    - name: Install uv
-      uses: astral-sh/setup-uv@v4
-
+    - uses: astral-sh/setup-uv@v4
     - name: Install system dependencies
       run: sudo apt-get update && sudo apt-get install -y libolm-dev build-essential
-
-    - name: Install all dependencies
-      run: uv sync --all-extras
-
-    - name: Lint with ruff
-      run: uv run ruff check
-
-    - name: Check ruff format
-      run: uv run ruff format --check
-
+    - name: Install locked dependencies
+      run: uv sync --frozen --all-extras
+    - name: Lint
+      run: uv run --no-sync ruff check .
+    - name: Check formatting
+      run: uv run --no-sync ruff format --check hahobot tests
+    - name: Type-check the message bus
+      run: uv run --no-sync mypy --follow-imports=silent hahobot/bus
     - name: Run tests
-      run: uv run pytest tests/
+      run: uv run --no-sync pytest
+
+  bridge:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+        cache: npm
+        cache-dependency-path: bridge/package-lock.json
+    - name: Build and test the WhatsApp bridge
+      working-directory: bridge
+      run: |
+        npm ci
+        npm run build
+        node --test test/*.mjs
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Check deployment configuration
+      run: docker compose config --quiet
+    - name: Build and smoke-test the image
+      run: bash tests/test_docker.sh
