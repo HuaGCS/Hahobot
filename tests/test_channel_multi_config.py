@@ -579,3 +579,36 @@ def test_channel_manager_hot_reload_updates_command_capabilities() -> None:
 
     manager.apply_runtime_config(Config())
     assert channel.updates[-1] == set()
+
+
+def test_channel_media_roots_follow_workspace_for_all_instances(tmp_path, monkeypatch) -> None:
+    _patch_registry(monkeypatch, ["telegram", "slack"])
+    config = Config.model_validate(
+        {
+            "agents": {"defaults": {"workspace": str(tmp_path / "old")}},
+            "channels": {
+                "telegram": {
+                    "enabled": True,
+                    "instances": [
+                        {"name": "first", "allowFrom": ["1"]},
+                        {"name": "second", "allowFrom": ["2"]},
+                    ],
+                },
+                "slack": {"enabled": True, "allowFrom": ["3"]},
+            },
+        }
+    )
+    manager = ChannelManager(config, MessageBus())
+    assert set(manager.channels) == {"telegram/first", "telegram/second", "slack"}
+    for workspace in (tmp_path / "old", tmp_path / "new"):
+        (workspace / "out").mkdir(parents=True)
+        (workspace / "out/report.txt").write_text(workspace.name)
+
+    for channel in manager.channels.values():
+        assert channel.resolve_outbound_media("out/report.txt") == tmp_path / "old/out/report.txt"
+    config.agents.defaults.workspace = str(tmp_path / "new")
+    config.tools.restrict_to_workspace = True
+    manager.apply_runtime_config(config)
+    for channel in manager.channels.values():
+        assert channel.resolve_outbound_media("out/report.txt") == tmp_path / "new/out/report.txt"
+        assert channel.resolve_outbound_media(tmp_path / "old/out/report.txt") is None

@@ -22,7 +22,6 @@ import json
 import ssl
 import time
 from typing import Any
-from urllib.parse import urlparse
 
 from loguru import logger
 
@@ -53,17 +52,6 @@ def _generate_auth_headers(ak: str, sk: str, agent_id: str) -> dict[str, str]:
         "x-ts": timestamp,
         "x-agent-id": agent_id,
     }
-
-
-def _ssl_context_for_url(url: str) -> ssl.SSLContext:
-    """Disable hostname check when the host is a raw IPv4 literal."""
-    ctx = ssl.create_default_context()
-    parsed = urlparse(url)
-    host = parsed.hostname or ""
-    if host and host.replace(".", "").isdigit():
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    return ctx
 
 
 class XiaoyiChannel(BaseChannel):
@@ -175,7 +163,7 @@ class XiaoyiChannel(BaseChannel):
         import websockets
 
         headers = _generate_auth_headers(self.config.ak, self.config.sk, self.config.agent_id)
-        ssl_ctx = _ssl_context_for_url(url)
+        ssl_ctx = ssl.create_default_context()
 
         async with websockets.connect(url, additional_headers=headers, ssl=ssl_ctx) as ws:
             self._ws_connections[url_key] = ws

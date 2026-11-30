@@ -359,9 +359,9 @@ class EmailChannel(BaseChannel):
                     self.config.max_attachments_per_email,
                 )
                 break
-            path = Path(str(raw_path)).expanduser()
-            if not path.is_file():
-                logger.warning("Email outbound media: file not found, skipping: {}", raw_path)
+            path = self.resolve_outbound_media(raw_path)
+            if path is None:
+                logger.warning("Email attachment unavailable for delivery, skipping")
                 continue
             try:
                 size = path.stat().st_size

@@ -18,6 +18,7 @@ from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import BaseChannel
 from hahobot.config.schema import DingTalkConfig, DingTalkInstanceConfig
+from hahobot.utils.channel_media import fetch_external_media, save_inbound_media
 
 try:
     from dingtalk_stream import (
@@ -54,6 +55,9 @@ class NanobotDingTalkHandler(CallbackHandler):
         try:
             # Parse using SDK's ChatbotMessage for robust handling
             chatbot_msg = ChatbotMessage.from_dict(message.data)
+            sender_id = chatbot_msg.sender_staff_id or chatbot_msg.sender_id
+            if not sender_id or not self.channel.is_allowed(sender_id):
+                return AckMessage.STATUS_OK, "OK"
 
             # Extract text content; fall back to raw dict if SDK object is empty
             content = ""
@@ -69,9 +73,8 @@ class NanobotDingTalkHandler(CallbackHandler):
             if chatbot_msg.message_type == "picture" and chatbot_msg.image_content:
                 download_code = chatbot_msg.image_content.download_code
                 if download_code:
-                    sender_uid = chatbot_msg.sender_staff_id or chatbot_msg.sender_id or "unknown"
                     fp = await self.channel._download_dingtalk_file(
-                        download_code, "image.jpg", sender_uid
+                        download_code, "image.jpg", sender_id
                     )
                     if fp:
                         file_paths.append(fp)
@@ -87,10 +90,7 @@ class NanobotDingTalkHandler(CallbackHandler):
                     or "file"
                 )
                 if download_code:
-                    sender_uid = chatbot_msg.sender_staff_id or chatbot_msg.sender_id or "unknown"
-                    fp = await self.channel._download_dingtalk_file(
-                        download_code, fname, sender_uid
-                    )
+                    fp = await self.channel._download_dingtalk_file(download_code, fname, sender_id)
                     if fp:
                         file_paths.append(fp)
                         content = content or "[File]"
@@ -107,10 +107,7 @@ class NanobotDingTalkHandler(CallbackHandler):
                     elif item.get("downloadCode"):
                         dc = item["downloadCode"]
                         fname = item.get("fileName") or "file"
-                        sender_uid = (
-                            chatbot_msg.sender_staff_id or chatbot_msg.sender_id or "unknown"
-                        )
-                        fp = await self.channel._download_dingtalk_file(dc, fname, sender_uid)
+                        fp = await self.channel._download_dingtalk_file(dc, fname, sender_id)
                         if fp:
                             file_paths.append(fp)
                             content = content or "[File]"
@@ -126,7 +123,6 @@ class NanobotDingTalkHandler(CallbackHandler):
                 )
                 return AckMessage.STATUS_OK, "OK"
 
-            sender_id = chatbot_msg.sender_staff_id or chatbot_msg.sender_id
             sender_name = chatbot_msg.sender_nick or "Unknown"
 
             conversation_type = message.data.get("conversationType")
@@ -327,17 +323,8 @@ class DingTalkChannel(BaseChannel):
             return None, None, None
 
         if self._is_http_url(media_ref):
-            if not self._http:
-                return None, None, None
             try:
-                resp = await self._http.get(media_ref, follow_redirects=True)
-                if resp.status_code >= 400:
-                    logger.warning(
-                        "DingTalk media download failed status={} ref={}",
-                        resp.status_code,
-                        media_ref,
-                    )
-                    return None, None, None
+                resp = await fetch_external_media(media_ref)
                 content_type = (resp.headers.get("content-type") or "").split(";")[0].strip()
                 filename = self._guess_filename(media_ref, self._guess_upload_type(media_ref))
                 return resp.content, filename, content_type or None
@@ -348,11 +335,12 @@ class DingTalkChannel(BaseChannel):
         try:
             if media_ref.startswith("file://"):
                 parsed = urlparse(media_ref)
-                local_path = Path(unquote(parsed.path))
-            else:
-                local_path = Path(os.path.expanduser(media_ref))
-            if not local_path.is_file():
-                logger.warning("DingTalk media file not found: {}", local_path)
+                if parsed.netloc not in ("", "localhost"):
+                    return None, None, None
+                media_ref = unquote(parsed.path)
+            local_path = self.resolve_outbound_media(media_ref)
+            if local_path is None:
+                logger.warning("DingTalk media file unavailable: {}", media_ref)
                 return None, None, None
             data = await asyncio.to_thread(local_path.read_bytes)
             content_type = mimetypes.guess_type(local_path.name)[0]
@@ -490,17 +478,6 @@ class DingTalkChannel(BaseChannel):
             return True
 
         upload_type = self._guess_upload_type(media_ref)
-        if upload_type == "image" and self._is_http_url(media_ref):
-            ok = await self._send_batch_message(
-                token,
-                chat_id,
-                "sampleImageMsg",
-                {"photoURL": media_ref},
-            )
-            if ok:
-                return True
-            logger.warning("DingTalk image url send failed, trying upload fallback: {}", media_ref)
-
         data, filename, content_type = await self._read_media_bytes(media_ref)
         if not data:
             logger.error("DingTalk media read failed: {}", media_ref)
@@ -637,16 +614,12 @@ class DingTalkChannel(BaseChannel):
                 return None
 
             # Step 2: Download the file content
-            file_resp = await self._http.get(download_url, follow_redirects=True)
-            if file_resp.status_code != 200:
-                logger.error("DingTalk file download failed: status={}", file_resp.status_code)
-                return None
-
-            # Save to media directory (accessible under workspace)
-            download_dir = get_media_dir("dingtalk") / sender_id
-            download_dir.mkdir(parents=True, exist_ok=True)
-            file_path = download_dir / filename
-            file_path.write_bytes(file_resp.content)
+            file_resp = await fetch_external_media(download_url)
+            instance = getattr(self.config, "name", "")
+            owners = (instance, sender_id) if instance else (sender_id,)
+            file_path = await asyncio.to_thread(
+                save_inbound_media, get_media_dir("dingtalk"), filename, file_resp.content, *owners
+            )
             logger.info("DingTalk file saved: {}", file_path)
             return str(file_path)
         except Exception as e:

@@ -10,6 +10,8 @@ from loguru import logger
 
 from hahobot.bus.events import InboundMessage, OutboundMessage
 from hahobot.bus.queue import MessageBus
+from hahobot.config.paths import resolve_workspace_path
+from hahobot.utils.delivery import delivery_artifacts_root
 
 
 class NonRetriableSendError(RuntimeError):
@@ -46,6 +48,28 @@ class BaseChannel(ABC):
         self.config = config
         self.bus = bus
         self._running = False
+        self._workspace: Path | None = None
+
+    @property
+    def outbound_media_roots(self) -> tuple[Path, ...]:
+        """Local files for delivery belong under the active workspace's out directory."""
+        return (delivery_artifacts_root(resolve_workspace_path(self._workspace)),)
+
+    def resolve_outbound_media(self, path: str | Path) -> Path | None:
+        """Return the canonical regular file that an adapter may hand to its transport."""
+        try:
+            source = Path(path).expanduser()
+            if not source.is_absolute():
+                source = resolve_workspace_path(self._workspace) / source
+            resolved = source.resolve(strict=True)
+            if (
+                any(root in resolved.parents for root in self.outbound_media_roots)
+                and resolved.is_file()
+            ):
+                return resolved
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return None
 
     async def transcribe_audio(self, file_path: str | Path) -> str:
         """Transcribe an audio file via Whisper (OpenAI or Groq). Returns empty string on failure."""
@@ -154,7 +178,7 @@ class BaseChannel(ABC):
         media: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
         session_key: str | None = None,
-    ) -> None:
+    ) -> bool:
         """
         Handle an incoming message from the chat platform.
 
@@ -175,7 +199,7 @@ class BaseChannel(ABC):
                 sender_id,
                 self.name,
             )
-            return
+            return False
 
         meta = metadata or {}
         if self.supports_streaming:
@@ -192,6 +216,7 @@ class BaseChannel(ABC):
         )
 
         await self.bus.publish_inbound(msg)
+        return True
 
     @property
     def is_running(self) -> bool:

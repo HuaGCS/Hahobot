@@ -1,14 +1,18 @@
 import asyncio
 import json
+import os
+import stat
+import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
 import hahobot.channels.weixin as weixin_mod
+from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.channels.weixin import (
     ITEM_IMAGE,
@@ -55,7 +59,8 @@ def test_channel_version_matches_reference_plugin_version() -> None:
     assert WEIXIN_CHANNEL_VERSION == "2.1.1"
 
 
-def test_save_and_load_state_persists_context_tokens(tmp_path) -> None:
+@pytest.mark.parametrize("existing", [False, True])
+def test_save_and_load_state_persists_context_tokens(tmp_path, existing) -> None:
     bus = MessageBus()
     channel = WeixinChannel(
         WeixinConfig(enabled=True, allow_from=["*"], state_dir=str(tmp_path)),
@@ -65,9 +70,18 @@ def test_save_and_load_state_persists_context_tokens(tmp_path) -> None:
     channel._get_updates_buf = "cursor"
     channel._context_tokens = {"wx-user": "ctx-1"}
 
+    state_file = tmp_path / "account.json"
+    if existing:
+        state_file.write_text("{}")
+        state_file.chmod(0o644)
+        previous_inode = state_file.stat().st_ino
     channel._save_state()
+    if os.name == "posix":
+        assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+        if existing:
+            assert state_file.stat().st_ino != previous_inode
 
-    saved = json.loads((tmp_path / "account.json").read_text())
+    saved = json.loads(state_file.read_text())
     assert saved["context_tokens"] == {"wx-user": "ctx-1"}
 
     restored = WeixinChannel(
@@ -618,7 +632,7 @@ async def test_process_message_starts_typing_on_inbound() -> None:
     channel._running = True
     channel._client = object()
     channel._token = "token"
-    channel._start_typing = AsyncMock()
+    channel._start_typing = Mock()
 
     await channel._process_message(
         {
@@ -632,7 +646,7 @@ async def test_process_message_starts_typing_on_inbound() -> None:
         }
     )
 
-    channel._start_typing.assert_awaited_once_with("wx-user", "ctx-typing")
+    channel._start_typing.assert_called_once_with("wx-user", "ctx-typing")
 
 
 @pytest.mark.asyncio
@@ -705,7 +719,9 @@ class _DummyHttpResponse:
 async def test_send_media_uses_upload_full_url_when_present(tmp_path) -> None:
     channel, _bus = _make_channel()
 
-    media_file = tmp_path / "photo.jpg"
+    channel._workspace = tmp_path
+    (tmp_path / "out").mkdir()
+    media_file = tmp_path / "out" / "photo.jpg"
     media_file.write_bytes(b"hello-weixin")
 
     cdn_post = AsyncMock(return_value=_DummyHttpResponse(headers={"x-encrypted-param": "dl-param"}))
@@ -731,7 +747,9 @@ async def test_send_media_uses_upload_full_url_when_present(tmp_path) -> None:
 async def test_send_media_falls_back_to_upload_param_url(tmp_path) -> None:
     channel, _bus = _make_channel()
 
-    media_file = tmp_path / "photo.jpg"
+    channel._workspace = tmp_path
+    (tmp_path / "out").mkdir()
+    media_file = tmp_path / "out" / "photo.jpg"
     media_file.write_bytes(b"hello-weixin")
 
     cdn_post = AsyncMock(return_value=_DummyHttpResponse(headers={"x-encrypted-param": "dl-param"}))
@@ -756,7 +774,9 @@ async def test_send_media_falls_back_to_upload_param_url(tmp_path) -> None:
 async def test_send_media_voice_file_uses_voice_item_and_voice_upload_type(tmp_path) -> None:
     channel, _bus = _make_channel()
 
-    media_file = tmp_path / "voice.mp3"
+    channel._workspace = tmp_path
+    (tmp_path / "out").mkdir()
+    media_file = tmp_path / "out" / "voice.mp3"
     media_file.write_bytes(b"voice-bytes")
 
     cdn_post = AsyncMock(
@@ -923,6 +943,7 @@ class _DummyDownloadResponse:
     def __init__(self, content: bytes, status_code: int = 200) -> None:
         self.content = content
         self.status_code = status_code
+        self.next_request = None
 
     def raise_for_status(self) -> None:
         return None
@@ -944,15 +965,16 @@ class _DummyErrorDownloadResponse(_DummyDownloadResponse):
 
 
 @pytest.mark.asyncio
-async def test_download_media_item_uses_full_url_when_present(tmp_path) -> None:
+async def test_download_media_item_uses_full_url_when_present(tmp_path, monkeypatch) -> None:
     channel, _bus = _make_channel()
-    weixin_mod.get_media_dir = lambda _name: tmp_path
+    monkeypatch.setattr(weixin_mod, "get_media_dir", lambda _name: tmp_path)
 
     full_url = "https://cdn.example.test/download/full"
     channel._client = SimpleNamespace(
         get=AsyncMock(return_value=_DummyDownloadResponse(content=b"raw-image-bytes"))
     )
 
+    monkeypatch.setattr(weixin_mod, "fetch_external_media", channel._client.get)
     item = {
         "media": {
             "full_url": full_url,
@@ -969,9 +991,10 @@ async def test_download_media_item_uses_full_url_when_present(tmp_path) -> None:
 @pytest.mark.asyncio
 async def test_download_media_item_falls_back_when_full_url_returns_retryable_error(
     tmp_path,
+    monkeypatch,
 ) -> None:
     channel, _bus = _make_channel()
-    weixin_mod.get_media_dir = lambda _name: tmp_path
+    monkeypatch.setattr(weixin_mod, "get_media_dir", lambda _name: tmp_path)
 
     full_url = "https://cdn.example.test/download/full?taskid=123"
     channel._client = SimpleNamespace(
@@ -983,6 +1006,7 @@ async def test_download_media_item_falls_back_when_full_url_returns_retryable_er
         )
     )
 
+    monkeypatch.setattr(weixin_mod, "fetch_external_media", channel._client.get)
     item = {
         "media": {
             "full_url": full_url,
@@ -1002,9 +1026,9 @@ async def test_download_media_item_falls_back_when_full_url_returns_retryable_er
 
 
 @pytest.mark.asyncio
-async def test_download_media_item_falls_back_to_encrypt_query_param(tmp_path) -> None:
+async def test_download_media_item_falls_back_to_encrypt_query_param(tmp_path, monkeypatch) -> None:
     channel, _bus = _make_channel()
-    weixin_mod.get_media_dir = lambda _name: tmp_path
+    monkeypatch.setattr(weixin_mod, "get_media_dir", lambda _name: tmp_path)
 
     channel._client = SimpleNamespace(
         get=AsyncMock(return_value=_DummyDownloadResponse(content=b"fallback-bytes"))
@@ -1024,15 +1048,17 @@ async def test_download_media_item_falls_back_to_encrypt_query_param(tmp_path) -
 @pytest.mark.asyncio
 async def test_download_media_item_does_not_retry_when_full_url_fails_without_fallback(
     tmp_path,
+    monkeypatch,
 ) -> None:
     channel, _bus = _make_channel()
-    weixin_mod.get_media_dir = lambda _name: tmp_path
+    monkeypatch.setattr(weixin_mod, "get_media_dir", lambda _name: tmp_path)
 
     full_url = "https://cdn.example.test/download/full"
     channel._client = SimpleNamespace(
         get=AsyncMock(return_value=_DummyErrorDownloadResponse(full_url, 500))
     )
 
+    monkeypatch.setattr(weixin_mod, "fetch_external_media", channel._client.get)
     item = {"media": {"full_url": full_url}}
     saved_path = await channel._download_media_item(item, "image")
 
@@ -1041,15 +1067,18 @@ async def test_download_media_item_does_not_retry_when_full_url_fails_without_fa
 
 
 @pytest.mark.asyncio
-async def test_download_media_item_non_image_requires_aes_key_even_with_full_url(tmp_path) -> None:
+async def test_download_media_item_non_image_requires_aes_key_even_with_full_url(
+    tmp_path, monkeypatch
+) -> None:
     channel, _bus = _make_channel()
-    weixin_mod.get_media_dir = lambda _name: tmp_path
+    monkeypatch.setattr(weixin_mod, "get_media_dir", lambda _name: tmp_path)
 
     full_url = "https://cdn.example.test/download/voice"
     channel._client = SimpleNamespace(
         get=AsyncMock(return_value=_DummyDownloadResponse(content=b"ciphertext-or-unknown"))
     )
 
+    monkeypatch.setattr(weixin_mod, "fetch_external_media", channel._client.get)
     item = {
         "media": {
             "full_url": full_url,
@@ -1059,3 +1088,216 @@ async def test_download_media_item_non_image_requires_aes_key_even_with_full_url
 
     assert saved_path is None
     channel._client.get.assert_not_awaited()
+
+
+async def test_denied_weixin_sender_has_no_side_effects(tmp_path):
+    channel = WeixinChannel(
+        WeixinConfig(allow_from=["member"], state_dir=str(tmp_path)), MessageBus()
+    )
+    channel._download_media_item = AsyncMock(return_value="voice.silk")
+    channel.transcribe_audio = AsyncMock()
+    channel._start_typing = Mock()
+    await channel._process_message(
+        {
+            "from_user_id": "guest",
+            "message_id": "new-id",
+            "context_token": "ctx",
+            "item_list": [
+                {
+                    "type": weixin_mod.ITEM_VOICE,
+                    "voice_item": {"media": {"full_url": "https://cdn.example.test/voice"}},
+                }
+            ],
+        }
+    )
+    channel._download_media_item.assert_not_awaited()
+    channel.transcribe_audio.assert_not_awaited()
+    channel._start_typing.assert_not_called()
+    assert not channel._processed_ids and not channel._context_tokens and not channel._typing_tasks
+    assert not list(tmp_path.iterdir())
+    assert channel.bus.inbound_size == 0
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_weixin_inbound_typing_stops_on_publish_failure(cancel):
+    channel, bus = _make_channel()
+    channel._running = True
+    channel._client = object()
+    channel._token = "token"
+    channel._get_typing_ticket = AsyncMock(return_value="ticket")
+    channel._send_typing = AsyncMock()
+    failure = asyncio.CancelledError if cancel else RuntimeError
+    bus.publish_inbound = AsyncMock(side_effect=failure)
+    with pytest.raises(failure):
+        await channel._process_message(
+            {
+                "from_user_id": "member",
+                "message_id": "id",
+                "item_list": [{"type": ITEM_TEXT, "text_item": {"text": "Hello"}}],
+            }
+        )
+    assert channel._typing_tasks == {}
+
+
+def test_weixin_encrypt_rejects_invalid_key():
+    with pytest.raises(ValueError):
+        _encrypt_aes_ecb(b"file", "malformed-key")
+
+
+async def test_weixin_missing_encryption_backend_stops_before_upload(tmp_path, monkeypatch):
+    channel, _ = _make_channel()
+    channel._workspace = tmp_path
+    (tmp_path / "out").mkdir()
+    path = tmp_path / "out" / "file.txt"
+    path.write_bytes(b"file")
+    for name in ("Crypto.Cipher", "cryptography.hazmat.primitives.ciphers"):
+        monkeypatch.setitem(sys.modules, name, None)
+    channel._api_post = AsyncMock()
+    channel._client = SimpleNamespace(post=AsyncMock())
+    with pytest.raises(RuntimeError, match="Cannot encrypt"):
+        await channel._send_media_file("member", str(path), "context")
+    channel._api_post.assert_not_awaited()
+    channel._client.post.assert_not_awaited()
+
+
+async def test_weixin_rejects_external_local_file_before_upload(tmp_path):
+    channel, _ = _make_channel()
+    channel._workspace = tmp_path
+    other = tmp_path / "other.txt"
+    other.write_bytes(b"private")
+    channel._api_post = AsyncMock()
+    with pytest.raises(FileNotFoundError):
+        await channel._send_media_file("member", str(other), "context")
+    channel._api_post.assert_not_awaited()
+
+
+async def test_weixin_inbound_typing_expires_if_no_reply(monkeypatch):
+    channel, _ = _make_channel()
+    channel._running = True
+    channel._client = object()
+    channel._token = "token"
+    channel._get_typing_ticket = AsyncMock(return_value="ticket")
+    channel._send_typing = AsyncMock()
+    monkeypatch.setattr(weixin_mod, "TYPING_MAX_SECONDS", 0)
+    task = channel._start_typing("member")
+    await asyncio.wait_for(task, timeout=1)
+    assert not channel._typing_tasks
+
+
+async def test_weixin_paused_final_reply_stops_inbound_typing():
+    channel, _ = _make_channel()
+    channel._running = True
+    channel._client = object()
+    channel._token = "token"
+    channel._get_typing_ticket = AsyncMock(return_value="ticket")
+    channel._send_typing = AsyncMock()
+    owner = channel._start_typing("member")
+    await asyncio.sleep(0)
+    channel._pause_session()
+    with pytest.raises(RuntimeError, match="paused"):
+        await channel.send(OutboundMessage(channel="weixin", chat_id="member", content="ok"))
+    assert owner.done() and not channel._typing_tasks
+    channel._send_typing.assert_awaited_once_with(
+        "member", "ticket", weixin_mod.TYPING_STATUS_TYPING
+    )
+
+
+async def test_weixin_earlier_publish_failure_preserves_later_indicator():
+    channel, bus = _make_channel()
+    channel._running = True
+    channel._client = object()
+    channel._token = "token"
+    channel._get_typing_ticket = AsyncMock(return_value="ticket")
+    channel._send_typing = AsyncMock()
+    waiting, fail = asyncio.Event(), asyncio.Event()
+
+    async def publish(msg):
+        if msg.content == "first":
+            waiting.set()
+            await fail.wait()
+            raise RuntimeError("publish failed")
+
+    bus.publish_inbound = publish
+
+    def message(text):
+        return {
+            "message_id": text,
+            "from_user_id": "member",
+            "item_list": [{"type": ITEM_TEXT, "text_item": {"text": text}}],
+        }
+
+    first = asyncio.create_task(channel._process_message(message("first")))
+    await asyncio.wait_for(waiting.wait(), timeout=1)
+    earlier = channel._typing_tasks["member"]
+    await channel._process_message(message("second"))
+    later = channel._typing_tasks["member"]
+    fail.set()
+    with pytest.raises(RuntimeError, match="publish failed"):
+        await first
+    assert earlier.done()
+    assert later is not earlier and channel._typing_tasks["member"] is later
+    await channel._stop_typing("member", clear_remote=False)
+    assert later.done()
+
+
+async def test_weixin_encrypted_file_round_trip_through_channel(tmp_path, monkeypatch):
+    bus = MessageBus()
+    channel = WeixinChannel(
+        WeixinConfig(
+            allow_from=["member"],
+            base_url="https://api.example.test",
+            cdn_base_url="https://cdn.example.test/c2c",
+            state_dir=str(tmp_path / "state"),
+        ),
+        bus,
+    )
+    channel._workspace = tmp_path
+    channel._token = "test-token"
+    channel._context_tokens["member"] = "context"
+    (tmp_path / "out").mkdir()
+    source = tmp_path / "out" / "report.bin"
+    original = bytes(range(128))
+    source.write_bytes(original)
+    monkeypatch.setattr(weixin_mod, "get_media_dir", lambda _: tmp_path / "received")
+
+    uploads = []
+    messages = []
+
+    def transport(request):
+        if request.url.path == "/ilink/bot/getconfig":
+            return httpx.Response(200, json={"ret": 0})
+        if request.url.path == "/ilink/bot/getuploadurl":
+            return httpx.Response(200, json={"upload_param": "upload-id"})
+        if request.url.path == "/c2c/upload":
+            assert request.method == "POST" and "Authorization" not in request.headers
+            uploads.append(request.content)
+            return httpx.Response(200, headers={"x-encrypted-param": "download-id"})
+        if request.url.path == "/ilink/bot/sendmessage":
+            messages.append(json.loads(request.content)["msg"])
+            return httpx.Response(200, json={"ret": 0})
+        if request.url.path == "/c2c/download":
+            assert (
+                request.method == "GET"
+                and request.url.params["encrypted_query_param"] == "download-id"
+            )
+            return httpx.Response(200, content=uploads[0])
+        pytest.fail(f"Unexpected request {request.url.path}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        channel._client = client
+        await channel.send(
+            OutboundMessage(channel="weixin", chat_id="member", content="", media=[str(source)])
+        )
+        assert len(uploads) == len(messages) == 1
+        assert uploads[0] != original and len(uploads[0]) == len(original) + 16
+        assert messages[0]["item_list"][0]["file_item"]["media"]["aes_key"]
+        await channel._process_message(
+            {
+                "from_user_id": "member",
+                "message_id": "received-file",
+                "item_list": messages[0]["item_list"],
+            }
+        )
+    inbound = await asyncio.wait_for(bus.consume_inbound(), timeout=1)
+    assert inbound.media == [str(tmp_path / "received" / "report.bin")]
+    assert Path(inbound.media[0]).read_bytes() == original

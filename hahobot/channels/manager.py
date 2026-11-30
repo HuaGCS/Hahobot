@@ -165,7 +165,9 @@ class ChannelManager:
         if "command_capabilities" in params:
             kwargs["command_capabilities"] = _runtime_command_capabilities(self.config)
 
-        return cls(section, self.bus, **kwargs)
+        channel = cls(section, self.bus, **kwargs)
+        channel._workspace = getattr(self.config, "workspace_path", None)
+        return channel
 
     def _validate_allow_from(self) -> None:
         for name, ch in self.channels.items():

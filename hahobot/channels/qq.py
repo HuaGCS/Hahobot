@@ -18,7 +18,7 @@ from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import BaseChannel, NonRetriableSendError
 from hahobot.config.schema import QQConfig, QQInstanceConfig
 from hahobot.security.network import validate_url_target
-from hahobot.utils.delivery import delivery_artifacts_root, is_image_file
+from hahobot.utils.delivery import is_image_file
 
 try:
     from hahobot.config.paths import get_media_dir
@@ -133,32 +133,18 @@ class QQChannel(BaseChannel):
         name = Path(path).name or path
         return f"[Failed to send: {name}{f' - {reason}' if reason else ''}]"
 
-    def _workspace_root(self) -> Path:
-        """Return the active workspace root used by QQ publishing."""
-        return (self._workspace or Path.cwd()).resolve(strict=False)
-
     def _resolve_local_media(
         self,
         media_path: str,
     ) -> tuple[Path | None, int | None, str | None]:
         """Resolve a local delivery artifact and infer the QQ rich-media file type."""
-        source = Path(media_path).expanduser()
-        try:
-            resolved = source.resolve(strict=True)
-        except FileNotFoundError:
-            return None, None, "local file not found"
-        except OSError as e:
-            logger.warning("Failed to resolve local QQ media path {}: {}", media_path, e)
-            return None, None, "local file unavailable"
-
-        if not resolved.is_file():
-            return None, None, "local file not found"
-
-        artifacts_root = delivery_artifacts_root(self._workspace_root())
-        try:
-            resolved.relative_to(artifacts_root)
-        except ValueError:
-            return None, None, f"local delivery media must stay under {artifacts_root}"
+        resolved = self.resolve_outbound_media(media_path)
+        if resolved is None:
+            return (
+                None,
+                None,
+                f"local delivery media must stay under {self.outbound_media_roots[0]}",
+            )
 
         suffix = resolved.suffix.lower()
         if is_image_file(resolved):
@@ -405,7 +391,7 @@ class QQChannel(BaseChannel):
                             msg.chat_id,
                             msg_type,
                             local_file_type or 1,
-                            local_media_path.resolve(strict=True),
+                            local_media_path,
                             msg.content if msg.content and not content_sent else None,
                             msg_id,
                         )
@@ -446,22 +432,21 @@ class QQChannel(BaseChannel):
     async def _on_message(self, data: "C2CMessage | GroupMessage", is_group: bool = False) -> None:
         """Handle incoming message from QQ."""
         try:
-            if data.id in self._processed_ids:
-                return
-            self._processed_ids.append(data.id)
-
             if is_group:
                 chat_id = data.group_openid
                 user_id = data.author.member_openid
-                self._chat_type_cache[chat_id] = "group"
+                msg_type = "group"
             else:
-                chat_id = str(
-                    getattr(data.author, "id", None)
-                    or getattr(data.author, "user_openid", "unknown")
+                chat_id = getattr(data.author, "id", None) or getattr(
+                    data.author, "user_openid", None
                 )
                 user_id = chat_id
-                self._chat_type_cache[chat_id] = "c2c"
-            msg_type = self._chat_type_cache[chat_id]
+                msg_type = "c2c"
+            if not user_id or not self.is_allowed(user_id) or data.id in self._processed_ids:
+                return
+            chat_id = str(chat_id)
+            self._processed_ids.append(data.id)
+            self._chat_type_cache[chat_id] = msg_type
 
             ack_message = (self.config.ack_message or "").strip()
             if ack_message:

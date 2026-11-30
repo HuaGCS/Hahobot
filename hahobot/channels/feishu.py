@@ -1388,11 +1388,13 @@ class FeishuChannel(BaseChannel):
                     raise RuntimeError("Feishu message was not delivered")
                 return message_id
 
-            for file_path in msg.media:
-                if not os.path.isfile(file_path):
-                    logger.warning("Media file not found: {}", file_path)
+            for media in msg.media:
+                local_path = self.resolve_outbound_media(media)
+                if local_path is None:
+                    logger.warning("Feishu delivery attachment unavailable: {}", media)
                     continue
-                ext = os.path.splitext(file_path)[1].lower()
+                file_path = str(local_path)
+                ext = local_path.suffix.lower()
                 if ext in self._IMAGE_EXTS:
                     key = await self._run_blocking(self._upload_image_sync, file_path)
                     if key:
@@ -1461,6 +1463,9 @@ class FeishuChannel(BaseChannel):
             event = data.event
             message = event.message
             sender = event.sender
+            sender_id = sender.sender_id.open_id if sender.sender_id else None
+            if sender.sender_type == "bot" or not sender_id or not self.is_allowed(sender_id):
+                return
 
             logger.debug("Feishu raw message: {}", message.content)
             logger.debug("Feishu mentions: {}", getattr(message, "mentions", None))
@@ -1474,11 +1479,6 @@ class FeishuChannel(BaseChannel):
             while len(self._processed_message_ids) > 1000:
                 self._processed_message_ids.popitem(last=False)
 
-            # Skip bot messages
-            if sender.sender_type == "bot":
-                return
-
-            sender_id = sender.sender_id.open_id if sender.sender_id else "unknown"
             chat_id = message.chat_id
             chat_type = message.chat_type
             msg_type = message.message_type

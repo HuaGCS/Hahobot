@@ -539,6 +539,16 @@ Node loader 注入选项。这不是文件系统沙箱；npm 和 ClawHub 仍能�
 
 多实例路由形式是 `channel/name`，例如 `telegram/main`。
 
+发送本地附件前，请把文件放在当前工作区的 `out/` 目录，例如 `out/reports/summary.pdf`。
+可以传工作区相对路径或绝对路径。即使关闭 `tools.restrictToWorkspace`，各渠道实例也只上传交付目录内的普通文件。
+Telegram、飞书、微信、QQ、企业微信和钉钉会先按 `allowFrom` 核对发送者，再处理附件或发送互动反馈。
+Telegram 的 `/start` 和 `/help` 也使用同一名单。
+
+`hahobot channels login whatsapp` 会把当前工作区的交付目录传给 Bridge。
+若独立运行 Bridge 并使用自定义工作区，请将 `BRIDGE_MEDIA_ROOTS` 设为交付目录绝对路径的 JSON 数组，
+例如 `["/srv/bot/workspace/out"]`，然后重启 Bridge。小艺 WSS 端点需要可信且匹配所配域名或 IP 的证书。
+微信上传附件需要安装 `pycryptodome` 或 `cryptography`。
+
 ### Telegram
 
 最推荐的入门渠道。

@@ -203,9 +203,9 @@ if DISCORD_AVAILABLE:
             mention_settings: discord.AllowedMentions,
         ) -> bool:
             """Send a file attachment via discord.py."""
-            path = Path(file_path)
-            if not path.is_file():
-                logger.warning("Discord file not found, skipping: {}", file_path)
+            path = self._channel.resolve_outbound_media(file_path)
+            if path is None:
+                logger.warning("Discord attachment unavailable for delivery, skipping")
                 return False
 
             if path.stat().st_size > MAX_ATTACHMENT_BYTES:
@@ -546,7 +546,6 @@ class DiscordChannel(BaseChannel):
         """Download supported attachments and return paths + display markers."""
         media_paths: list[str] = []
         markers: list[str] = []
-        media_dir = get_media_dir("discord")
 
         for attachment in attachments:
             filename = attachment.filename or "attachment"
@@ -554,7 +553,7 @@ class DiscordChannel(BaseChannel):
                 markers.append(f"[attachment: {filename} - too large]")
                 continue
             try:
-                media_dir.mkdir(parents=True, exist_ok=True)
+                media_dir = get_media_dir("discord")
                 safe_name = safe_filename(filename)
                 file_path = media_dir / f"{attachment.id}_{safe_name}"
                 await attachment.save(file_path)

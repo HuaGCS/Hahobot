@@ -19,9 +19,8 @@ import qrcode from 'qrcode-terminal';
 import pino from 'pino';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { ProxyAgent as UndiciProxyAgent } from 'undici';
-import { readFile, writeFile, mkdir } from 'fs/promises';
-import { join, basename } from 'path';
-import { randomBytes } from 'crypto';
+import { basename } from 'path';
+import { readOutboundMedia, writeInboundMedia } from './media.js';
 
 const VERSION = '0.1.0';
 
@@ -38,6 +37,7 @@ export interface InboundMessage {
 
 export interface WhatsAppClientOptions {
   authDir: string;
+  mediaRoots: string[];
   onMessage: (msg: InboundMessage) => void;
   onQR: (qr: string) => void;
   onStatus: (status: string) => void;
@@ -243,27 +243,8 @@ export class WhatsAppClient {
 
   private async downloadMedia(msg: any, mimetype?: string, fileName?: string): Promise<string | null> {
     try {
-      const mediaDir = join(this.options.authDir, '..', 'media');
-      await mkdir(mediaDir, { recursive: true });
-
       const buffer = await downloadMediaMessage(msg, 'buffer', {}) as Buffer;
-
-      let outFilename: string;
-      if (fileName) {
-        // Documents have a filename — use it with a unique prefix to avoid collisions
-        const prefix = `wa_${Date.now()}_${randomBytes(4).toString('hex')}_`;
-        outFilename = prefix + fileName;
-      } else {
-        const mime = mimetype || 'application/octet-stream';
-        // Derive extension from mimetype subtype (e.g. "image/png" → ".png", "application/pdf" → ".pdf")
-        const ext = '.' + (mime.split('/').pop()?.split(';')[0] || 'bin');
-        outFilename = `wa_${Date.now()}_${randomBytes(4).toString('hex')}${ext}`;
-      }
-
-      const filepath = join(mediaDir, outFilename);
-      await writeFile(filepath, buffer);
-
-      return filepath;
+      return await writeInboundMedia(this.options.authDir, buffer, mimetype, fileName);
     } catch (err) {
       console.error('Failed to download media:', err);
       return null;
@@ -323,7 +304,7 @@ export class WhatsAppClient {
       throw new Error('Not connected');
     }
 
-    const buffer = await readFile(filePath);
+    const buffer = await readOutboundMedia(filePath, this.options.mediaRoots);
     const category = mimetype.split('/')[0];
 
     if (category === 'image') {

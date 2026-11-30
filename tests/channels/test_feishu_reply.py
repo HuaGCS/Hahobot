@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -220,8 +220,12 @@ async def test_send_uses_expected_feishu_msg_type_for_uploaded_files(
     tmp_path: Path, filename: str, expected_msg_type: str
 ) -> None:
     channel = _make_feishu_channel()
-    file_path = tmp_path / filename
+    channel._workspace = tmp_path
+    (tmp_path / "out").mkdir()
+    file_path = tmp_path / "out" / filename
     file_path.write_bytes(b"demo")
+    outside = tmp_path / filename
+    outside.write_bytes(b"private")
 
     send_calls: list[tuple[str, str, str, str]] = []
 
@@ -230,7 +234,7 @@ async def test_send_uses_expected_feishu_msg_type_for_uploaded_files(
         return "om_test"
 
     with (
-        patch.object(channel, "_upload_file_sync", return_value="file-key"),
+        patch.object(channel, "_upload_file_sync", return_value="file-key") as upload,
         patch.object(channel, "_send_message_sync", side_effect=_record_send),
     ):
         await channel.send(
@@ -238,11 +242,12 @@ async def test_send_uses_expected_feishu_msg_type_for_uploaded_files(
                 channel="feishu",
                 chat_id="oc_test",
                 content="",
-                media=[str(file_path)],
+                media=[str(outside), str(file_path)],
                 metadata={},
             )
         )
 
+    upload.assert_called_once_with(str(file_path))
     assert len(send_calls) == 1
     receive_id_type, receive_id, msg_type, content = send_calls[0]
     assert receive_id_type == "chat_id"
@@ -433,6 +438,35 @@ async def test_send_replies_every_part_in_topic_thread() -> None:
 # ---------------------------------------------------------------------------
 # _on_message — parent_id / root_id metadata tests
 # ---------------------------------------------------------------------------
+
+
+async def test_voice_checks_open_id_before_reaction_download_and_transcription(tmp_path) -> None:
+    channel = _make_feishu_channel()
+    channel.config.allow_from = ["ou_alice"]
+    event = _make_feishu_event(msg_type="audio", sender_open_id="ou_other", parent_id="om_parent")
+    channel._add_reaction = AsyncMock()
+    audio = tmp_path / "audio.opus"
+    channel._download_and_save_media = AsyncMock(return_value=(str(audio), "[audio]"))
+    channel.transcribe_audio = AsyncMock(return_value="hello")
+
+    await channel._on_message(event)
+
+    assert not channel._processed_message_ids
+    assert channel.bus.inbound_size == 0
+    channel._add_reaction.assert_not_awaited()
+    channel._download_and_save_media.assert_not_awaited()
+    channel.transcribe_audio.assert_not_awaited()
+    channel._client.im.v1.message.get.assert_not_called()
+
+    event.event.sender.sender_id.open_id = "ou_alice"
+    event.event.message.parent_id = None
+    await channel._on_message(event)
+    message = channel.bus.inbound.get_nowait()
+    assert (message.sender_id, message.media, message.content) == (
+        "ou_alice",
+        [str(audio)],
+        "[transcription: hello]",
+    )
 
 
 @pytest.mark.asyncio

@@ -297,10 +297,14 @@ async def test_on_message_ignores_bot_messages() -> None:
 
 
 @pytest.mark.asyncio
-async def test_on_message_accepts_allowlisted_dm() -> None:
+async def test_on_message_accepts_allowlisted_dm(monkeypatch) -> None:
     # Allowed direct messages should be forwarded with normalized metadata.
     channel = DiscordChannel(DiscordConfig(enabled=True, allow_from=["123"]), MessageBus())
     handled: list[dict] = []
+    monkeypatch.setattr(
+        "hahobot.channels.discord.get_media_dir",
+        lambda _: pytest.fail("a text-only message must not create attachment storage"),
+    )
 
     async def capture_handle(**kwargs) -> None:
         handled.append(kwargs)
@@ -682,14 +686,15 @@ async def test_slash_help_returns_ephemeral_help_text() -> None:
 
 
 @pytest.mark.asyncio
-async def test_client_send_outbound_chunks_text_replies_and_uploads_files(tmp_path) -> None:
+async def test_client_send_outbound_chunks_text_replies_and_uploads_files(delivery_dir) -> None:
     # Outbound payloads should upload files, attach reply references, and chunk long text.
     owner = DiscordChannel(DiscordConfig(enabled=True, allow_from=["*"]), MessageBus())
+    owner._workspace = delivery_dir.parent
     client = DiscordBotClient(owner, intents=discord.Intents.none())
     target = _FakeChannel(channel_id=123)
     client.get_channel = lambda channel_id: target if channel_id == 123 else None  # type: ignore[method-assign]
 
-    file_path = tmp_path / "demo.txt"
+    file_path = delivery_dir / "demo.txt"
     file_path.write_text("hi")
 
     await client.send_outbound(
@@ -710,25 +715,31 @@ async def test_client_send_outbound_chunks_text_replies_and_uploads_files(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_client_send_outbound_reports_failed_attachments_when_no_text(tmp_path) -> None:
+async def test_client_send_outbound_reports_failed_attachments_when_no_text(delivery_dir) -> None:
     # If all attachment sends fail and no text exists, emit a failure placeholder message.
     owner = DiscordChannel(DiscordConfig(enabled=True, allow_from=["*"]), MessageBus())
+    owner._workspace = delivery_dir.parent
     client = DiscordBotClient(owner, intents=discord.Intents.none())
     target = _FakeChannel(channel_id=123)
     client.get_channel = lambda channel_id: target if channel_id == 123 else None  # type: ignore[method-assign]
 
-    missing_file = tmp_path / "missing.txt"
+    private_file = delivery_dir.parent / "private.txt"
+    private_file.write_text("draft")
 
     await client.send_outbound(
         OutboundMessage(
             channel="discord",
             chat_id="123",
             content="",
-            media=[str(missing_file)],
+            media=[str(delivery_dir / "missing.txt"), str(private_file)],
         )
     )
 
-    assert target.sent_payloads == [{"content": "[attachment: missing.txt - send failed]"}]
+    assert target.sent_payloads == [
+        {
+            "content": "[attachment: missing.txt - send failed]\n[attachment: private.txt - send failed]"
+        }
+    ]
 
 
 @pytest.mark.asyncio

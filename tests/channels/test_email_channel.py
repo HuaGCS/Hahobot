@@ -367,19 +367,22 @@ async def test_send_uses_smtp_and_reply_subject(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_attaches_outbound_media(monkeypatch, tmp_path) -> None:
+async def test_send_attaches_outbound_media(monkeypatch, delivery_dir) -> None:
     sent = _install_fake_smtp(monkeypatch)
-    img = tmp_path / "scene.png"
+    private = delivery_dir.parent / "private.txt"
+    private.write_text("test-only draft")
+    img = delivery_dir / "scene.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\nfake-bytes")
 
     channel = EmailChannel(_make_config(), MessageBus())
+    channel._workspace = delivery_dir.parent
     channel._last_subject_by_chat["alice@example.com"] = "Hi"
     await channel.send(
         OutboundMessage(
             channel="email",
             chat_id="alice@example.com",
             content="Here is your image.",
-            media=[str(img)],
+            media=[str(private), str(img)],
             metadata={"force_send": True},
         )
     )
@@ -393,13 +396,14 @@ async def test_send_attaches_outbound_media(monkeypatch, tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_skips_oversized_media_but_still_sends_body(monkeypatch, tmp_path) -> None:
+async def test_send_skips_oversized_media_but_still_sends_body(monkeypatch, delivery_dir) -> None:
     sent = _install_fake_smtp(monkeypatch)
-    big = tmp_path / "big.bin"
+    big = delivery_dir / "big.bin"
     big.write_bytes(b"x" * 100)
 
     cfg = _make_config(max_attachment_size=10)
     channel = EmailChannel(cfg, MessageBus())
+    channel._workspace = delivery_dir.parent
     channel._last_subject_by_chat["alice@example.com"] = "Hi"
     await channel.send(
         OutboundMessage(
@@ -416,16 +420,17 @@ async def test_send_skips_oversized_media_but_still_sends_body(monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
-async def test_send_skips_missing_media_file(monkeypatch, tmp_path) -> None:
+async def test_send_skips_missing_media_file(monkeypatch, delivery_dir) -> None:
     sent = _install_fake_smtp(monkeypatch)
     channel = EmailChannel(_make_config(), MessageBus())
+    channel._workspace = delivery_dir.parent
     channel._last_subject_by_chat["alice@example.com"] = "Hi"
     await channel.send(
         OutboundMessage(
             channel="email",
             chat_id="alice@example.com",
             content="No file here.",
-            media=[str(tmp_path / "does-not-exist.png")],
+            media=[str(delivery_dir / "does-not-exist.png")],
             metadata={"force_send": True},
         )
     )
@@ -435,16 +440,17 @@ async def test_send_skips_missing_media_file(monkeypatch, tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_respects_max_attachments_per_email(monkeypatch, tmp_path) -> None:
+async def test_send_respects_max_attachments_per_email(monkeypatch, delivery_dir) -> None:
     sent = _install_fake_smtp(monkeypatch)
     files = []
     for i in range(3):
-        f = tmp_path / f"f{i}.txt"
+        f = delivery_dir / f"f{i}.txt"
         f.write_bytes(b"data")
         files.append(str(f))
 
     cfg = _make_config(max_attachments_per_email=2)
     channel = EmailChannel(cfg, MessageBus())
+    channel._workspace = delivery_dir.parent
     channel._last_subject_by_chat["alice@example.com"] = "Hi"
     await channel.send(
         OutboundMessage(

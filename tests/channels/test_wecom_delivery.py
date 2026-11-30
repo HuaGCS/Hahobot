@@ -2,12 +2,53 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.channels.wecom import WecomChannel
 from hahobot.config.schema import WecomConfig
+
+
+async def test_group_sender_acl_protects_welcome_download_and_reply_frame(monkeypatch, tmp_path):
+    channel = WecomChannel(WecomConfig(allow_from=["member"], welcome_message="Hi"), MessageBus())
+    channel._client = SimpleNamespace(
+        download_file=AsyncMock(return_value=(b"attachment", "note.txt")), reply_welcome=AsyncMock()
+    )
+    monkeypatch.setattr("hahobot.channels.wecom.get_media_dir", lambda _channel: tmp_path)
+    frame = {
+        "body": {
+            "msgid": "one",
+            "chatid": "member",
+            "chattype": "group",
+            "from": {"userid": "guest"},
+            "file": {
+                "url": "https://example.invalid/note.txt",
+                "aeskey": "test",
+                "name": "note.txt",
+            },
+        }
+    }
+
+    await channel._on_enter_chat(frame)
+    await channel._on_file_message(frame)
+    channel._client.reply_welcome.assert_not_awaited()
+    channel._client.download_file.assert_not_awaited()
+    assert list(tmp_path.iterdir()) == []
+    assert not channel._processed_message_ids
+    assert not channel._chat_frames
+    assert channel.bus.inbound_size == 0
+
+    frame["body"]["from"]["userid"] = "member"
+    await channel._on_enter_chat(frame)
+    await channel._on_file_message(frame)
+    channel._client.reply_welcome.assert_awaited_once()
+    assert (tmp_path / "note.txt").read_bytes() == b"attachment"
+    assert channel._chat_frames["member"] is frame
+    assert channel.bus.inbound.get_nowait().sender_id == "member"
 
 
 @pytest.mark.asyncio

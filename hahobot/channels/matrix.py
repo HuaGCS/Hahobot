@@ -46,7 +46,7 @@ from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import BaseChannel
 from hahobot.config.paths import get_data_dir
 from hahobot.config.schema import MatrixConfig, MatrixInstanceConfig
-from hahobot.utils.helpers import safe_filename
+from hahobot.utils.helpers import _write_text_atomic, safe_filename
 
 TYPING_NOTICE_TIMEOUT_MS = 30_000
 # Must stay below TYPING_NOTICE_TIMEOUT_MS so the indicator doesn't expire mid-processing.
@@ -386,21 +386,10 @@ class MatrixChannel(BaseChannel):
             "device_id": resp.device_id,
         }
         try:
-            with open(self.session_path, "w", encoding="utf-8") as f:
-                json.dump(session, f, indent=2)
+            _write_text_atomic(self.session_path, json.dumps(session, indent=2), mode_mask=0o600)
             logger.info("Session saved to {}", self.session_path)
         except Exception as e:
             logger.warning("Failed to save session: {}", e)
-
-    def _is_workspace_path_allowed(self, path: Path) -> bool:
-        """Check path is inside workspace (when restriction enabled)."""
-        if not self._restrict_to_workspace or not self._workspace:
-            return True
-        try:
-            path.resolve(strict=False).relative_to(self._workspace)
-            return True
-        except ValueError:
-            return False
 
     def _collect_outbound_media_candidates(self, media: list[str]) -> list[Path]:
         """Deduplicate and resolve outbound attachment paths."""
@@ -409,11 +398,9 @@ class MatrixChannel(BaseChannel):
         for raw in media:
             if not isinstance(raw, str) or not raw.strip():
                 continue
-            path = Path(raw.strip()).expanduser()
-            try:
-                key = str(path.resolve(strict=False))
-            except OSError:
-                key = str(path)
+            path = Path(raw.strip())
+            resolved = self.resolve_outbound_media(path)
+            key = str(resolved or path)
             if key not in seen:
                 seen.add(key)
                 candidates.append(path)
@@ -514,11 +501,11 @@ class MatrixChannel(BaseChannel):
         if not self.client:
             return _ATTACH_UPLOAD_FAILED.format(path.name or _DEFAULT_ATTACH_NAME)
 
-        resolved = path.expanduser().resolve(strict=False)
-        filename = safe_filename(resolved.name) or _DEFAULT_ATTACH_NAME
+        resolved = self.resolve_outbound_media(path)
+        filename = safe_filename((resolved or path).name) or _DEFAULT_ATTACH_NAME
         fail = _ATTACH_UPLOAD_FAILED.format(filename)
 
-        if not resolved.is_file() or not self._is_workspace_path_allowed(resolved):
+        if resolved is None:
             return fail
         try:
             size_bytes = resolved.stat().st_size

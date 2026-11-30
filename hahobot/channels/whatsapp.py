@@ -95,6 +95,7 @@ class WhatsAppChannel(BaseChannel):
         env = {**os.environ}
         env["BRIDGE_TOKEN"] = self._effective_bridge_token()
         env["AUTH_DIR"] = str(_bridge_token_path().parent)
+        env["BRIDGE_MEDIA_ROOTS"] = json.dumps([str(root) for root in self.outbound_media_roots])
 
         logger.info("Starting WhatsApp bridge for QR login...")
         try:
@@ -172,14 +173,18 @@ class WhatsAppChannel(BaseChannel):
                 raise
 
         for media_path in msg.media or []:
+            path = self.resolve_outbound_media(media_path)
+            if path is None:
+                logger.warning("Skipping unavailable or disallowed WhatsApp attachment")
+                continue
             try:
-                mime, _ = mimetypes.guess_type(media_path)
+                mime, _ = mimetypes.guess_type(path.name)
                 payload = {
                     "type": "send_media",
                     "to": chat_id,
-                    "filePath": media_path,
+                    "filePath": str(path),
                     "mimetype": mime or "application/octet-stream",
-                    "fileName": media_path.rsplit("/", 1)[-1],
+                    "fileName": path.name,
                 }
                 await self._ws.send(json.dumps(payload, ensure_ascii=False))
             except Exception as e:
@@ -313,8 +318,11 @@ def _ensure_bridge_setup() -> Path:
     from hahobot.config.paths import get_bridge_install_dir
 
     user_bridge = get_bridge_install_dir()
-
-    if (user_bridge / "dist" / "index.js").exists():
+    dist = user_bridge / "dist"
+    ready = dist / ".media-policy-v1-ready"
+    modules = [dist / name for name in ("index.js", "server.js", "whatsapp.js", "media.js")]
+    # tsc can emit output on failure. Only reuse a successfully completed build.
+    if ready.is_file() and all(module.is_file() for module in modules):
         return user_bridge
 
     npm_path = shutil.which("npm")
@@ -339,16 +347,23 @@ def _ensure_bridge_setup() -> Path:
         )
 
     logger.info("Setting up WhatsApp bridge...")
+    ready.unlink(missing_ok=True)
     user_bridge.parent.mkdir(parents=True, exist_ok=True)
-    if user_bridge.exists():
-        shutil.rmtree(user_bridge)
-    shutil.copytree(source, user_bridge, ignore=shutil.ignore_patterns("node_modules", "dist"))
+    shutil.copytree(
+        source,
+        user_bridge,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("node_modules", "dist"),
+    )
 
     logger.info("  Installing dependencies...")
     subprocess.run([npm_path, "install"], cwd=user_bridge, check=True, capture_output=True)
 
     logger.info("  Building...")
     subprocess.run([npm_path, "run", "build"], cwd=user_bridge, check=True, capture_output=True)
+    if not all(module.is_file() for module in modules):
+        raise RuntimeError("WhatsApp bridge build did not produce all runtime modules")
+    ready.touch()
 
     logger.info("Bridge ready")
     return user_bridge

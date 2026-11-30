@@ -1,4 +1,6 @@
 import asyncio
+import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote
@@ -975,12 +977,12 @@ async def test_send_clears_typing_after_send() -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_uploads_media_and_sends_file_event(tmp_path) -> None:
-    channel = MatrixChannel(_make_config(), MessageBus())
+async def test_send_uploads_media_and_sends_file_event(delivery_dir) -> None:
+    channel = MatrixChannel(_make_config(), MessageBus(), workspace=delivery_dir.parent)
     client = _FakeAsyncClient("", "", "", None)
     channel.client = client
 
-    file_path = tmp_path / "test.txt"
+    file_path = delivery_dir / "test.txt"
     file_path.write_text("hello", encoding="utf-8")
 
     await channel.send(
@@ -1032,13 +1034,15 @@ async def test_send_adds_thread_relates_to_for_thread_metadata() -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_uses_encrypted_media_payload_in_encrypted_room(tmp_path) -> None:
-    channel = MatrixChannel(_make_config(e2ee_enabled=True), MessageBus())
+async def test_send_uses_encrypted_media_payload_in_encrypted_room(delivery_dir) -> None:
+    channel = MatrixChannel(
+        _make_config(e2ee_enabled=True), MessageBus(), workspace=delivery_dir.parent
+    )
     client = _FakeAsyncClient("", "", "", None)
     client.rooms["!encrypted:matrix.org"] = SimpleNamespace(encrypted=True)
     channel.client = client
 
-    file_path = tmp_path / "secret.txt"
+    file_path = delivery_dir / "secret.txt"
     file_path.write_text("topsecret", encoding="utf-8")
 
     await channel.send(
@@ -1158,13 +1162,13 @@ async def test_send_workspace_restriction_blocks_external_attachment(tmp_path) -
 
 
 @pytest.mark.asyncio
-async def test_send_handles_upload_exception_and_reports_failure(tmp_path) -> None:
-    channel = MatrixChannel(_make_config(), MessageBus())
+async def test_send_handles_upload_exception_and_reports_failure(delivery_dir) -> None:
+    channel = MatrixChannel(_make_config(), MessageBus(), workspace=delivery_dir.parent)
     client = _FakeAsyncClient("", "", "", None)
     client.raise_on_upload = True
     channel.client = client
 
-    file_path = tmp_path / "broken.txt"
+    file_path = delivery_dir / "broken.txt"
     file_path.write_text("hello", encoding="utf-8")
 
     await channel.send(
@@ -1185,13 +1189,15 @@ async def test_send_handles_upload_exception_and_reports_failure(tmp_path) -> No
 
 
 @pytest.mark.asyncio
-async def test_send_uses_server_upload_limit_when_smaller_than_local_limit(tmp_path) -> None:
-    channel = MatrixChannel(_make_config(max_media_bytes=10), MessageBus())
+async def test_send_uses_server_upload_limit_when_smaller_than_local_limit(delivery_dir) -> None:
+    channel = MatrixChannel(
+        _make_config(max_media_bytes=10), MessageBus(), workspace=delivery_dir.parent
+    )
     client = _FakeAsyncClient("", "", "", None)
     client.content_repository_config_response = SimpleNamespace(upload_size=3)
     channel.client = client
 
-    file_path = tmp_path / "tiny.txt"
+    file_path = delivery_dir / "tiny.txt"
     file_path.write_text("hello", encoding="utf-8")
 
     await channel.send(
@@ -1209,12 +1215,14 @@ async def test_send_uses_server_upload_limit_when_smaller_than_local_limit(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_send_blocks_all_outbound_media_when_limit_is_zero(tmp_path) -> None:
-    channel = MatrixChannel(_make_config(max_media_bytes=0), MessageBus())
+async def test_send_blocks_all_outbound_media_when_limit_is_zero(delivery_dir) -> None:
+    channel = MatrixChannel(
+        _make_config(max_media_bytes=0), MessageBus(), workspace=delivery_dir.parent
+    )
     client = _FakeAsyncClient("", "", "", None)
     channel.client = client
 
-    file_path = tmp_path / "empty.txt"
+    file_path = delivery_dir / "empty.txt"
     file_path.write_bytes(b"")
 
     await channel.send(
@@ -1797,3 +1805,20 @@ async def test_send_delta_ignores_whitespace_only_delta(monkeypatch) -> None:
     assert "!room:matrix.org" in channel._stream_bufs
     assert channel._stream_bufs["!room:matrix.org"].text == "   "
     assert client.room_send_calls == []
+
+
+def test_session_save_replaces_state_with_owner_only_access(tmp_path) -> None:
+    channel = MatrixChannel(_make_config(), MessageBus())
+    channel.session_path = tmp_path / "session.json"
+    channel.session_path.write_text("{}")
+    channel.session_path.chmod(0o644)
+    previous = channel.session_path.stat()
+    channel._write_session_to_disk(SimpleNamespace(access_token="test-token", device_id="D"))
+    assert json.loads(channel.session_path.read_text()) == {
+        "access_token": "test-token",
+        "device_id": "D",
+    }
+    current = channel.session_path.stat()
+    if os.name == "posix":
+        assert current.st_ino != previous.st_ino
+        assert current.st_mode & 0o777 == 0o600

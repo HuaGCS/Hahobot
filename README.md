@@ -746,6 +746,18 @@ Hahobot includes built-in support for:
 
 Several channels support multi-instance configuration through `channels.<name>.instances`.
 
+Place local files for delivery in `<workspace>/out/`, for example `out/reports/summary.pdf`.
+Channel uploads accept a workspace-relative or absolute path to a regular file there. This
+applies to each channel instance even when `tools.restrictToWorkspace` is disabled.
+Telegram, Feishu, Weixin, QQ, WeCom and DingTalk check the sender's `allowFrom` entry before
+processing attachments or sending reactions. Telegram also applies it to `/start` and `/help`.
+
+`hahobot channels login whatsapp` passes the active workspace's delivery directory to the bridge.
+If you run the bridge separately with a custom workspace, set `BRIDGE_MEDIA_ROOTS` to a JSON array
+of absolute delivery directories, such as `["/srv/bot/workspace/out"]`, then restart the bridge.
+Xiaoyi WSS endpoints need a trusted certificate valid for the configured hostname or IP address.
+Weixin media uploads require `pycryptodome` or `cryptography`.
+
 Recent upstream nanobot syncs already included here:
 
 - Shared long-message splitting preserves indentation and CRLF boundaries and suppresses blank

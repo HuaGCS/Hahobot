@@ -13,6 +13,7 @@ import base64
 import hashlib
 import hmac
 import json
+import ssl
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -25,7 +26,6 @@ from hahobot.channels.xiaoyi import (
     XiaoyiChannel,
     _generate_auth_headers,
     _generate_signature,
-    _ssl_context_for_url,
 )
 from hahobot.config.schema import Config, XiaoyiConfig
 
@@ -82,11 +82,20 @@ def test_auth_headers_carry_all_four_fields(monkeypatch) -> None:
     assert headers["x-sign"] == expected_sig
 
 
-def test_ssl_context_disables_hostname_check_for_ip_literals() -> None:
-    ctx = _ssl_context_for_url("wss://10.0.0.1/foo")
-    assert ctx.check_hostname is False
-    ctx = _ssl_context_for_url("wss://xiaoyi.example.com/foo")
-    assert ctx.check_hostname is True
+@pytest.mark.parametrize("url", ["wss://192.0.2.1/ws", "wss://xiaoyi.example.test/ws"])
+async def test_connect_verifies_endpoint_identity(monkeypatch, url: str) -> None:
+    channel = XiaoyiChannel(XiaoyiConfig(), MessageBus())
+
+    def check_transport(endpoint, *, additional_headers, ssl):
+        assert endpoint == url
+        assert ssl.check_hostname
+        assert ssl.verify_mode == expected_verify_mode
+        raise ConnectionAbortedError("mock transport")
+
+    expected_verify_mode = ssl.CERT_REQUIRED
+    monkeypatch.setattr("websockets.connect", check_transport)
+    with pytest.raises(ConnectionAbortedError, match="mock transport"):
+        await channel._connect("ws_url1", url)
 
 
 # ---------------------------------------------------------------------------

@@ -32,7 +32,8 @@ from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import BaseChannel
 from hahobot.config.paths import get_media_dir, get_runtime_subdir
 from hahobot.config.schema import Base
-from hahobot.utils.helpers import split_message
+from hahobot.utils.channel_media import fetch_external_media, save_inbound_media
+from hahobot.utils.helpers import _write_text_atomic, split_message
 
 # ---------------------------------------------------------------------------
 # Protocol constants (from openclaw-weixin types.ts)
@@ -89,6 +90,7 @@ TYPING_STATUS_TYPING = 1
 TYPING_STATUS_CANCEL = 2
 TYPING_TICKET_TTL_S = 24 * 60 * 60
 TYPING_KEEPALIVE_INTERVAL_S = 5
+TYPING_MAX_SECONDS = 300
 CONFIG_CACHE_INITIAL_RETRY_S = 2
 CONFIG_CACHE_MAX_RETRY_S = 60 * 60
 
@@ -223,7 +225,7 @@ class WeixinChannel(BaseChannel):
                 "typing_tickets": self._typing_tickets,
                 "base_url": self.config.base_url,
             }
-            state_file.write_text(json.dumps(data, ensure_ascii=False))
+            _write_text_atomic(state_file, json.dumps(data, ensure_ascii=False), mode_mask=0o600)
         except Exception:
             pass
 
@@ -604,6 +606,14 @@ class WeixinChannel(BaseChannel):
         if msg.get("message_type") == MESSAGE_TYPE_BOT:
             return
 
+        from_user_id = msg.get("from_user_id", "")
+        if (
+            not isinstance(from_user_id, str)
+            or not from_user_id
+            or not self.is_allowed(from_user_id)
+        ):
+            return
+
         # Deduplication by message_id
         msg_id = str(msg.get("message_id", "") or msg.get("seq", ""))
         if not msg_id:
@@ -613,10 +623,6 @@ class WeixinChannel(BaseChannel):
         self._processed_ids[msg_id] = None
         while len(self._processed_ids) > 1000:
             self._processed_ids.popitem(last=False)
-
-        from_user_id = msg.get("from_user_id", "") or ""
-        if not from_user_id:
-            return
 
         # Cache context_token (required for all replies — inbound.ts:23-27)
         ctx_token = msg.get("context_token", "")
@@ -778,15 +784,19 @@ class WeixinChannel(BaseChannel):
             len(content),
         )
 
-        await self._start_typing(from_user_id, ctx_token)
-
-        await self._handle_message(
-            sender_id=from_user_id,
-            chat_id=from_user_id,
-            content=content,
-            media=media_paths or None,
-            metadata={"message_id": msg_id},
-        )
+        typing_task = self._start_typing(from_user_id, ctx_token)
+        published = False
+        try:
+            published = await self._handle_message(
+                sender_id=from_user_id,
+                chat_id=from_user_id,
+                content=content,
+                media=media_paths or None,
+                metadata={"message_id": msg_id},
+            )
+        finally:
+            if not published and typing_task is not None:
+                await self._stop_typing(from_user_id, clear_remote=True, owner=typing_task)
 
     # ------------------------------------------------------------------
     # Media download  (matches media-download.ts + pic-decrypt.ts)
@@ -843,7 +853,13 @@ class WeixinChannel(BaseChannel):
             data = b""
             for idx, (download_source, cdn_url) in enumerate(download_candidates):
                 try:
-                    resp = await self._client.get(cdn_url)
+                    if download_source == "full_url":
+                        resp = await fetch_external_media(cdn_url)
+                    else:
+                        # The operator controls this CDN endpoint; any redirect is untrusted.
+                        resp = await self._client.get(cdn_url, follow_redirects=False)
+                        if resp.next_request is not None:
+                            resp = await fetch_external_media(str(resp.next_request.url))
                     resp.raise_for_status()
                     data = resp.content
                     break
@@ -876,9 +892,7 @@ class WeixinChannel(BaseChannel):
                 hash_seed = encrypt_query_param or full_url
                 h = abs(hash(hash_seed)) % 100000
                 filename = f"{media_type}_{ts}_{h}{ext}"
-            safe_name = os.path.basename(filename)
-            file_path = media_dir / safe_name
-            file_path.write_bytes(data)
+            file_path = await asyncio.to_thread(save_inbound_media, media_dir, filename, data)
             return str(file_path)
 
         except Exception as e:
@@ -943,30 +957,28 @@ class WeixinChannel(BaseChannel):
         }
         await self._api_post("ilink/bot/sendtyping", body)
 
-    async def _typing_keepalive_loop(
-        self, user_id: str, typing_ticket: str, stop_event: asyncio.Event
-    ) -> None:
+    async def _typing_keepalive_loop(self, user_id: str, typing_ticket: str) -> None:
         try:
-            while not stop_event.is_set():
-                await asyncio.sleep(TYPING_KEEPALIVE_INTERVAL_S)
-                if stop_event.is_set():
-                    break
-                try:
-                    await self._send_typing(user_id, typing_ticket, TYPING_STATUS_TYPING)
-                except Exception:
-                    pass
-        finally:
+            async with asyncio.timeout(TYPING_MAX_SECONDS):
+                while True:
+                    await asyncio.sleep(TYPING_KEEPALIVE_INTERVAL_S)
+                    try:
+                        await self._send_typing(user_id, typing_ticket, TYPING_STATUS_TYPING)
+                    except Exception:
+                        pass
+        except TimeoutError:
             pass
 
     async def send(self, msg: OutboundMessage) -> None:
+        is_progress = bool((msg.metadata or {}).get("_progress", False))
+        if not is_progress:
+            can_clear = bool(self._client and self._token and not self._session_pause_remaining_s())
+            await self._stop_typing(msg.chat_id, clear_remote=can_clear)
+
         if not self._client or not self._token:
             logger.warning("WeChat client not initialized or not authenticated")
             raise RuntimeError("WeChat client not initialized or not authenticated")
         self._assert_session_active()
-
-        is_progress = bool((msg.metadata or {}).get("_progress", False))
-        if not is_progress:
-            await self._stop_typing(msg.chat_id, clear_remote=True)
 
         content = msg.content.strip()
         ctx_token = self._context_tokens.get(msg.chat_id, "")
@@ -989,11 +1001,10 @@ class WeixinChannel(BaseChannel):
             except Exception:
                 pass
 
-        typing_keepalive_stop = asyncio.Event()
         typing_keepalive_task: asyncio.Task | None = None
         if typing_ticket:
             typing_keepalive_task = asyncio.create_task(
-                self._typing_keepalive_loop(msg.chat_id, typing_ticket, typing_keepalive_stop)
+                self._typing_keepalive_loop(msg.chat_id, typing_ticket)
             )
 
         try:
@@ -1023,7 +1034,6 @@ class WeixinChannel(BaseChannel):
             raise
         finally:
             if typing_keepalive_task:
-                typing_keepalive_stop.set()
                 typing_keepalive_task.cancel()
                 try:
                     await typing_keepalive_task
@@ -1036,52 +1046,46 @@ class WeixinChannel(BaseChannel):
                 except Exception:
                     pass
 
-    async def _start_typing(self, chat_id: str, context_token: str = "") -> None:
-        """Start typing indicator immediately when a message is received."""
-        if not self._client or not self._token or not chat_id:
-            return
-        await self._stop_typing(chat_id, clear_remote=False)
-        try:
-            ticket = await self._get_typing_ticket(chat_id, context_token)
-            if not ticket:
-                return
-            await self._send_typing(chat_id, ticket, TYPING_STATUS_TYPING)
-        except Exception as e:
-            logger.debug("WeChat typing indicator start failed for {}: {}", chat_id, e)
-            return
+    def _start_typing(self, chat_id: str, context_token: str = "") -> asyncio.Task | None:
+        """Register the inbound indicator before any network call can suspend."""
+        if not self._running or not self._client or not self._token or not chat_id:
+            return None
+        previous = self._typing_tasks.get(chat_id)
+        if previous:
+            previous.cancel()
 
-        stop_event = asyncio.Event()
-
-        async def keepalive() -> None:
+        async def indicate() -> None:
             try:
-                while not stop_event.is_set():
-                    await asyncio.sleep(TYPING_KEEPALIVE_INTERVAL_S)
-                    if stop_event.is_set():
-                        break
-                    try:
-                        await self._send_typing(chat_id, ticket, TYPING_STATUS_TYPING)
-                    except Exception:
-                        pass
+                if previous:
+                    await asyncio.gather(previous, return_exceptions=True)
+                ticket = await self._get_typing_ticket(chat_id, context_token)
+                if ticket:
+                    await self._send_typing(chat_id, ticket, TYPING_STATUS_TYPING)
+                    await self._typing_keepalive_loop(chat_id, ticket)
+            except Exception as e:
+                logger.debug("WeChat typing indicator failed for {}: {}", chat_id, e)
             finally:
-                pass
+                if self._typing_tasks.get(chat_id) is asyncio.current_task():
+                    self._typing_tasks.pop(chat_id)
 
-        task = asyncio.create_task(keepalive())
-        task._typing_stop_event = stop_event  # type: ignore[attr-defined]
+        task = asyncio.create_task(indicate())
         self._typing_tasks[chat_id] = task
+        return task
 
-    async def _stop_typing(self, chat_id: str, *, clear_remote: bool) -> None:
-        """Stop typing indicator for a chat."""
+    async def _stop_typing(
+        self, chat_id: str, *, clear_remote: bool, owner: asyncio.Task | None = None
+    ) -> None:
+        """Stop this chat's indicator, or just the specified inbound turn's indicator."""
+        if owner is not None and self._typing_tasks.get(chat_id) is not owner:
+            return
         task = self._typing_tasks.pop(chat_id, None)
         if task and not task.done():
-            stop_event = getattr(task, "_typing_stop_event", None)
-            if stop_event:
-                stop_event.set()
             task.cancel()
             try:
                 await task
             except asyncio.CancelledError:
                 pass
-        if not clear_remote:
+        if not clear_remote or chat_id in self._typing_tasks:
             return
         entry = self._typing_tickets.get(chat_id)
         ticket = str(entry.get("ticket", "") or "") if isinstance(entry, dict) else ""
@@ -1145,9 +1149,9 @@ class WeixinChannel(BaseChannel):
         4. Read ``x-encrypted-param`` header from CDN response as the download param.
         5. Send a ``sendmessage`` with the appropriate media item referencing the upload.
         """
-        p = Path(media_path)
-        if not p.is_file():
-            raise FileNotFoundError(f"Media file not found: {media_path}")
+        p = self.resolve_outbound_media(media_path)
+        if p is None:
+            raise FileNotFoundError("WeChat media file is unavailable for delivery")
 
         raw_data = p.read_bytes()
         raw_size = len(raw_data)
@@ -1176,9 +1180,9 @@ class WeixinChannel(BaseChannel):
         aes_key_raw = os.urandom(16)
         aes_key_hex = aes_key_raw.hex()
 
-        # Compute encrypted size: PKCS7 padding to 16-byte boundary
-        # Matches aesEcbPaddedSize: Math.ceil((size + 1) / 16) * 16
-        padded_size = ((raw_size + 1 + 15) // 16) * 16
+        aes_key_b64 = base64.b64encode(aes_key_raw).decode()
+        encrypted_data = _encrypt_aes_ecb(raw_data, aes_key_b64)
+        padded_size = len(encrypted_data)
 
         # Step 1: Get upload URL from server (prefer upload_full_url, fallback to upload_param)
         file_key = os.urandom(16).hex()
@@ -1204,10 +1208,7 @@ class WeixinChannel(BaseChannel):
                 f"(need upload_full_url or upload_param): {upload_resp}"
             )
 
-        # Step 2: AES-128-ECB encrypt and POST to CDN
-        aes_key_b64 = base64.b64encode(aes_key_raw).decode()
-        encrypted_data = _encrypt_aes_ecb(raw_data, aes_key_b64)
-
+        # Step 2: POST the ciphertext to the CDN
         if upload_full_url:
             cdn_upload_url = upload_full_url
         else:
@@ -1297,7 +1298,7 @@ def _parse_aes_key(aes_key_b64: str) -> bytes:
     In the second case base64-decoding yields 32 ASCII hex chars which must
     then be parsed as hex to recover the actual 16-byte key.
     """
-    decoded = base64.b64decode(aes_key_b64)
+    decoded = base64.b64decode(aes_key_b64, validate=True)
     if len(decoded) == 16:
         return decoded
     if len(decoded) == 32 and re.fullmatch(rb"[0-9a-fA-F]{32}", decoded):
@@ -1310,11 +1311,7 @@ def _parse_aes_key(aes_key_b64: str) -> bytes:
 
 def _encrypt_aes_ecb(data: bytes, aes_key_b64: str) -> bytes:
     """Encrypt data with AES-128-ECB and PKCS7 padding for CDN upload."""
-    try:
-        key = _parse_aes_key(aes_key_b64)
-    except Exception as e:
-        logger.warning("Failed to parse AES key for encryption, sending raw: {}", e)
-        return data
+    key = _parse_aes_key(aes_key_b64)
 
     # PKCS7 padding
     pad_len = 16 - len(data) % 16
@@ -1334,9 +1331,10 @@ def _encrypt_aes_ecb(data: bytes, aes_key_b64: str) -> bytes:
         cipher_obj = Cipher(algorithms.AES(key), modes.ECB())
         encryptor = cipher_obj.encryptor()
         return encryptor.update(padded) + encryptor.finalize()
-    except ImportError:
-        logger.warning("Cannot encrypt media: install 'pycryptodome' or 'cryptography'")
-        return data
+    except ImportError as exc:
+        raise RuntimeError(
+            "Cannot encrypt media: install 'pycryptodome' or 'cryptography'"
+        ) from exc
 
 
 def _decrypt_aes_ecb(data: bytes, aes_key_b64: str) -> bytes:

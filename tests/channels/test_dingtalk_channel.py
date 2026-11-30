@@ -2,6 +2,7 @@ import asyncio
 import zipfile
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -267,15 +268,12 @@ async def test_download_dingtalk_file(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(channel, "_get_access_token", fake_get_token)
 
-    # Mock HTTP: first POST returns downloadUrl, then GET returns file bytes
+    # Keep the authenticated API exchange separate from the credential-free media GET.
     file_content = b"fake file content"
-    channel._http = _FakeHttp(
-        responses=[
-            _FakeResponse(200, {"downloadUrl": "https://example.com/tmpfile"}),
-            _FakeResponse(200),
-        ]
-    )
-    channel._http._responses[1].content = file_content
+    url = "https://cdn.example.test/tmpfile"
+    channel._http = _FakeHttp([_FakeResponse(200, {"downloadUrl": url})])
+    fetch = AsyncMock(return_value=SimpleNamespace(content=file_content))
+    monkeypatch.setattr(dingtalk_module, "fetch_external_media", fetch)
 
     # Redirect media dir to tmp_path
     monkeypatch.setattr(
@@ -293,7 +291,8 @@ async def test_download_dingtalk_file(tmp_path, monkeypatch) -> None:
     assert channel._http.calls[0]["method"] == "POST"
     assert "messageFiles/download" in channel._http.calls[0]["url"]
     assert channel._http.calls[0]["json"]["downloadCode"] == "code123"
-    assert channel._http.calls[1]["method"] == "GET"
+    assert len(channel._http.calls) == 1
+    fetch.assert_awaited_once_with(url)
 
 
 def test_normalize_upload_payload_zips_html_attachment() -> None:
@@ -323,7 +322,9 @@ async def test_send_media_ref_zips_html_before_upload(tmp_path, monkeypatch) -> 
         MessageBus(),
     )
 
-    html_path = tmp_path / "report.html"
+    channel._workspace = tmp_path
+    (tmp_path / "out").mkdir()
+    html_path = tmp_path / "out" / "report.html"
     html_path.write_text("<html><body>Hello</body></html>", encoding="utf-8")
 
     captured: dict[str, object] = {}
@@ -369,3 +370,74 @@ async def test_send_media_ref_zips_html_before_upload(tmp_path, monkeypatch) -> 
 
     archive = zipfile.ZipFile(BytesIO(captured["data"]))
     assert archive.namelist() == ["report.html"]
+
+
+@pytest.mark.parametrize("message_type", ["picture", "file", "richText"])
+async def test_denied_dingtalk_message_starts_no_work(monkeypatch, message_type):
+    channel = DingTalkChannel(DingTalkConfig(allow_from=["staff"]), MessageBus())
+    handler = NanobotDingTalkHandler(channel)
+    incoming = SimpleNamespace(
+        message_type=message_type,
+        sender_staff_id="guest",
+        sender_id="staff",
+        text=None,
+        extensions={},
+        image_content=SimpleNamespace(download_code="media"),
+        rich_text_content=SimpleNamespace(rich_text_list=[{"downloadCode": "media"}]),
+    )
+    monkeypatch.setattr(
+        dingtalk_module, "ChatbotMessage", SimpleNamespace(from_dict=lambda _: incoming)
+    )
+    monkeypatch.setattr(dingtalk_module, "AckMessage", SimpleNamespace(STATUS_OK="OK"))
+    download = AsyncMock()
+    monkeypatch.setattr(channel, "_download_dingtalk_file", download)
+    await handler.process(SimpleNamespace(data={"content": {"downloadCode": "media"}}))
+    download.assert_not_awaited()
+    assert not channel._background_tasks
+    assert channel.bus.inbound_size == 0
+
+
+async def test_dingtalk_confines_inbound_filename_and_sender(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from hahobot.config.schema import DingTalkInstanceConfig
+
+    channel = DingTalkChannel(DingTalkInstanceConfig(name="office", allow_from=["*"]), MessageBus())
+    monkeypatch.setattr(channel, "_get_access_token", AsyncMock(return_value="token"))
+    exchange = _FakeResponse(200, {"downloadUrl": "https://cdn.example.test/file"})
+    channel._http = _FakeHttp([exchange, exchange, exchange])
+    monkeypatch.setattr(
+        dingtalk_module,
+        "fetch_external_media",
+        AsyncMock(return_value=SimpleNamespace(content=b"report")),
+    )
+    root = tmp_path / "dingtalk"
+    monkeypatch.setattr("hahobot.config.paths.get_media_dir", lambda _: root)
+
+    for sender in ("../reader", "reader"):
+        saved = Path(
+            await channel._download_dingtalk_file("media", "../nested\\report\x00.txt", sender)
+        )
+        assert saved.is_relative_to(root / "office")
+        assert saved.name == "report_.txt"
+        assert saved.read_bytes() == b"report"
+    assert len(list((root / "office").iterdir())) == 2
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "office" / "linked").symlink_to(outside, target_is_directory=True)
+    assert await channel._download_dingtalk_file("media", "report.txt", "linked") is None
+    assert not list(outside.iterdir())
+
+
+async def test_dingtalk_local_media_and_file_uri_respect_delivery_root(tmp_path):
+    channel = DingTalkChannel(DingTalkConfig(), MessageBus())
+    channel._workspace = tmp_path
+    (tmp_path / "out").mkdir()
+    allowed = tmp_path / "out" / "file name.txt"
+    other = tmp_path / "private.txt"
+    allowed.write_bytes(b"allowed")
+    other.write_bytes(b"private")
+    assert (await channel._read_media_bytes(allowed.as_uri()))[0] == b"allowed"
+    for path in (other.as_uri(), str(other)):
+        assert await channel._read_media_bytes(path) == (None, None, None)

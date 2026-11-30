@@ -9,6 +9,7 @@ Each test also verifies that normal message processing is not blocked.
 """
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -41,6 +42,38 @@ class _FakeApi:
 class _FakeClient:
     def __init__(self) -> None:
         self.api = _FakeApi()
+
+
+@pytest.mark.parametrize("is_group", [True, False])
+async def test_sender_acl_precedes_ack_and_attachment_handling(is_group, tmp_path) -> None:
+    channel = QQChannel(
+        QQConfig(allow_from=["allowed"], ack_message="ack", media_dir=str(tmp_path)),
+        MessageBus(),
+    )
+    channel._client = _FakeClient()
+    channel._handle_attachments = AsyncMock(return_value=([], [], []))
+    data = SimpleNamespace(
+        id="msg",
+        group_openid="allowed",
+        content="hello",
+        author=SimpleNamespace(member_openid="other", user_openid="other"),
+        attachments=[{"filename": "note.txt"}],
+    )
+
+    await channel._on_message(data, is_group=is_group)
+
+    assert channel.bus.inbound_size == 0
+    assert not channel._processed_ids
+    assert not channel._chat_type_cache
+    assert channel._client.api.c2c_calls == channel._client.api.group_calls == []
+    channel._handle_attachments.assert_not_awaited()
+
+    data.author.member_openid = data.author.user_openid = "allowed"
+    await channel._on_message(data, is_group=is_group)
+    channel._handle_attachments.assert_awaited_once_with(data.attachments)
+    assert channel.bus.inbound.get_nowait().sender_id == "allowed"
+    calls = channel._client.api.group_calls if is_group else channel._client.api.c2c_calls
+    assert [call["content"] for call in calls] == ["ack"]
 
 
 @pytest.mark.asyncio

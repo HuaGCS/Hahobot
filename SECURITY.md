@@ -76,6 +76,22 @@ chmod 600 ~/.hahobot/config.json
   for PTB Bot and HTTPX request loggers while Telegram is active, because their verbose records can
   otherwise contain the Bot API token in request URLs. Stop/restart joins the complete supervisor
   owner before returning so an old watchdog cannot overlap a replacement run.
+- Telegram, Feishu, Weixin, QQ, WeCom and DingTalk authorize the platform sender before
+  attachment downloads, transcription, reactions, typing or reply-context writes. DingTalk
+  still acknowledges receipt to its stream transport when it discards a message.
+- Built-in channel uploads read local regular files from the active workspace's `out/`.
+  Keep files intended for recipients there. Canonical paths enforce the delivery boundary
+  independently of the file-tool sandbox. The WhatsApp bridge verifies its own delivery roots
+  on every local read. A standalone bridge defaults to `workspace/out` beside `AUTH_DIR`;
+  `BRIDGE_MEDIA_ROOTS` accepts a JSON array of absolute paths configured by its operator.
+  Restart separately managed bridges after upgrading and after changing their delivery roots.
+- DingTalk attachment fetches and Weixin external download URLs use the configured network
+  address policy at each redirect. The direct media fetch uses its own client without channel
+  credentials. DingTalk and WhatsApp confine received files to their media directories.
+- Xiaoyi verifies the WSS peer certificate for DNS names and IP literals. Weixin encrypts
+  media before requesting an upload and fails the attachment if local encryption is unavailable.
+  Weixin account state and Matrix session credentials use atomic replacement with POSIX
+  permissions capped at `0600`.
 - Review access logs regularly for unauthorized access attempts
 
 ### 3. Shell Command Execution

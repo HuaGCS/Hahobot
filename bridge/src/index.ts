@@ -20,6 +20,7 @@ if (!globalThis.crypto) {
 }
 
 import { BridgeServer } from './server.js';
+import { outboundMediaRoots } from './media.js';
 import { homedir } from 'os';
 import { join } from 'path';
 
@@ -35,7 +36,8 @@ if (!TOKEN) {
 console.log('🐈 hahobot WhatsApp Bridge');
 console.log('========================\n');
 
-const server = new BridgeServer(PORT, AUTH_DIR, TOKEN);
+const roots = outboundMediaRoots(AUTH_DIR, process.env.BRIDGE_MEDIA_ROOTS);
+const server = new BridgeServer(PORT, AUTH_DIR, TOKEN, roots);
 
 // Handle graceful shutdown
 process.on('SIGINT', async () => {

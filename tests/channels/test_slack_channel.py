@@ -83,17 +83,22 @@ class _FakeAsyncWebClient:
 
 
 @pytest.mark.asyncio
-async def test_send_uses_thread_for_channel_messages() -> None:
+async def test_send_uses_thread_for_channel_messages(delivery_dir) -> None:
     channel = SlackChannel(SlackConfig(enabled=True), MessageBus())
+    channel._workspace = delivery_dir.parent
+    attachment = delivery_dir / "demo.txt"
+    attachment.write_text("test attachment")
     fake_web = _FakeAsyncWebClient()
     channel._web_client = fake_web
 
+    private = delivery_dir.parent / "draft.txt"
+    private.write_text("private draft")
     await channel.send(
         OutboundMessage(
             channel="slack",
             chat_id="C123",
             content="hello",
-            media=["/tmp/demo.txt"],
+            media=[str(private), str(attachment)],
             metadata={"slack": {"thread_ts": "1700000000.000100", "channel_type": "channel"}},
         )
     )
@@ -101,13 +106,16 @@ async def test_send_uses_thread_for_channel_messages() -> None:
     assert len(fake_web.chat_post_calls) == 1
     assert fake_web.chat_post_calls[0]["text"] == "hello\n"
     assert fake_web.chat_post_calls[0]["thread_ts"] == "1700000000.000100"
-    assert len(fake_web.file_upload_calls) == 1
+    assert [call["file"] for call in fake_web.file_upload_calls] == [str(attachment)]
     assert fake_web.file_upload_calls[0]["thread_ts"] == "1700000000.000100"
 
 
 @pytest.mark.asyncio
-async def test_send_omits_thread_for_dm_messages() -> None:
+async def test_send_omits_thread_for_dm_messages(delivery_dir) -> None:
     channel = SlackChannel(SlackConfig(enabled=True), MessageBus())
+    channel._workspace = delivery_dir.parent
+    attachment = delivery_dir / "demo.txt"
+    attachment.write_text("test attachment")
     fake_web = _FakeAsyncWebClient()
     channel._web_client = fake_web
 
@@ -116,7 +124,7 @@ async def test_send_omits_thread_for_dm_messages() -> None:
             channel="slack",
             chat_id="D123",
             content="hello",
-            media=["/tmp/demo.txt"],
+            media=[str(attachment)],
             metadata={"slack": {"thread_ts": "1700000000.000100", "channel_type": "im"}},
         )
     )
@@ -124,7 +132,7 @@ async def test_send_omits_thread_for_dm_messages() -> None:
     assert len(fake_web.chat_post_calls) == 1
     assert fake_web.chat_post_calls[0]["text"] == "hello\n"
     assert fake_web.chat_post_calls[0]["thread_ts"] is None
-    assert len(fake_web.file_upload_calls) == 1
+    assert [call["file"] for call in fake_web.file_upload_calls] == [str(attachment)]
     assert fake_web.file_upload_calls[0]["thread_ts"] is None
 
 

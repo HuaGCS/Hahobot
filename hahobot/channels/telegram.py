@@ -66,6 +66,7 @@ RESTART_BACKOFF_INITIAL_SECONDS = 5.0
 RESTART_BACKOFF_MAX_SECONDS = 300.0
 APP_RESTART_SEND_WAIT_SECONDS = 2.0
 TEARDOWN_STEP_TIMEOUT_SECONDS = 5.0
+TYPING_MAX_SECONDS = 300.0
 _URL_USERINFO_RE = re.compile(r"\b([a-z][a-z0-9+.-]*://)[^/@\s]+@", re.IGNORECASE)
 _SENSITIVE_LIBRARY_LOG_LEVELS = {
     "telegram.Bot": logging.INFO,
@@ -1034,7 +1035,10 @@ class TelegramChannel(BaseChannel):
                     )
                     continue
 
-                with open(media_path, "rb") as f:
+                local_path = self.resolve_outbound_media(media_path)
+                if local_path is None:
+                    raise ValueError("local attachment unavailable in delivery directory")
+                with local_path.open("rb") as f:
                     await sender(
                         chat_id=chat_id,
                         **{param: f},
@@ -1412,12 +1416,16 @@ class TelegramChannel(BaseChannel):
             return
 
         user = update.effective_user
+        if not self.is_allowed(self._sender_id(user)):
+            return
         language = self._preferred_language(user)
         await update.message.reply_text(text(language, "start_greeting", name=user.first_name))
 
     async def _on_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Handle /help command, bypassing ACL so all users can access it."""
+        """Handle /help for permitted senders."""
         if not update.message or not update.effective_user:
+            return
+        if not self.is_allowed(self._sender_id(update.effective_user)):
             return
         language = self._preferred_language(update.effective_user)
         await update.message.reply_text(
@@ -1612,6 +1620,9 @@ class TelegramChannel(BaseChannel):
             return
         message = update.message
         user = update.effective_user
+        sender_id = self._sender_id(user)
+        if not self.is_allowed(sender_id):
+            return
         self._remember_thread_context(message)
 
         # Strip @bot_username suffix if present
@@ -1623,7 +1634,7 @@ class TelegramChannel(BaseChannel):
         content = self._normalize_telegram_command(content)
 
         await self._handle_message(
-            sender_id=self._sender_id(user),
+            sender_id=sender_id,
             chat_id=str(message.chat_id),
             content=content,
             metadata=self._build_message_metadata(message, user),
@@ -1639,6 +1650,8 @@ class TelegramChannel(BaseChannel):
         user = update.effective_user
         chat_id = message.chat_id
         sender_id = self._sender_id(user)
+        if not self.is_allowed(sender_id):
+            return
         self._remember_thread_context(message)
 
         # Store chat_id for replies
@@ -1695,9 +1708,10 @@ class TelegramChannel(BaseChannel):
 
         # Telegram media groups: buffer briefly, forward as one aggregated turn.
         if media_group_id := getattr(message, "media_group_id", None):
-            key = f"{str_chat_id}:{media_group_id}"
-            if key not in self._media_group_buffers:
-                self._media_group_buffers[key] = {
+            key = f"{str_chat_id}:{sender_id}:{media_group_id}"
+            buf = self._media_group_buffers.get(key)
+            if buf is None:
+                buf = {
                     "sender_id": sender_id,
                     "chat_id": str_chat_id,
                     "contents": [],
@@ -1705,22 +1719,15 @@ class TelegramChannel(BaseChannel):
                     "metadata": metadata,
                     "session_key": session_key,
                 }
-                self._start_typing(str_chat_id)
-                await self._add_reaction(str_chat_id, message.message_id, self.config.react_emoji)
-            buf = self._media_group_buffers[key]
+                self._media_group_buffers[key] = buf
+                self._media_group_tasks[key] = asyncio.create_task(self._flush_media_group(key))
             if content and content != "[empty message]":
                 buf["contents"].append(content)
             buf["media"].extend(media_paths)
-            if key not in self._media_group_tasks:
-                self._media_group_tasks[key] = asyncio.create_task(self._flush_media_group(key))
             return
 
-        # Start typing indicator before processing
-        self._start_typing(str_chat_id)
         await self._add_reaction(str_chat_id, message.message_id, self.config.react_emoji)
-
-        # Forward to the message bus
-        await self._handle_message(
+        accepted = await self._handle_message(
             sender_id=sender_id,
             chat_id=str_chat_id,
             content=content,
@@ -1728,6 +1735,8 @@ class TelegramChannel(BaseChannel):
             metadata=metadata,
             session_key=session_key,
         )
+        if accepted:
+            self._start_typing(str_chat_id)
 
     async def _flush_media_group(self, key: str) -> None:
         """Wait briefly, then forward buffered media-group as one turn."""
@@ -1735,8 +1744,13 @@ class TelegramChannel(BaseChannel):
             await asyncio.sleep(0.6)
             if not (buf := self._media_group_buffers.pop(key, None)):
                 return
+            if not self.is_allowed(buf["sender_id"]):
+                return
+            await self._add_reaction(
+                buf["chat_id"], buf["metadata"]["message_id"], self.config.react_emoji
+            )
             content = "\n".join(buf["contents"]) or "[empty message]"
-            await self._handle_message(
+            accepted = await self._handle_message(
                 sender_id=buf["sender_id"],
                 chat_id=buf["chat_id"],
                 content=content,
@@ -1744,8 +1758,11 @@ class TelegramChannel(BaseChannel):
                 metadata=buf["metadata"],
                 session_key=buf.get("session_key"),
             )
+            if accepted:
+                self._start_typing(buf["chat_id"])
         finally:
-            self._media_group_tasks.pop(key, None)
+            if self._media_group_tasks.get(key) is asyncio.current_task():
+                self._media_group_tasks.pop(key)
 
     def _start_typing(self, chat_id: str) -> None:
         """Start sending 'typing...' indicator for a chat."""
@@ -1789,12 +1806,13 @@ class TelegramChannel(BaseChannel):
             )
 
     async def _typing_loop(self, chat_id: str) -> None:
-        """Repeatedly send 'typing' action until cancelled."""
+        """Refresh typing until a reply arrives or the indicator expires."""
         try:
-            while self._app:
-                await self._app.bot.send_chat_action(chat_id=int(chat_id), action="typing")
-                await asyncio.sleep(4)
-        except asyncio.CancelledError:
+            async with asyncio.timeout(TYPING_MAX_SECONDS):
+                while self._app:
+                    await self._app.bot.send_chat_action(chat_id=int(chat_id), action="typing")
+                    await asyncio.sleep(4)
+        except (asyncio.CancelledError, TimeoutError):
             pass
         except Exception as e:
             logger.debug(
@@ -1802,6 +1820,9 @@ class TelegramChannel(BaseChannel):
                 chat_id,
                 self._safe_startup_error(e),
             )
+        finally:
+            if self._typing_tasks.get(chat_id) is asyncio.current_task():
+                self._typing_tasks.pop(chat_id)
 
     @staticmethod
     def _format_telegram_error(exc: Exception) -> str:
@@ -1896,6 +1917,9 @@ class TelegramChannel(BaseChannel):
             return
         query = update.callback_query
         user = update.effective_user
+        sender_id = self._sender_id(user)
+        if not self.is_allowed(sender_id):
+            return
         chat_id = query.message.chat_id if query.message else None
         if not chat_id:
             logger.warning("Callback query without chat_id")
@@ -1907,9 +1931,8 @@ class TelegramChannel(BaseChannel):
                 await query.message.edit_reply_markup(reply_markup=None)
             except Exception:
                 pass
-        self._start_typing(str(chat_id))
-        await self._handle_message(
-            sender_id=self._sender_id(user),
+        accepted = await self._handle_message(
+            sender_id=sender_id,
             chat_id=str(chat_id),
             content=button_label,
             metadata={
@@ -1921,3 +1944,5 @@ class TelegramChannel(BaseChannel):
                 "is_callback": True,
             },
         )
+        if accepted:
+            self._start_typing(str(chat_id))

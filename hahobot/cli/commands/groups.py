@@ -637,6 +637,8 @@ def channels_login(
 
     channel_cls = all_channels[channel_name]
     channel = channel_cls(channel_cfg, bus=None)
+    if channel_name == "whatsapp":
+        channel._workspace = config.workspace_path
 
     success = asyncio.run(channel.login(force=force))
 

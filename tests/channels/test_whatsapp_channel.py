@@ -2,8 +2,11 @@
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 import types
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -11,15 +14,37 @@ import pytest
 from hahobot.bus.events import OutboundMessage
 from hahobot.channels.whatsapp import (
     WhatsAppChannel,
+    _ensure_bridge_setup,
     _load_or_create_bridge_token,
 )
 
 
-def _make_channel() -> WhatsAppChannel:
+def test_bridge_attachment_storage_and_read_boundaries(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("WhatsApp bridge requires Node.js")
+    here = Path(__file__).parent
+    bridge = here.parents[1] / "bridge"
+    supports_typescript = subprocess.check_output(
+        [node, "-p", "Boolean(process.features.typescript)"], text=True
+    ).strip()
+    if supports_typescript == "true":
+        module = bridge / "src" / "media.ts"
+    else:
+        module = bridge / "dist" / "media.js"
+        if not module.exists():
+            pytest.skip("Build the WhatsApp bridge to test it on this Node.js version")
+    subprocess.run(
+        [node, str(here / "whatsapp_bridge_media.mjs"), str(module), str(tmp_path)], check=True
+    )
+
+
+def _make_channel(workspace=None) -> WhatsAppChannel:
     bus = MagicMock()
     ch = WhatsAppChannel({"enabled": True}, bus)
     ch._ws = AsyncMock()
     ch._connected = True
+    ch._workspace = workspace
     return ch
 
 
@@ -37,13 +62,16 @@ async def test_send_text_only():
 
 
 @pytest.mark.asyncio
-async def test_send_media_dispatches_send_media_command():
-    ch = _make_channel()
+async def test_send_media_dispatches_send_media_command(tmp_path):
+    ch = _make_channel(tmp_path)
+    path = tmp_path / "out" / "photo.jpg"
+    path.parent.mkdir()
+    path.write_bytes(b"allowed")
     msg = OutboundMessage(
         channel="whatsapp",
         chat_id="123@s.whatsapp.net",
         content="check this out",
-        media=["/tmp/photo.jpg"],
+        media=["out/photo.jpg"],
     )
 
     await ch.send(msg)
@@ -56,19 +84,22 @@ async def test_send_media_dispatches_send_media_command():
     assert text_payload["text"] == "check this out"
 
     assert media_payload["type"] == "send_media"
-    assert media_payload["filePath"] == "/tmp/photo.jpg"
+    assert media_payload["filePath"] == str(path)
     assert media_payload["mimetype"] == "image/jpeg"
     assert media_payload["fileName"] == "photo.jpg"
 
 
 @pytest.mark.asyncio
-async def test_send_media_only_no_text():
-    ch = _make_channel()
+async def test_send_media_only_no_text(tmp_path):
+    ch = _make_channel(tmp_path)
+    path = tmp_path / "out" / "doc.pdf"
+    path.parent.mkdir()
+    path.write_bytes(b"allowed")
     msg = OutboundMessage(
         channel="whatsapp",
         chat_id="123@s.whatsapp.net",
         content="",
-        media=["/tmp/doc.pdf"],
+        media=[str(path)],
     )
 
     await ch.send(msg)
@@ -80,13 +111,20 @@ async def test_send_media_only_no_text():
 
 
 @pytest.mark.asyncio
-async def test_send_multiple_media():
-    ch = _make_channel()
+async def test_send_multiple_media(tmp_path):
+    ch = _make_channel(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    for name in ["a.png", "b.mp4"]:
+        (out / name).write_bytes(b"allowed")
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"private")
+    (out / "link.txt").symlink_to(outside)
     msg = OutboundMessage(
         channel="whatsapp",
         chat_id="123@s.whatsapp.net",
         content="",
-        media=["/tmp/a.png", "/tmp/b.mp4"],
+        media=[str(out / "a.png"), str(outside), str(out / "link.txt"), str(out / "b.mp4")],
     )
 
     await ch.send(msg)
@@ -96,6 +134,7 @@ async def test_send_multiple_media():
     p2 = json.loads(ch._ws.send.call_args_list[1][0][0])
     assert p1["mimetype"] == "image/png"
     assert p2["mimetype"] == "video/mp4"
+    assert [p1["filePath"], p2["filePath"]] == [str(out / "a.png"), str(out / "b.mp4")]
 
 
 @pytest.mark.asyncio
@@ -297,6 +336,67 @@ def test_configured_bridge_token_skips_local_token_file(monkeypatch, tmp_path):
     assert not token_path.exists()
 
 
+@pytest.mark.parametrize("stale_marker", [False, True])
+def test_login_retries_incomplete_bridge_media_policy_upgrade(monkeypatch, tmp_path, stale_marker):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    for name in ("index.js", "server.js", "whatsapp.js"):
+        (dist / name).write_text("// old bridge")
+    ready = dist / ".media-policy-v1-ready"
+    if stale_marker:
+        ready.touch()
+    local_note = tmp_path / "local-note"
+    local_note.write_text("keep")
+    monkeypatch.setattr("hahobot.config.paths.get_bridge_install_dir", lambda: tmp_path)
+    monkeypatch.setattr("hahobot.channels.whatsapp.shutil.which", lambda _: "/test/npm")
+    builds = 0
+
+    def fake_run(cmd, **kwargs):
+        nonlocal builds
+        if cmd[1:] == ["run", "build"]:
+            builds += 1
+            (dist / "media.js").write_text("// compiler output")
+            if builds == 1:
+                raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr("hahobot.channels.whatsapp.subprocess.run", fake_run)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        _ensure_bridge_setup()
+    assert not ready.exists()
+    assert (dist / "media.js").is_file()
+    assert _ensure_bridge_setup() == tmp_path
+    assert ready.is_file()
+    assert _ensure_bridge_setup() == tmp_path
+    assert builds == 2
+    assert (tmp_path / "src" / "media.ts").is_file()
+    assert local_note.read_text() == "keep"
+
+
+def test_cli_login_uses_configured_delivery_workspace(monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+
+    from hahobot.cli.commands import app
+    from hahobot.config.schema import Config
+
+    config = Config()
+    config.agents.defaults.workspace = str(tmp_path)
+    seen = []
+
+    async def fake_login(channel, force=False):
+        seen.extend(channel.outbound_media_roots)
+        return True
+
+    monkeypatch.setattr("hahobot.config.loader.load_config", lambda _: config)
+    monkeypatch.setattr(
+        "hahobot.channels.registry.discover_all", lambda: {"whatsapp": WhatsAppChannel}
+    )
+    monkeypatch.setattr(WhatsAppChannel, "login", fake_login)
+    result = CliRunner().invoke(app, ["channels", "login", "whatsapp"])
+    assert result.exit_code == 0, result.exception
+    assert seen == [tmp_path / "out"]
+
+
 @pytest.mark.asyncio
 async def test_login_exports_effective_bridge_token(monkeypatch, tmp_path):
     token_path = tmp_path / "whatsapp-auth" / "bridge-token"
@@ -314,6 +414,7 @@ async def test_login_exports_effective_bridge_token(monkeypatch, tmp_path):
 
     monkeypatch.setattr("hahobot.channels.whatsapp.subprocess.run", fake_run)
     ch = WhatsAppChannel({"enabled": True}, MagicMock())
+    ch._workspace = tmp_path / "custom-workspace"
 
     assert await ch.login() is True
     assert len(calls) == 1
@@ -322,6 +423,7 @@ async def test_login_exports_effective_bridge_token(monkeypatch, tmp_path):
     assert kwargs["cwd"] == bridge_dir
     assert kwargs["env"]["AUTH_DIR"] == str(token_path.parent)
     assert kwargs["env"]["BRIDGE_TOKEN"] == token_path.read_text(encoding="utf-8")
+    assert json.loads(kwargs["env"]["BRIDGE_MEDIA_ROOTS"]) == [str(ch._workspace / "out")]
 
 
 @pytest.mark.asyncio

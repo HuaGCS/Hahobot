@@ -128,6 +128,8 @@ async def resolve_url_target(
         resolved = tuple(dict.fromkeys(str(_normalize_addr(addr)) for addr in addrs))
         return True, "", resolved
 
+    if not addrs:
+        return False, f"No usable address for hostname: {hostname}", ()
     for addr in addrs:
         if _is_private(addr):
             return False, f"Blocked: {hostname} resolves to private/internal address {addr}", ()
@@ -164,7 +166,9 @@ def pin_resolved_url_dns(url: str, resolved_ips: tuple[str, ...]):
     original_getaddrinfo = socket.getaddrinfo
 
     def _getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):  # noqa: A002
-        if str(host).rstrip(".").lower() != pinned_host:
+        # AnyIO passes IDNA-encoded bytes to the asyncio socket resolver.
+        lookup = host.decode("ascii") if isinstance(host, bytes) and host.isascii() else host
+        if not isinstance(lookup, str) or lookup.rstrip(".").lower() != pinned_host:
             return original_getaddrinfo(host, port, family, type, proto, flags)
         infos = []
         for ip in resolved_ips:

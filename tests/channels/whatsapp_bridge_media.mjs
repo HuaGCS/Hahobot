@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import { mkdir, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const [modulePath, temp] = process.argv.slice(2);
+const { outboundMediaRoots, readOutboundMedia, writeInboundMedia } = await import(pathToFileURL(modulePath));
+const auth = join(temp, 'whatsapp-auth');
+const mediaDir = join(temp, 'media');
+const data = Buffer.from('ordinary attachment');
+const inbound = await writeInboundMedia(auth, data, 'application/pdf', '../nested\\project\t报告.pdf');
+assert.equal(dirname(inbound), mediaDir);
+assert.ok(basename(inbound).endsWith('_project_报告.pdf'));
+assert.deepEqual(await readFile(inbound), data);
+const png = await writeInboundMedia(auth, data, 'image/png; charset=UTF-8');
+assert.ok(png.endsWith('.png'));
+const unknown = await writeInboundMedia(auth, data, 'application/x/../entry');
+assert.ok(unknown.endsWith('.bin'));
+assert.equal(dirname(unknown), mediaDir);
+
+const roots = outboundMediaRoots(auth);
+const out = join(temp, 'workspace', 'out');
+assert.deepEqual(roots, [out]);
+assert.deepEqual(outboundMediaRoots(auth, JSON.stringify([out])), [out]);
+assert.throws(() => outboundMediaRoots(auth, '["relative"]'));
+assert.throws(() => outboundMediaRoots(auth, '{}'));
+await mkdir(out, { recursive: true });
+const local = join(out, 'report.pdf');
+await writeFile(local, data);
+assert.deepEqual(await readOutboundMedia(local, roots), data);
+await assert.rejects(readOutboundMedia(inbound, roots), /outside delivery roots/);
+await assert.rejects(readOutboundMedia(join(out, '..', 'draft.txt'), roots), /outside delivery roots/);
+if (process.platform !== 'win32') {
+  const workspaceAlias = join(temp, 'workspace-alias');
+  await symlink(dirname(out), workspaceAlias);
+  const aliasRoot = join(workspaceAlias, 'out');
+  assert.deepEqual(await readOutboundMedia(join(aliasRoot, 'report.pdf'), [aliasRoot]), data);
+  assert.deepEqual(await readOutboundMedia(local, [aliasRoot]), data);
+  const link = join(out, 'link.pdf');
+  await symlink(inbound, link);
+  await assert.rejects(readOutboundMedia(link, roots), /outside delivery roots/);
+  const alias = join(temp, 'linked-root');
+  await symlink(mediaDir, alias);
+  await assert.rejects(readOutboundMedia(join(alias, basename(inbound)), [alias]), /outside delivery roots/);
+  const anotherInstance = join(temp, 'another-instance');
+  await mkdir(anotherInstance);
+  await symlink(mediaDir, join(anotherInstance, 'media'));
+  const before = await readdir(mediaDir);
+  await assert.rejects(writeInboundMedia(join(anotherInstance, 'auth'), data, 'image/png'), /Invalid inbound media directory/);
+  assert.deepEqual(await readdir(mediaDir), before);
+}

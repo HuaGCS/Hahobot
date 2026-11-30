@@ -224,6 +224,97 @@ def _make_telegram_update(
     return SimpleNamespace(message=message, effective_user=user)
 
 
+async def test_denied_sender_has_no_media_command_or_callback_side_effects() -> None:
+    channel = TelegramChannel(TelegramConfig(allow_from=["bob"]), MessageBus())
+    app = _set_ready_app(channel)
+    app.bot.get_file = AsyncMock()
+    channel.transcribe_audio = AsyncMock()
+    channel._add_reaction = AsyncMock()
+    update = _make_telegram_update(chat_type="private", text="/help")
+    update.message.voice = SimpleNamespace(file_id="sample")
+    update.message.message_thread_id = 7
+    update.message.reply_text = AsyncMock()
+    update.message.edit_reply_markup = AsyncMock()
+    update.callback_query = SimpleNamespace(
+        message=update.message, data="yes", id="one", answer=AsyncMock()
+    )
+    for handler in (
+        channel._on_message,
+        channel._on_start,
+        channel._on_help,
+        channel._forward_command,
+        channel._on_callback_query,
+    ):
+        await handler(update, None)
+
+    app.bot.get_file.assert_not_awaited()
+    channel.transcribe_audio.assert_not_awaited()
+    channel._add_reaction.assert_not_awaited()
+    update.message.reply_text.assert_not_awaited()
+    update.message.edit_reply_markup.assert_not_awaited()
+    update.callback_query.answer.assert_not_awaited()
+    assert channel.bus.inbound_size == 0
+    assert not channel._message_threads and not channel._chat_ids and not channel._typing_tasks
+
+
+async def test_typing_starts_after_successful_dispatch_and_expires_without_reply(monkeypatch):
+    channel = TelegramChannel(TelegramConfig(allow_from=["alice"]), MessageBus())
+    app = _set_ready_app(channel)
+    app.bot.send_chat_action = AsyncMock()
+    update = _make_telegram_update(chat_type="private", text="hello")
+    publish = channel.bus.publish_inbound
+    channel.bus.publish_inbound = AsyncMock(side_effect=RuntimeError("queue failed"))
+    with pytest.raises(RuntimeError, match="queue failed"):
+        await channel._on_message(update, None)
+    assert not channel._typing_tasks
+
+    channel.bus.publish_inbound = publish
+    monkeypatch.setattr("hahobot.channels.telegram.TYPING_MAX_SECONDS", 0)
+    await channel._on_message(update, None)
+    assert channel.bus.inbound.get_nowait().sender_id == "12345|alice"
+    await asyncio.wait_for(channel._typing_tasks[str(update.message.chat_id)], timeout=1)
+    app.bot.send_chat_action.assert_awaited_once()
+    assert not channel._typing_tasks
+
+
+async def test_buffered_album_rechecks_acl_before_forwarding_or_typing() -> None:
+    channel = TelegramChannel(TelegramConfig(allow_from=["alice"]), MessageBus())
+    _set_ready_app(channel)
+    channel._add_reaction = AsyncMock()
+    update = _make_telegram_update(chat_type="private", caption="album")
+    update.message.media_group_id = "album"
+    await channel._on_message(update, None)
+    channel.config.allow_from = ["bob"]
+    await asyncio.gather(*channel._media_group_tasks.values())
+    channel._add_reaction.assert_not_awaited()
+    assert channel.bus.inbound_size == 0
+    assert not channel._media_group_tasks and not channel._media_group_buffers
+    assert not channel._typing_tasks
+
+
+async def test_send_only_uploads_permitted_local_file_and_preserves_caption(tmp_path) -> None:
+    channel = TelegramChannel(TelegramConfig(allow_from=["alice"]), MessageBus())
+    app = _set_ready_app(channel)
+    channel._workspace = tmp_path
+    (tmp_path / "out").mkdir()
+    inside = tmp_path / "out" / "note.txt"
+    inside.write_text("note")
+    outside = tmp_path / "draft.txt"
+    outside.write_text("draft")
+
+    await channel.send(
+        OutboundMessage(
+            channel="telegram", chat_id="123", content="hello", media=[str(outside), str(inside)]
+        )
+    )
+
+    assert [part["document"].name for part in app.bot.sent_media] == [str(inside)]
+    assert [part["text"] for part in app.bot.sent_messages] == [
+        "[Failed to send: draft.txt]",
+        "hello",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_start_creates_separate_pools_with_proxy(monkeypatch) -> None:
     _FakeHTTPXRequest.clear()

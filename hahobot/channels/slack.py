@@ -98,10 +98,14 @@ class SlackChannel(BaseChannel):
                 )
 
             for media_path in msg.media or []:
+                path = self.resolve_outbound_media(media_path)
+                if path is None:
+                    logger.warning("Slack attachment unavailable for delivery, skipping")
+                    continue
                 try:
                     await self._web_client.files_upload_v2(
                         channel=msg.chat_id,
-                        file=media_path,
+                        file=str(path),
                         thread_ts=thread_ts_param,
                     )
                 except Exception as e:

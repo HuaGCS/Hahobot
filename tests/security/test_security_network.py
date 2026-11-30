@@ -38,6 +38,12 @@ def _patch_resolve_raises(exc: Exception):
     return patch("hahobot.security.network._resolve_hostname", AsyncMock(side_effect=exc))
 
 
+async def test_empty_resolution_does_not_authorize_a_request():
+    with _patch_resolve("media.example.test", []):
+        ok, _ = await validate_url_target("https://media.example.test/file")
+    assert not ok
+
+
 # ---------------------------------------------------------------------------
 # validate_url_target — scheme / domain basics
 # ---------------------------------------------------------------------------
@@ -217,7 +223,8 @@ async def test_whitelist_invalid_cidr_ignored():
 
 
 @pytest.mark.asyncio
-async def test_pinned_dns_transport_uses_validated_addresses_during_request():
+@pytest.mark.parametrize("encoded_host", [False, True])
+async def test_pinned_dns_transport_uses_validated_addresses_during_request(encoded_host):
     """A direct HTTP fetch must not re-resolve the host to an internal address."""
     request_host = "example.com"
 
@@ -235,7 +242,8 @@ async def test_pinned_dns_transport_uses_validated_addresses_during_request():
             self.seen: list[str] = []
 
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            infos = socket.getaddrinfo(request.url.host, request.url.port)
+            host = request.url.host.encode("ascii") if encoded_host else request.url.host
+            infos = socket.getaddrinfo(host, request.url.port)
             self.seen = [info[4][0] for info in infos]
             return httpx.Response(200, request=request, content=b"ok")
 

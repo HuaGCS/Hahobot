@@ -145,6 +145,11 @@ class WecomChannel(BaseChannel):
         """Handle mixed content message."""
         await self._process_message(frame, "mixed")
 
+    @staticmethod
+    def _sender_id(body: dict) -> str | None:
+        sender = body.get("from")
+        return sender.get("userid") if isinstance(sender, dict) else None
+
     async def _on_enter_chat(self, frame: Any) -> None:
         """Handle enter_chat event (user opens chat with bot)."""
         try:
@@ -156,7 +161,12 @@ class WecomChannel(BaseChannel):
             else:
                 body = {}
 
-            chat_id = body.get("chatid", "") if isinstance(body, dict) else ""
+            if not isinstance(body, dict):
+                return
+            sender_id = self._sender_id(body)
+            if not sender_id or not self.is_allowed(sender_id):
+                return
+            chat_id = body.get("chatid", "")
 
             if chat_id and self.config.welcome_message:
                 await self._client.reply_welcome(
@@ -184,6 +194,9 @@ class WecomChannel(BaseChannel):
             if not isinstance(body, dict):
                 logger.warning("Invalid body type: {}", type(body))
                 return
+            sender_id = self._sender_id(body)
+            if not sender_id or not self.is_allowed(sender_id):
+                return
 
             # Extract message info
             msg_id = body.get("msgid", "")
@@ -198,12 +211,6 @@ class WecomChannel(BaseChannel):
             # Trim cache
             while len(self._processed_message_ids) > 1000:
                 self._processed_message_ids.popitem(last=False)
-
-            # Extract sender info from "from" field (SDK format)
-            from_info = body.get("from", {})
-            sender_id = (
-                from_info.get("userid", "unknown") if isinstance(from_info, dict) else "unknown"
-            )
 
             # For single chat, chatid is the sender's userid
             # For group chat, chatid is provided in body
