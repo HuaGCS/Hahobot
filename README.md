@@ -485,6 +485,15 @@ pressure; it does not invent a second memory pipeline.
 - `/update bridge`: rebuild only the local WhatsApp bridge from the current repo and restart
 
 The default `/update` flow still refuses dirty working trees and branches without upstream tracking.
+Gateway chat commands `/restart` and successful updates use the same shutdown and process
+replacement as the Admin restart button. The first accepted restart supplies the origin for
+the completion notice. A chat restart gives the outbound workers up to five seconds to finish
+queued deliveries before shutting down. Saved WebUI chats can recover their completion notice
+in the same workspace after a reconnect.
+The interactive CLI restarts its own process after restoring the terminal. In the Python SDK,
+standalone HTTP/A2A server and one-shot CLI, use the host to restart or apply an update;
+`/update check` remains available.
+
 After `/restart` or a successful `/update`, the new process waits for the originating channel to
 reconnect before sending the completion notice, and retries transient delivery failures during the
 startup window instead of silently dropping the confirmation.
@@ -807,6 +816,13 @@ before sending downloaded voice notes to the configured transcription provider.
 Xiaoyi WSS endpoints need a trusted certificate valid for the configured hostname or IP address.
 Weixin media uploads require `pycryptodome` or `cryptography`.
 
+The gateway admits up to 1,000 ordinary waiting messages by default, including messages already
+dequeued that are waiting for a session lock or an execution slot. An exact `/stop` has its own
+admission slot and cancels earlier work for that conversation. When the ordinary quota is full,
+interactive channels decline the new message and try to send a busy notice so the sender can
+retry. If outbound capacity is also full, feedback is best effort. Committed email batches and
+internal bus publishers wait for capacity.
+
 Outbound publishers wait for capacity on their own channel instance. Each instance delivers in
 FIFO order and coalesces adjacent matching text deltas while its transport is busy. Telegram,
 Discord, Feishu and Matrix keep up to 256 unfinished stream buffers per instance and expire them
@@ -1006,6 +1022,10 @@ This API is intentionally narrow:
 - default session `api:default`. An optional `session_id` selects a separate session. Use 1–128 ASCII
   letters, digits, underscores, hyphens or dots, with a character other than a dot first
 - each request executes one agent turn. Empty replies use fallback text, and usage comes from that turn
+- standalone `hahobot serve` returns replies over HTTP or A2A. Tool progress does not require
+  a channel queue consumer. Proactive sends through `message` require a receiver. For embedded
+  Python apps, use `Hahobot.from_config(on_outbound=...)` for outbound messages and
+  `bot.run(..., on_progress=...)` for per-call progress. See the [Python SDK guide](docs/PYTHON_SDK.md)
 - exactly one `user` message per request
 - accepts either `application/json` or `multipart/form-data`
 - content arrays may include inline base64/data-URL file blocks, and multipart uploads are also accepted

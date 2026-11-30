@@ -15,11 +15,11 @@ import hmac
 import json
 import ssl
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from hahobot.bus.events import OutboundMessage
+from hahobot.bus.events import InboundMessage, OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.channels.registry import discover_all
 from hahobot.channels.xiaoyi import (
@@ -196,6 +196,30 @@ async def test_heartbeat_inbound_is_dropped() -> None:
     await channel._handle_raw_message(json.dumps({"msgType": "heartbeat"}))
 
     bus.publish_inbound.assert_not_called()
+
+
+async def test_busy_notice_does_not_replace_an_accepted_xiaoyi_task(monkeypatch):
+    bus = MessageBus(inbound_maxsize=1)
+    channel = XiaoyiChannel(XiaoyiConfig(allow_from=["*"]), bus)
+    channel._session_task_map["sess-1"] = "accepted"
+    started, stopped = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(channel, "_start_session_heartbeat", started)
+    monkeypatch.setattr(channel, "_stop_session_heartbeat", stopped)
+    ws = _attach_fake_ws(channel)
+    await bus.publish_inbound(InboundMessage("xiaoyi", "xiaoyi", "sess-1", "first"))
+    await channel._handle_message_stream(
+        {
+            "sessionId": "sess-1",
+            "params": {"id": "refused", "message": {"parts": [{"kind": "text", "text": "next"}]}},
+        }
+    )
+    notice = await bus.consume_outbound()
+    assert channel._session_task_map["sess-1"] == "accepted"
+    assert notice.metadata["xiaoyi_task_id"] == "refused"
+    await channel.send(notice)
+    started.assert_not_awaited()
+    stopped.assert_not_awaited()
+    assert ws.sent
 
 
 @pytest.mark.asyncio

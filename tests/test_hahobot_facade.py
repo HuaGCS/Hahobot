@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from hahobot.bus.queue import MessageBus
 from hahobot.hahobot import Hahobot, RunResult
+from hahobot.providers.base import LLMResponse, ToolCallRequest
 
 
 def _write_config(tmp_path: Path, overrides: dict | None = None) -> Path:
@@ -216,8 +220,6 @@ def test_sdk_missing_credential_names_its_target(tmp_path):
 
 
 async def test_run_returns_only_this_turn_and_actual_tool_messages(tmp_path):
-    from hahobot.providers.base import LLMResponse, ToolCallRequest
-
     (tmp_path / "note.txt").write_text("read from disk")
     async with Hahobot.from_config(_write_config(tmp_path), workspace=tmp_path) as bot:
         bot._loop.provider.chat_with_retry = AsyncMock(
@@ -248,8 +250,6 @@ async def test_run_returns_only_this_turn_and_actual_tool_messages(tmp_path):
 
 
 async def test_message_tool_delivery_keeps_sdk_turn_details(tmp_path):
-    from hahobot.providers.base import LLMResponse, ToolCallRequest
-
     async with Hahobot.from_config(_write_config(tmp_path), workspace=tmp_path) as bot:
         sent = AsyncMock()
         bot._loop.tools.get("message").set_send_callback(sent)
@@ -269,3 +269,128 @@ async def test_message_tool_delivery_keeps_sdk_turn_details(tmp_path):
     assert result.content == ""
     assert result.tools_used == ["message"]
     assert [m["role"] for m in result.messages] == ["user", "assistant", "tool", "assistant"]
+
+
+@pytest.mark.parametrize("wants_tool_flag", [True, False])
+async def test_sdk_progress_belongs_to_the_subscribed_call(tmp_path, monkeypatch, wants_tool_flag):
+    monkeypatch.setattr("hahobot.hahobot.MessageBus", partial(MessageBus, outbound_maxsize=1))
+    config = _write_config(tmp_path, {"channels": {"sendProgress": False, "sendToolHints": False}})
+    events = []
+    if wants_tool_flag:
+
+        async def observe(text, *, tool_hint=False):
+            events.append((text, tool_hint))
+    else:
+
+        async def observe(text):
+            events.append((text, None))
+
+    def read_tool(turn):
+        return LLMResponse(
+            content=f"Reading {turn}",
+            tool_calls=[ToolCallRequest(f"read-{turn}", "read_file", {"path": "note.txt"})],
+        )
+
+    (tmp_path / "note.txt").write_text("from disk", encoding="utf-8")
+    async with Hahobot.from_config(config, workspace=tmp_path) as bot:
+        bot._loop.provider.chat_with_retry = AsyncMock(
+            side_effect=[
+                read_tool("first"),
+                LLMResponse(content="First reply"),
+                read_tool("second"),
+                LLMResponse(content="Second reply"),
+                read_tool("third"),
+                LLMResponse(content="Third reply"),
+            ]
+        )
+        # The SDK owns no queue consumer. Even two messages would fill this outbox.
+        async with asyncio.timeout(5):
+            first = await bot.run("read one")
+            second = await bot.run("read two", session_key="sdk:other", on_progress=observe)
+            third = await bot.run("read three")
+        assert bot._loop.bus.outbound_size == 0
+    assert [first.content, second.content, third.content] == [
+        "First reply",
+        "Second reply",
+        "Third reply",
+    ]
+    assert first.tools_used == second.tools_used == third.tools_used == ["read_file"]
+    assert "from disk" in second.messages[2]["content"]
+    assert events == [
+        ("Reading second", False if wants_tool_flag else None),
+        ("read note.txt", True if wants_tool_flag else None),
+    ]
+
+
+@pytest.mark.parametrize("target", [{}, {"channel": "webui", "chat_id": "other"}])
+async def test_sdk_without_delivery_reports_message_tool_error_and_returns_reply(tmp_path, target):
+    async with Hahobot.from_config(_write_config(tmp_path), workspace=tmp_path) as bot:
+        bot._loop.provider.chat_with_retry = AsyncMock(
+            side_effect=[
+                LLMResponse(
+                    content=None,
+                    tool_calls=[
+                        ToolCallRequest("notify", "message", {"content": "notice", **target})
+                    ],
+                ),
+                LLMResponse(content="Direct reply"),
+            ]
+        )
+        result = await bot.run("Send the notice")
+        assert bot._loop.bus.outbound_size == 0
+        assert bot._loop.sessions.file_revision("webui:other") is None
+    assert result.content == "Direct reply"
+    assert result.tools_used == ["message"]
+    tool_message = next(m for m in result.messages if m["role"] == "tool")
+    assert "Message sending not configured" in tool_message["content"]
+
+
+@pytest.mark.parametrize("fails", [True, False])
+@pytest.mark.parametrize("cross_chat", [True, False])
+async def test_sdk_explicit_delivery_receives_messages_without_progress(
+    tmp_path, fails, cross_chat
+):
+    sent = AsyncMock(side_effect=RuntimeError("receiver failed") if fails else None)
+    progress = AsyncMock()
+    target = {"channel": "webui", "chat_id": "other"} if cross_chat else {}
+    async with Hahobot.from_config(
+        _write_config(tmp_path), workspace=tmp_path, on_outbound=sent
+    ) as bot:
+        bot._loop.provider.chat_with_retry = AsyncMock(
+            side_effect=[
+                LLMResponse(
+                    content=None,
+                    tool_calls=[
+                        ToolCallRequest("notify", "message", {"content": "notice", **target})
+                    ],
+                ),
+                LLMResponse(content="Direct reply"),
+            ]
+        )
+        result = await bot.run("Send the notice", on_progress=progress)
+        assert bot._loop.bus.outbound_size == 0
+        sent.assert_awaited_once()
+        outbound = sent.await_args.args[0]
+        assert outbound.content == "notice"
+        assert not outbound.metadata.get("_progress")
+        if cross_chat:
+            assert (outbound.channel, outbound.chat_id) == ("webui", "other")
+            assert (bot._loop.sessions.file_revision("webui:other") is None) == fails
+        progress.assert_awaited_once()
+    assert result.content == ("Direct reply" if fails or cross_chat else "")
+    tool_message = next(m for m in result.messages if m["role"] == "tool")
+    assert ("receiver failed" if fails else "Message sent to") in tool_message["content"]
+
+
+@pytest.mark.parametrize("has_receiver", [False, True])
+async def test_sdk_stop_acknowledges_only_to_its_caller(tmp_path, has_receiver):
+    sent = AsyncMock()
+    async with Hahobot.from_config(
+        _write_config(tmp_path), workspace=tmp_path, on_outbound=sent if has_receiver else None
+    ) as bot:
+        result = await bot.run("/stop")
+        assert bot._loop.bus.outbound_size == 0
+    assert result.content == "No active task to stop."
+    assert result.messages[-1] == {"role": "assistant", "content": result.content}
+    assert result.tools_used == []
+    sent.assert_not_awaited()

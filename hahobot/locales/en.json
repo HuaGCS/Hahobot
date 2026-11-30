@@ -1,5 +1,6 @@
 {
     "texts": {
+        "channel_inbound_busy": "The bot's incoming queue is full. Please resend your message later, or use /stop to cancel work in this conversation.",
         "response_content_filtered": "The model provider stopped this response due to content filtering.",
         "current_marker": "current",
         "memory_archive_reset_failed": "The transcript could not be archived. This conversation is still open. Please retry.",
@@ -164,6 +165,8 @@
         "stopped_tasks": "Stopped {count} task(s).",
         "no_active_task": "No active task to stop.",
         "restarting": "Restarting...",
+        "restart_requires_host": "Restart this process from its host. Chat restarts are available in the gateway and interactive CLI.",
+        "update_requires_host": "Use the gateway or interactive CLI to apply an update. Use /update check here to inspect readiness.",
         "update_usage": "Usage:\n/update\n/update check\n/update force\n/update bridge",
         "update_unknown_subcommand": "Unknown /update subcommand: {name}\n\n{usage}",
         "updating_started": "Starting update: syncing the Git checkout, dependencies, and enabled components. The process will restart automatically if everything succeeds.",

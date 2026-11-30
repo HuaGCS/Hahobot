@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -78,7 +79,7 @@ def serve(
     port = port if port is not None else api_cfg.port
     timeout = timeout if timeout is not None else api_cfg.timeout
     runtime.sync_workspace_templates(runtime_config.workspace_path)
-    bus = MessageBus()
+    bus = MessageBus(outbound_enabled=False)
     provider = runtime._make_provider(runtime_config)
     session_manager = SessionManager(runtime_config.workspace_path)
     agent_loop = build_agent_loop(
@@ -144,6 +145,7 @@ def gateway(
 ):
     """Start the hahobot gateway."""
     from hahobot.bootstrap import build_agent_loop
+    from hahobot.bus.events import InboundMessage
     from hahobot.bus.queue import MessageBus
     from hahobot.channels.manager import ChannelManager
     from hahobot.config.loader import get_config_path
@@ -154,6 +156,7 @@ def gateway(
     from hahobot.heartbeat.service import HeartbeatService
     from hahobot.session.manager import SessionManager
     from hahobot.star_office import StarOfficeHook, StarOfficePushSettings, StarOfficeStatusTracker
+    from hahobot.utils.restart import set_restart_notice_to_env
 
     if verbose:
         import logging
@@ -271,7 +274,11 @@ def gateway(
 
         webui_broadcaster = WebUIBroadcaster()
         channels.channels["webui"] = WebUIChannel(
-            webui_broadcaster, bus, config.workspace_path, session_manager
+            webui_broadcaster,
+            bus,
+            config.workspace_path,
+            session_manager,
+            record_restart=agent._record_proactive_delivery,
         )
 
     active_config = config
@@ -316,11 +323,18 @@ def gateway(
         await agent.reload_runtime_config(force=True)
 
     restart_requested = asyncio.Event()
+    restart_origin: tuple[str, str, float, str] | None = None
 
-    async def _restart_runtime_process() -> None:
-        # The HTTP handler returns immediately. AppRunner.cleanup() drains the
-        # response and the gateway owner closes its resources before exec.
+    async def _restart_runtime_process(msg: InboundMessage | None = None) -> None:
+        nonlocal restart_origin
+        if restart_requested.is_set():
+            return
+        if msg is not None:
+            workspace = str(agent.workspace.resolve()) if msg.channel == "webui" else ""
+            restart_origin = (msg.channel, msg.chat_id, time.time(), workspace)
         restart_requested.set()
+
+    agent.restart_handler = _restart_runtime_process
 
     def _pick_heartbeat_target() -> tuple[str, str]:
         """Pick a routable channel/chat target for heartbeat-triggered messages."""
@@ -470,6 +484,10 @@ def gateway(
                 if workers.done():
                     await workers
             finally:
+                if restart_origin is not None:
+                    # Commands have already attempted to enqueue the acknowledgement.
+                    # Keep channel workers alive for a bounded delivery window.
+                    await _close_gateway_step("outbound restart acknowledgement", bus.outbound.join)
                 restart.cancel()
                 watcher.cancel()
                 agent_task.cancel()
@@ -487,6 +505,19 @@ def gateway(
         finally:
             # asyncio.run's final cancellation sweep can itself wait indefinitely.
             if restart_requested.is_set():
+                if restart_origin is not None:
+                    channel, chat_id, started_at, workspace = restart_origin
+                    try:
+                        set_restart_notice_to_env(
+                            channel=channel,
+                            chat_id=chat_id,
+                            started_at=started_at,
+                            workspace=workspace,
+                        )
+                    except (OSError, TypeError, ValueError) as exc:
+                        logger.warning(
+                            "Could not save the restart notification: {}", type(exc).__name__
+                        )
                 os.execv(sys.executable, [sys.executable, "-m", "hahobot", *sys.argv[1:]])
 
     try:

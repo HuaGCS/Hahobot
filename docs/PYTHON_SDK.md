@@ -20,7 +20,7 @@ asyncio.run(main())
 
 ## API
 
-### `Hahobot.from_config(config_path?, *, workspace?)`
+### `Hahobot.from_config(config_path?, *, workspace?, on_outbound?)`
 
 Create a `Hahobot` from a config file.
 
@@ -28,10 +28,11 @@ Create a `Hahobot` from a config file.
 |-------|------|---------|-------------|
 | `config_path` | `str \| Path \| None` | `None` | Path to `config.json`. Defaults to `~/.hahobot/config.json`. |
 | `workspace` | `str \| Path \| None` | `None` | Override workspace directory from config. |
+| `on_outbound` | async callable | `None` | Receive an `OutboundMessage` from the `message` tool or a background command. Return after accepting it, or raise if delivery fails. |
 
 Raises `FileNotFoundError` if an explicit path doesn't exist.
 
-### `await bot.run(message, *, session_key?, hooks?)`
+### `await bot.run(message, *, session_key?, hooks?, on_progress?)`
 
 Run the agent once. Returns a `RunResult`.
 
@@ -40,12 +41,33 @@ Run the agent once. Returns a `RunResult`.
 | `message` | `str` | *(required)* | The user message to process. |
 | `session_key` | `str` | `"sdk:default"` | Session identifier for conversation isolation. Different keys get independent history. |
 | `hooks` | `list[AgentHook] \| None` | `None` | Lifecycle hooks for this run only. |
+| `on_progress` | async callable | `None` | Receive progress text for this call. Accept the optional keyword `tool_hint=False` to distinguish tool activity. |
 
 ```python
 # Isolated sessions — each user gets independent conversation history
 await bot.run("hi", session_key="user-alice")
 await bot.run("hi", session_key="user-bob")
 ```
+
+The embedding application owns process restarts and updates. A chat `/restart` or mutating
+`/update` returns guidance to the caller. `/update check` is available for inspection.
+
+By default the SDK returns the final reply directly. It skips unobserved progress, and
+the `message` tool reports that sending is unconfigured. To display progress for one run:
+
+```python
+async def show_progress(text: str, *, tool_hint: bool = False) -> None:
+    print("Tool" if tool_hint else "Progress", text, flush=True)
+
+
+async with Hahobot.from_config() as bot:
+    result = await bot.run("List the files in this workspace", on_progress=show_progress)
+    print(result.content)
+```
+
+With an `on_outbound` receiver, a successful `message` call to the current chat delivers
+the reply through that receiver once. In that case `RunResult.content` is empty and
+`RunResult.messages` retains the turn. A failed send leaves the direct reply available.
 
 ### `RunResult`
 

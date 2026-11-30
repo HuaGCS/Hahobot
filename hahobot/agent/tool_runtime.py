@@ -39,7 +39,7 @@ class ToolRuntimeManager:
         loop: AgentLoop,
         tools: ToolRegistry,
         workspace: Path,
-        send_callback: Callable[[OutboundMessage], Awaitable[None]],
+        send_callback: Callable[[OutboundMessage], Awaitable[None]] | None,
         subagents: Any,
         exec_config: ExecToolConfig,
         image_gen_config: ImageGenConfig,

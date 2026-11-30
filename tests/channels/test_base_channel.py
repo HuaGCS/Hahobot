@@ -1,6 +1,8 @@
+import asyncio
 from types import SimpleNamespace
 
-from hahobot.bus.events import OutboundMessage
+from hahobot.agent.i18n import text
+from hahobot.bus.events import InboundMessage, OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import BaseChannel
 
@@ -27,6 +29,58 @@ def test_is_allowed_requires_exact_match() -> None:
 
 def test_default_config_returns_none_by_default() -> None:
     assert _DummyChannel.default_config() is None
+
+
+async def test_busy_channel_refuses_authorized_message_with_threaded_notice_and_accepts_stop():
+    bus = MessageBus(inbound_maxsize=1)
+    channel = _DummyChannel(SimpleNamespace(allow_from=["member"]), bus)
+    channel.name = "dummy/account"
+    meta = {"language_code": "zh", "message_id": 42, "thread_id": "topic", "_stream_end": True}
+    async with asyncio.timeout(1):
+        assert await channel._handle_message("member", "chat", "first")
+        assert not await channel._handle_message("outsider", "chat", "/stop")
+        assert bus.outbound.empty()
+        assert not await channel._handle_message("member", "chat", "overflow", metadata=meta)
+        assert await channel._handle_message("member", "chat", "/STOP", session_key="dummy:one")
+        notice = await bus.consume_outbound()
+        assert notice.channel == "dummy/account" and notice.chat_id == "chat"
+        assert notice.reply_to == "42" and notice.metadata["thread_id"] == "topic"
+        assert "_stream_end" not in notice.metadata
+        assert notice.content == text("zh", "channel_inbound_busy")
+        assert (await bus.consume_inbound()).content == "first"
+        stop = await bus.consume_inbound()
+        assert stop.is_stop and stop.session_key == "dummy:one"
+        assert bus.inbound.empty() and bus.outbound.empty()
+
+
+async def test_full_outbox_does_not_stall_reader_before_stop():
+    bus = MessageBus(inbound_maxsize=1, outbound_maxsize=1)
+    channel = _DummyChannel(SimpleNamespace(allow_from=["*"]), bus)
+    queued = OutboundMessage("dummy", "chat", "in delivery")
+    await bus.publish_outbound(queued)
+    async with asyncio.timeout(1):
+        assert await channel._handle_message("member", "chat", "first")
+        assert not await channel._handle_message("member", "chat", "overflow")
+        assert await channel._handle_message("member", "chat", "/stop")
+        assert await bus.consume_outbound() is queued
+        assert bus.outbound.empty()
+
+
+async def test_email_waits_for_capacity_after_accepting_imap_uid():
+    from hahobot.channels.email import EmailChannel
+    from hahobot.config.schema import EmailConfig
+
+    bus = MessageBus(inbound_maxsize=1)
+    channel = EmailChannel(EmailConfig(allow_from=["*"]), bus)
+    await bus.publish_inbound(InboundMessage("email", "sender", "sender", "first"))
+    async with asyncio.timeout(1):
+        publish = asyncio.create_task(channel._handle_message("sender", "sender", "next"))
+        await asyncio.sleep(0)
+        assert not publish.done()
+        assert (await bus.consume_inbound()).content == "first"
+        assert await publish
+        assert (await bus.consume_inbound()).content == "next"
+        assert bus.outbound.empty()
 
 
 def test_channel_resolves_only_regular_delivery_files(delivery_dir) -> None:

@@ -457,18 +457,19 @@ class DiscordChannel(BaseChannel):
 
         self._working_emoji_tasks[channel_id] = asyncio.create_task(_delayed_working_emoji())
 
+        accepted = False
         try:
-            await self._handle_message(
+            accepted = await self._handle_message(
                 sender_id=sender_id,
                 chat_id=channel_id,
                 content=full_content,
                 media=media_paths,
                 metadata=metadata,
             )
-        except Exception:
-            await self._clear_reactions(channel_id)
-            await self._stop_typing(channel_id)
-            raise
+        finally:
+            if accepted is False:
+                await self._clear_reactions(channel_id)
+                await self._stop_typing(channel_id)
 
     async def _on_message(self, message: discord.Message) -> None:
         """Backward-compatible alias for legacy tests/callers."""

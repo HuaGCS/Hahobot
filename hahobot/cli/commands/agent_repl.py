@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
 import sys
+import time
 from pathlib import Path
 
 import typer
@@ -40,6 +42,7 @@ from hahobot.config.paths import is_default_workspace
 from hahobot.utils.restart import (
     consume_restart_notice_from_env,
     format_restart_completed_message,
+    set_restart_notice_to_env,
     should_show_cli_restart_notice,
 )
 
@@ -201,6 +204,7 @@ def agent(
         usage_observer_attached = False
         add_usage_observer = getattr(provider, "add_usage_observer", None)
         exit_state: dict[str, str | None] = {"message": None}
+        restart_origin: tuple[str, str, float] | None = None
 
         def _print_session_summary() -> None:
             nonlocal summary_printed
@@ -231,6 +235,19 @@ def agent(
             sys.exit(0)
 
         async def run_interactive():
+            owner = asyncio.current_task()
+            assert owner is not None
+            wake_for_restart: asyncio.TimerHandle | None = None
+
+            async def request_restart(msg: InboundMessage) -> None:
+                nonlocal restart_origin, wake_for_restart
+                if restart_origin is None:
+                    restart_origin = (msg.channel, msg.chat_id, time.time())
+                    # Let the CLI render the queued acknowledgement, then wake even
+                    # if a background update finished while the prompt was waiting.
+                    wake_for_restart = asyncio.get_running_loop().call_later(1.0, owner.cancel)
+
+            agent_loop.restart_handler = request_restart
             bus_task = asyncio.create_task(agent_loop.run())
             turn_done = asyncio.Event()
             turn_done.set()
@@ -411,7 +428,12 @@ def agent(
                     except EOFError:
                         _begin_exit("Goodbye!")
                         break
+            except asyncio.CancelledError:
+                if restart_origin is None:
+                    raise
             finally:
+                if wake_for_restart is not None:
+                    wake_for_restart.cancel()
                 _clear_interactive_completion_context()
                 agent_loop.stop()
                 outbound_task.cancel()
@@ -449,3 +471,7 @@ def agent(
                 logger.debug("Could not print CLI session summary: {}", exc)
             if exit_state["message"]:
                 console.print(f"\n{exit_state['message']}")
+        if restart_origin is not None:
+            channel, chat_id, started_at = restart_origin
+            set_restart_notice_to_env(channel=channel, chat_id=chat_id, started_at=started_at)
+            os.execv(sys.executable, [sys.executable, "-m", "hahobot", *sys.argv[1:]])

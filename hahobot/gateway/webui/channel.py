@@ -10,6 +10,7 @@ live ``/app/ws`` clients via the shared :class:`WebUIBroadcaster`.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from hahobot.agent.working_checkpoint import normalize_working_checkpoint
@@ -18,6 +19,8 @@ from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import BaseChannel
 from hahobot.gateway.webui.app import _media_url_for
 from hahobot.gateway.webui.broadcast import WebUIBroadcaster
+from hahobot.session.manager import SessionManager
+from hahobot.session.temporary import is_temporary_session_key
 
 _WEBUI_SESSION_PREFIX = "webui:"
 
@@ -33,7 +36,9 @@ class WebUIChannel(BaseChannel):
         broadcaster: WebUIBroadcaster,
         bus: MessageBus,
         workspace: Path,
-        session_manager: object | None = None,
+        session_manager: SessionManager | None = None,
+        *,
+        record_restart: Callable[[OutboundMessage], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(config=None, bus=bus)
         self._broadcaster = broadcaster
@@ -41,19 +46,45 @@ class WebUIChannel(BaseChannel):
         # Optional: lets proactive pushes carry the turn's working checkpoint so
         # the panel updates live instead of only on the next page reload.
         self._session_manager = session_manager
+        self._record_restart = record_restart
         self._stop = asyncio.Event()
 
     async def start(self) -> None:
         # Idle for the process lifetime so ChannelManager's outbound dispatcher
         # stays running even when the WebUI is the only enabled surface.
         self._stop.clear()
-        await self._stop.wait()
+        self._running = True
+        try:
+            await self._stop.wait()
+        finally:
+            self._running = False
 
     async def stop(self) -> None:
         self._stop.set()
 
     async def send(self, msg: OutboundMessage) -> None:
         session_key = f"{_WEBUI_SESSION_PREFIX}{msg.chat_id}"
+        if "_restart_workspace" not in msg.metadata:
+            await self._push(session_key, msg)
+            return
+
+        # Startup notices bypass the normal outbox drain. Hold the workspace
+        # lease so persistence and push see the same root across a hot reload.
+        sm = self._session_manager
+        if sm is None or is_temporary_session_key(session_key):
+            return
+        async with sm.workspace_gate.use():
+            if (
+                msg.metadata["_restart_workspace"] != str(sm.workspace.resolve())
+                or sm.file_revision(session_key) is None
+            ):
+                return
+            if self._record_restart is not None and not msg.metadata.get("_restart_recorded"):
+                await self._record_restart(msg)
+                msg.metadata["_restart_recorded"] = True
+            await self._push(session_key, msg)
+
+    async def _push(self, session_key: str, msg: OutboundMessage) -> None:
         media: list[str] = []
         for item in msg.media or []:
             url = _media_url_for(str(item), self._workspace / "out")

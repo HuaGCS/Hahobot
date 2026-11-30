@@ -1012,17 +1012,18 @@ class MatrixChannel(BaseChannel):
         if event.sender == self.config.user_id or not self._should_process_message(room, event):
             return
         await self._start_typing_keepalive(room.room_id)
+        accepted = False
         try:
-            await self._handle_message(
+            accepted = await self._handle_message(
                 sender_id=event.sender,
                 chat_id=room.room_id,
                 content=event.body,
                 metadata=self._base_metadata(room, event),
                 session_key=self._thread_session_key(room.room_id, event),
             )
-        except Exception:
-            await self._stop_typing_keepalive(room.room_id, clear_typing=True)
-            raise
+        finally:
+            if accepted is False:
+                await self._stop_typing_keepalive(room.room_id, clear_typing=True)
 
     async def _on_media_message(self, room: MatrixRoom, event: MatrixMediaEvent) -> None:
         if event.sender == self.config.user_id or not self._should_process_message(room, event):
@@ -1042,12 +1043,13 @@ class MatrixChannel(BaseChannel):
             parts.append(marker)
 
         await self._start_typing_keepalive(room.room_id)
+        accepted = False
         try:
             meta = self._base_metadata(room, event)
             meta["attachments"] = []
             if attachment:
                 meta["attachments"] = [attachment]
-            await self._handle_message(
+            accepted = await self._handle_message(
                 sender_id=event.sender,
                 chat_id=room.room_id,
                 content="\n".join(parts),
@@ -1055,6 +1057,6 @@ class MatrixChannel(BaseChannel):
                 metadata=meta,
                 session_key=self._thread_session_key(room.room_id, event),
             )
-        except Exception:
-            await self._stop_typing_keepalive(room.room_id, clear_typing=True)
-            raise
+        finally:
+            if accepted is False:
+                await self._stop_typing_keepalive(room.room_id, clear_typing=True)

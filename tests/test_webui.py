@@ -1624,6 +1624,74 @@ async def test_webui_push_offline_no_client(tmp_path: Path) -> None:
     assert b.connection_count("webui:default") == 0
 
 
+async def test_restart_notice_returns_to_saved_webui_history(tmp_path):
+    from unittest.mock import MagicMock
+
+    from hahobot.agent.loop import AgentLoop
+    from hahobot.bus.queue import MessageBus
+    from hahobot.channels.manager import ChannelManager
+    from hahobot.gateway.webui.broadcast import WebUIBroadcaster
+    from hahobot.gateway.webui.channel import WebUIChannel
+    from hahobot.utils.restart import RestartNotice
+
+    root = tmp_path / "workspace"
+    sessions = SessionManager(root)
+    origin = sessions.get_or_create("webui:saved")
+    origin.add_message("user", "hello")
+    sessions.save(origin)
+    bus = MessageBus()
+    agent = AgentLoop(bus=bus, provider=MagicMock(), workspace=root, session_manager=sessions)
+    manager = ChannelManager(Config(), bus)
+    channel = WebUIChannel(
+        WebUIBroadcaster(), bus, root, sessions, record_restart=agent._record_proactive_delivery
+    )
+    manager.channels["webui"] = channel
+    owner = asyncio.create_task(channel.start())
+    try:
+        async with asyncio.timeout(2):
+            for chat, workspace in (
+                ("saved", tmp_path / "previous"),
+                ("deleted", root),
+                ("__temporary__-old", root),
+                ("saved", root),
+            ):
+                await manager._send_restart_notice_when_started(
+                    RestartNotice("webui", chat, "", str(workspace)), timeout_s=1, poll_s=0.01
+                )
+            # A pending startup notice cannot land in B, even if B has the same chat ID.
+            new_root = tmp_path / "next"
+            new_store = SessionManager(new_root)
+            existing = new_store.get_or_create("webui:saved")
+            existing.add_message("user", "different conversation")
+            new_store.save(existing)
+            async with sessions.workspace_gate.switch():
+                pending = asyncio.create_task(
+                    manager._send_restart_notice_when_started(
+                        RestartNotice("webui", "saved", "", str(root))
+                    )
+                )
+                await asyncio.sleep(0)
+                assert not pending.done()
+                sessions.rebind_workspace(new_root)
+                channel._workspace = new_root
+            await pending
+            assert [m["content"] for m in sessions.get_or_create("webui:saved").messages] == [
+                "different conversation"
+            ]
+    finally:
+        await channel.stop()
+        await owner
+        await agent.close_mcp()
+    assert not channel.is_running
+    assert not sessions.list_temporary_sessions()
+    restored = SessionManager(root)
+    assert restored.file_revision("webui:deleted") is None
+    assert [m["content"] for m in restored.get_or_create("webui:saved").messages] == [
+        "hello",
+        "Restart completed.",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_proactive_push_routes_through_channel_manager(tmp_path: Path) -> None:
     """End-to-end: bus -> ChannelManager._dispatch_outbound -> WebUIChannel -> client."""

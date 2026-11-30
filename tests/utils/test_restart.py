@@ -38,6 +38,15 @@ def test_format_restart_completed_message_with_elapsed(monkeypatch):
     assert format_restart_completed_message("100.0") == "Restart completed in 2.0s."
 
 
+def test_webui_restart_notice_carries_workspace_and_original_start_time(monkeypatch, tmp_path):
+    monkeypatch.delenv("HAHOBOT_RESTART_WORKSPACE", raising=False)
+    set_restart_notice_to_env(
+        channel="webui", chat_id="chat", workspace=str(tmp_path), started_at=10
+    )
+    assert consume_restart_notice_from_env() == RestartNotice("webui", "chat", "10", str(tmp_path))
+    assert "HAHOBOT_RESTART_WORKSPACE" not in os.environ
+
+
 def test_should_show_cli_restart_notice():
     notice = RestartNotice(channel="cli", chat_id="direct", started_at_raw="100")
     assert should_show_cli_restart_notice(notice, "cli:direct") is True

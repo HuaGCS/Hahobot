@@ -297,6 +297,9 @@ class ChannelManager:
                 channel=notice.channel,
                 chat_id=notice.chat_id,
                 content=format_restart_completed_message(notice.started_at_raw),
+                metadata={"_restart_workspace": notice.workspace}
+                if notice.channel == "webui"
+                else {},
             ),
             deadline=deadline,
         )

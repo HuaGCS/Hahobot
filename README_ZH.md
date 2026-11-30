@@ -559,6 +559,8 @@ Telegram 的 `/start` 和 `/help` 也使用同一名单。
 例如 `["/srv/bot/workspace/out"]`，然后重启 Bridge。小艺 WSS 端点需要可信且匹配所配域名或 IP 的证书。
 微信上传附件需要安装 `pycryptodome` 或 `cryptography`。
 
+网关默认最多接纳 1,000 条等待执行的普通消息，已出队但仍等会话锁或执行名额的消息也计入。精确的 `/stop` 有独立名额，可取消该会话先前已接纳的工作。配额已满时，交互渠道拒绝新消息并尽可能提示稍后重发；若出站也满，提示可能无法送达。已接收的邮件批次和内部总线发布者会等待空位。
+
 发布出站消息时按渠道实例分配队列容量。实例按入队顺序发送，传输忙时会合并等待队列中相邻且上下文一致的文本增量。
 Telegram、Discord、飞书和 Matrix 每个实例最多保留 256 个未完成的流缓冲，下次访问时清理已空闲 30 分钟的条目。
 使用公共外部附件下载器的渠道限制下载大小为 32 MiB，包括重定向在内的总限时为 30 秒。临时发送故障由渠道管理器按 `channels.sendMaxRetries` 重试。
@@ -1863,6 +1865,9 @@ emoji 和其他 Unicode 文本；provider 边界仍会对恢复会话和工具�
 - `/update bridge`：只刷新本地 WhatsApp bridge 并重启
 
 默认 `/update` 仍然会在工作树不干净或当前分支没有 upstream 时直接拒绝执行。
+Gateway 内的聊天 `/restart`、更新成功后的重启和 Admin 重启按钮共用同一套关闭流程。首次受理的重启决定完成通知的去向。聊天触发时会给已入队的出站投递最多 5 秒收尾。已保存的 WebUI 会话重连后可在原工作区历史里读取完成通知。
+交互式 CLI 会清理自身资源、恢复终端后再重启。Python SDK、独立 HTTP/A2A 服务和一次性 CLI 由宿主管理进程与更新，在这些入口仍可执行 `/update check`。
+
 执行 `/restart` 或 `/update` 成功重启后，新进程会先等待原渠道恢复连接，再发送“重启完成”通知；
 启动窗口内的瞬时发送失败会继续重试，不会再因为渠道刚启动但 transport 尚未就绪而静默丢失确认消息。
 内置 WebSocket server 当前仍使用进程内连接 ID；客户端在进程替换后重连会获得新 ID，因此旧的完成通知
@@ -2037,6 +2042,11 @@ asyncio.run(main())
 fail-open，只会记日志；如果你希望外部命令失败时直接让任务失败，可以改用 `fail_open=False`。
 
 ## OpenAI 兼容 API
+
+独立运行 `hahobot serve` 时，回复通过 HTTP 或 A2A 返回，工具进度不会占用渠道出站队列。
+Python SDK 可用 `bot.run(..., on_progress=...)` 订阅单次调用的进度，用
+`Hahobot.from_config(on_outbound=...)` 接收主动消息。未配置接收器时，`message` 工具会返回发送未配置的错误，
+本轮仍可直接返回最终回复。[SDK 示例](docs/PYTHON_SDK.md)
 
 hahobot 可以暴露一个最小化的 OpenAI 兼容接口，方便本地集成：
 

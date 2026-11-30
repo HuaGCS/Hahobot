@@ -1,5 +1,6 @@
 {
     "texts": {
+        "channel_inbound_busy": "机器人接收队列已满，请稍后重新发送这条消息，或使用 /stop 取消本会话中的任务。",
         "response_content_filtered": "模型服务商的内容过滤已终止本次回复。",
         "current_marker": "当前",
         "memory_archive_reset_failed": "会话原文归档失败，已保留当前会话。请重试。",
@@ -164,6 +165,8 @@
         "stopped_tasks": "已停止 {count} 个任务。",
         "no_active_task": "当前没有可停止的任务。",
         "restarting": "正在重启……",
+        "restart_requires_host": "请从宿主重启此进程。网关和交互式 CLI 支持聊天重启命令。",
+        "update_requires_host": "请在网关或交互式 CLI 中执行更新。在这里可用 /update check 检查更新条件。",
         "update_usage": "用法：\n/update\n/update check\n/update force\n/update bridge",
         "update_unknown_subcommand": "未知的 /update 子命令：{name}\n\n{usage}",
         "updating_started": "开始更新：正在同步 Git 仓库、依赖和已启用组件；如果全部成功，进程会自动重启。",

@@ -16,6 +16,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
 
 from hahobot.bus.events import OutboundMessage
+from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import NonRetriableSendError
 from hahobot.channels.websocket import (
     WebSocketChannel,
@@ -269,6 +270,40 @@ async def test_end_to_end_client_receives_ready_and_agent_sees_inbound(bus: Magi
     finally:
         await channel.stop()
         await asyncio.wait_for(server_task, timeout=5.0)
+
+
+@_LOOPBACK_REQUIRED
+async def test_saturated_websocket_reads_stop_from_the_same_connection() -> None:
+    admitted = asyncio.Event()
+
+    class ObservedBus(MessageBus):
+        async def publish_inbound(self, msg):
+            await super().publish_inbound(msg)
+            if msg.is_stop:
+                admitted.set()
+
+    bus = ObservedBus(inbound_maxsize=1)
+    channel = _ch(bus, port=18789)
+    async with (
+        websockets.serve(channel._connection_loop, "127.0.0.1", 0) as server,
+        asyncio.timeout(3),
+        websockets.connect(
+            f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/ws?client_id=tester"
+        ) as client,
+    ):
+        ready = json.loads(await client.recv())
+        for content in ("first", "overflow", "/stop"):
+            await client.send(json.dumps({"content": content}))
+        # Read the refusal first: the ordinary slot stays occupied while this
+        # connection's single reader processes all three frames.
+        notice = await bus.consume_outbound()
+        assert notice.chat_id == ready["chat_id"]
+        await channel.send(notice)
+        frame = json.loads(await client.recv())
+        assert frame["event"] == "message" and "/stop" in frame["text"]
+        await admitted.wait()
+        assert (await bus.consume_inbound()).content == "first"
+        assert (await bus.consume_inbound()).is_stop
 
 
 @_LOOPBACK_REQUIRED

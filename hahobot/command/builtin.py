@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import sys
 
 from hahobot import __version__
 from hahobot.agent.i18n import text
@@ -16,7 +14,6 @@ from hahobot.bus.events import OutboundMessage
 from hahobot.command.router import CommandContext, CommandRouter
 from hahobot.session.temporary import is_temporary_session_key
 from hahobot.utils.helpers import build_status_content
-from hahobot.utils.restart import set_restart_notice_to_env
 from hahobot.utils.self_update import (
     SelfUpdateError,
     format_self_update_check,
@@ -127,22 +124,9 @@ async def cmd_jobs(ctx: CommandContext) -> OutboundMessage:
     return _reply(_JOBS_USAGE)
 
 
-async def cmd_restart(ctx: CommandContext) -> OutboundMessage:
-    """Restart the process in-place via os.execv."""
-    msg = ctx.msg
-    set_restart_notice_to_env(channel=msg.channel, chat_id=msg.chat_id)
-
-    async def _do_restart():
-        await asyncio.sleep(1)
-        os.execv(sys.executable, [sys.executable, "-m", "hahobot"] + sys.argv[1:])
-
-    asyncio.create_task(_do_restart())
-    return OutboundMessage(
-        channel=msg.channel,
-        chat_id=msg.chat_id,
-        content="Restarting...",
-        metadata=dict(msg.metadata or {}),
-    )
+async def cmd_restart(ctx: CommandContext) -> OutboundMessage | None:
+    """Use the same process owner as the main agent command router."""
+    return await ctx.loop._handle_restart(ctx.msg)
 
 
 async def cmd_update(ctx: CommandContext) -> OutboundMessage:
@@ -178,6 +162,14 @@ async def cmd_update(ctx: CommandContext) -> OutboundMessage:
             chat_id=msg.chat_id,
             content=format_self_update_check(result, language=language),
             metadata={**dict(msg.metadata or {}), "render_as": "text"},
+        )
+
+    if loop.restart_handler is None:
+        return OutboundMessage(
+            msg.channel,
+            msg.chat_id,
+            text(language, "update_requires_host"),
+            metadata={**msg.metadata, "render_as": "text"},
         )
 
     force = mode == "force"
@@ -223,17 +215,7 @@ async def cmd_update(ctx: CommandContext) -> OutboundMessage:
             )
             return
 
-        await loop.bus.publish_outbound(
-            OutboundMessage(
-                channel=msg.channel,
-                chat_id=msg.chat_id,
-                content=text(language, completed_key),
-                metadata=dict(msg.metadata or {}),
-            )
-        )
-        set_restart_notice_to_env(channel=msg.channel, chat_id=msg.chat_id)
-        await asyncio.sleep(1)
-        os.execv(sys.executable, [sys.executable, "-m", "hahobot"] + sys.argv[1:])
+        await loop._handle_restart(msg, acknowledgement=text(language, completed_key))
 
     loop._schedule_background(_run_update())
     return OutboundMessage(

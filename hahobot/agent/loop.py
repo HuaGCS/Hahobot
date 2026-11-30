@@ -272,6 +272,8 @@ class AgentLoop:
                 web_search_max_results,
             )
         self.bus = bus
+        # Only a host that owns its process may replace it after a chat command.
+        self.restart_handler: Callable[[InboundMessage], Awaitable[None]] | None = None
         self.channels_config = channels_config
         self.provider = provider
         self.workspace = workspace
@@ -371,7 +373,7 @@ class AgentLoop:
             loop=self,
             tools=self.tools,
             workspace=self.workspace,
-            send_callback=self.bus.publish_outbound,
+            send_callback=self.bus.outbound_sender,
             subagents=self.subagents,
             exec_config=self.exec_config,
             image_gen_config=self.image_gen_config,
@@ -924,7 +926,7 @@ class AgentLoop:
         "_handle_restart",
         "_dispatch_runtime_manager",
         "handle_restart",
-        "Restart the process in-place via os.execv.",
+        "Request a restart from the process owner.",
     )
 
     _discard_active_task = _delegate_method(

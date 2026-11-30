@@ -1110,7 +1110,6 @@ def _patch_serve_runtime(monkeypatch, config: Config, seen: dict[str, object]) -
     _patch_cli_command_runtime(
         monkeypatch,
         config,
-        message_bus=lambda: object(),
         session_manager=lambda _workspace: object(),
     )
     monkeypatch.setattr("hahobot.agent.loop.AgentLoop", _FakeAgentLoop)
@@ -1646,6 +1645,118 @@ def test_admin_restart_drains_gateway_before_replacing_process(
     execv.assert_called_once()
     if cleanup_failures:
         assert stalled == {"worker", "http"}
+
+
+@pytest.mark.parametrize(
+    ("command", "failure"),
+    [
+        ("/restart", None),
+        ("/restart", "stalled channel"),
+        ("/restart", "notice"),
+        ("/update", None),
+    ],
+)
+def test_gateway_chat_command_drains_ack_and_hands_off_restart_notice(
+    monkeypatch, tmp_path, command, failure
+):
+    from hahobot.bus.events import InboundMessage
+    from hahobot.bus.queue import MessageBus
+    from hahobot.channels.base import BaseChannel
+    from hahobot.channels.manager import ChannelManager
+    from hahobot.gateway.http import GatewayHttpServer
+    from hahobot.providers.base import GenerationSettings
+    from hahobot.utils.restart import (
+        RESTART_NOTIFY_CHANNEL_ENV,
+        RESTART_NOTIFY_CHAT_ID_ENV,
+        RESTART_STARTED_AT_ENV,
+        consume_restart_notice_from_env,
+    )
+
+    config_file = _write_instance_config(tmp_path)
+    config = Config()
+    config.agents.defaults.workspace = str(tmp_path / "workspace")
+    config.gateway.heartbeat.enabled = False
+    provider = MagicMock()
+    provider.generation = GenerationSettings(max_tokens=4096)
+    bus = MessageBus()
+    _patch_cli_command_runtime(
+        monkeypatch, config, message_bus=lambda: bus, make_provider=lambda _: provider
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in (RESTART_NOTIFY_CHANNEL_ENV, RESTART_NOTIFY_CHAT_ID_ENV, RESTART_STARTED_AT_ENV):
+        monkeypatch.setenv(name, "")
+    monkeypatch.setattr("hahobot.cli.commands.serve._GATEWAY_CLOSE_TIMEOUT_S", 0.15)
+    clock = MagicMock()
+    clock.time.return_value = 100.0
+    monkeypatch.setattr("hahobot.cli.commands.serve.time", clock)
+    if failure == "notice":
+        monkeypatch.setattr(
+            "hahobot.utils.restart.set_restart_notice_to_env", MagicMock(side_effect=OSError)
+        )
+    update = MagicMock()
+    monkeypatch.setattr("hahobot.command.builtin.perform_self_update", update)
+    drain_started = asyncio.Event()
+    events = []
+    join = bus.outbound.join
+
+    async def drain():
+        clock.time.return_value = 101.0
+        drain_started.set()
+        await join()
+
+    monkeypatch.setattr(bus.outbound, "join", drain)
+
+    class Chat(BaseChannel):
+        name = "chat"
+
+        async def start(self):
+            await self.bus.publish_inbound(InboundMessage("chat", "sender", "room", command))
+            await asyncio.Event().wait()
+
+        async def stop(self):
+            events.append("channel closed")
+
+        async def send(self, msg):
+            if "restarting" in msg.content.lower():
+                assert msg.chat_id == "room"
+                events.append("sending")
+                await drain_started.wait()
+                if failure == "stalled channel":
+                    await asyncio.Event().wait()
+                events.append("ack accepted")
+
+    def setup_channels(manager):
+        manager.channels["chat"] = Chat({}, bus)
+
+    monkeypatch.setattr(ChannelManager, "_init_channels", setup_channels)
+    monkeypatch.setattr(GatewayHttpServer, "start", AsyncMock())
+    http_stop = AsyncMock()
+    monkeypatch.setattr(GatewayHttpServer, "stop", http_stop)
+    execv = MagicMock(side_effect=lambda *args: events.append("exec"))
+    monkeypatch.setattr("os.execv", execv)
+
+    run = asyncio.run
+
+    def guarded_run(coro):
+        return run(asyncio.wait_for(coro, 5))
+
+    monkeypatch.setattr(asyncio, "run", guarded_run)
+    result = runner.invoke(app, ["gateway", "--config", str(config_file)])
+    assert result.exit_code == 0, result.exception
+    assert drain_started.is_set()
+    expected = ["sending"]
+    if failure != "stalled channel":
+        expected.append("ack accepted")
+    assert events == [*expected, "channel closed", "exec"]
+    assert update.call_count == (1 if command == "/update" else 0)
+    http_stop.assert_awaited_once()
+    execv.assert_called_once()
+    notice = consume_restart_notice_from_env()
+    if failure == "notice":
+        assert notice is None
+    else:
+        assert notice is not None and (notice.channel, notice.chat_id) == ("chat", "room")
+        assert float(notice.started_at_raw) == 100.0
 
 
 def test_gateway_registers_dream_job_from_config(monkeypatch, tmp_path: Path) -> None:

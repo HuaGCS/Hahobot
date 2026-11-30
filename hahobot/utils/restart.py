@@ -9,6 +9,7 @@ from dataclasses import dataclass
 RESTART_NOTIFY_CHANNEL_ENV = "NANOBOT_RESTART_NOTIFY_CHANNEL"
 RESTART_NOTIFY_CHAT_ID_ENV = "NANOBOT_RESTART_NOTIFY_CHAT_ID"
 RESTART_STARTED_AT_ENV = "NANOBOT_RESTART_STARTED_AT"
+_RESTART_WORKSPACE_ENV = "HAHOBOT_RESTART_WORKSPACE"
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,7 @@ class RestartNotice:
     channel: str
     chat_id: str
     started_at_raw: str
+    workspace: str = ""
 
 
 def format_restart_completed_message(started_at_raw: str) -> str:
@@ -30,11 +32,17 @@ def format_restart_completed_message(started_at_raw: str) -> str:
     return f"Restart completed{elapsed_suffix}."
 
 
-def set_restart_notice_to_env(*, channel: str, chat_id: str) -> None:
+def set_restart_notice_to_env(
+    *, channel: str, chat_id: str, started_at: float | None = None, workspace: str = ""
+) -> None:
     """Write restart notice env values for the next process."""
     os.environ[RESTART_NOTIFY_CHANNEL_ENV] = channel
     os.environ[RESTART_NOTIFY_CHAT_ID_ENV] = chat_id
-    os.environ[RESTART_STARTED_AT_ENV] = str(time.time())
+    os.environ[RESTART_STARTED_AT_ENV] = str(time.time() if started_at is None else started_at)
+    if workspace:
+        os.environ[_RESTART_WORKSPACE_ENV] = workspace
+    else:
+        os.environ.pop(_RESTART_WORKSPACE_ENV, None)
 
 
 def consume_restart_notice_from_env() -> RestartNotice | None:
@@ -42,9 +50,10 @@ def consume_restart_notice_from_env() -> RestartNotice | None:
     channel = os.environ.pop(RESTART_NOTIFY_CHANNEL_ENV, "").strip()
     chat_id = os.environ.pop(RESTART_NOTIFY_CHAT_ID_ENV, "").strip()
     started_at_raw = os.environ.pop(RESTART_STARTED_AT_ENV, "").strip()
+    workspace = os.environ.pop(_RESTART_WORKSPACE_ENV, "")
     if not (channel and chat_id):
         return None
-    return RestartNotice(channel=channel, chat_id=chat_id, started_at_raw=started_at_raw)
+    return RestartNotice(channel, chat_id, started_at_raw, workspace)
 
 
 def should_show_cli_restart_notice(notice: RestartNotice, session_id: str) -> bool:

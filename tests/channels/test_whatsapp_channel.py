@@ -1,5 +1,6 @@
 """Tests for WhatsApp channel outbound media support."""
 
+import asyncio
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from hahobot.bus.events import OutboundMessage
+from hahobot.bus.queue import MessageBus
 from hahobot.channels.whatsapp import (
     WhatsAppChannel,
     _ensure_bridge_setup,
@@ -46,6 +48,26 @@ def _make_channel(workspace=None) -> WhatsAppChannel:
     ch._connected = True
     ch._workspace = workspace
     return ch
+
+
+async def test_saturated_whatsapp_group_keeps_reading_and_deduplicates_busy_notice():
+    bus = MessageBus(inbound_maxsize=1)
+    channel = WhatsAppChannel({"allowFrom": ["123"], "groupPolicy": "open"}, bus)
+    message = {
+        "type": "message",
+        "sender": "group@g.us",
+        "participant": "123@s.whatsapp.net",
+    }
+    async with asyncio.timeout(1):
+        for message_id, content in (("a", "one"), ("b", "two"), ("b", "two"), ("c", "/stop")):
+            await channel._handle_bridge_message(
+                json.dumps({**message, "id": message_id, "content": content})
+            )
+        notice = await bus.consume_outbound()
+        assert notice.chat_id == "group@g.us" and notice.reply_to == "b"
+        assert bus.outbound.empty()
+        assert (await bus.consume_inbound()).content == "one"
+        assert (await bus.consume_inbound()).is_stop
 
 
 @pytest.mark.asyncio

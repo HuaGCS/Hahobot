@@ -19,8 +19,13 @@ def _accepts_keyword(callback: Callable[..., Awaitable[None]] | None, name: str)
         signature = inspect.signature(callback)
     except (TypeError, ValueError):
         return False
-    return name in signature.parameters or any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
+    return any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        or (
+            parameter.name == name
+            and parameter.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
         for parameter in signature.parameters.values()
     )
 
@@ -100,6 +105,7 @@ class LoopRunHook(AgentHook):
         "_message_id",
         "_merge_in_progress",
         "_on_progress",
+        "_progress_accepts_tool_hint",
         "_on_stream",
         "_on_stream_end",
         "_on_stream_end_accepts_merge_next",
@@ -150,6 +156,7 @@ class LoopRunHook(AgentHook):
         self._filter_persona_response = filter_persona_response
         self._update_working_checkpoint = update_working_checkpoint
         self._on_progress = on_progress
+        self._progress_accepts_tool_hint = _accepts_keyword(on_progress, "tool_hint")
         self._on_stream = on_stream
         self._on_stream_end = on_stream_end
         self._on_stream_end_accepts_merge_next = _accepts_keyword(
@@ -220,7 +227,10 @@ class LoopRunHook(AgentHook):
                 if thought:
                     await self._on_progress(thought)
             tool_hint = self._strip_think(self._tool_hint(context.tool_calls))
-            await self._on_progress(tool_hint, tool_hint=True)
+            if self._progress_accepts_tool_hint:
+                await self._on_progress(tool_hint, tool_hint=True)
+            else:
+                await self._on_progress(tool_hint)
         for tc in context.tool_calls:
             args_str = json.dumps(tc.arguments, ensure_ascii=False)
             logger.info("Tool call: {}({})", tc.name, args_str[:200])

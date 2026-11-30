@@ -43,6 +43,8 @@ class EmailChannel(BaseChannel):
 
     name = "email"
     display_name = "Email"
+    # IMAP already deduplicates accepted UIDs before this batch reaches the bus.
+    wait_for_inbound_capacity = True
     _IMAP_MONTHS = (
         "Jan",
         "Feb",

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,13 +14,13 @@ from hahobot.providers.base import LLMResponse
 from hahobot.utils.self_update import SelfUpdateCheckResult, SelfUpdateError
 
 
-def _make_loop():
+def _make_loop(*, outbound_enabled=True):
     """Create a minimal AgentLoop with mocked dependencies."""
     from hahobot.agent.loop import AgentLoop
     from hahobot.bus.queue import MessageBus
     from hahobot.session.workspace import WorkspaceGate
 
-    bus = MessageBus()
+    bus = MessageBus(outbound_enabled=outbound_enabled)
     provider = MagicMock()
     provider.get_default_model.return_value = "test-model"
     workspace = MagicMock()
@@ -38,58 +37,69 @@ def _make_loop():
 
 
 class TestRestartCommand:
-    @pytest.mark.asyncio
-    async def test_restart_sends_message_and_calls_execv(self):
+    @pytest.mark.parametrize("outbound_enabled", [False, True])
+    async def test_restart_without_process_owner_returns_explanation(self, outbound_enabled):
+        loop, bus = _make_loop(outbound_enabled=outbound_enabled)
+        loop._connect_mcp = AsyncMock()
+        reply = await loop.process_direct("/restart")
+        assert reply is not None and "host" in reply.content
+        assert bus.outbound.empty()
+
+    async def test_compat_restart_routes_through_process_owner(self):
         from hahobot.command.builtin import cmd_restart
         from hahobot.command.router import CommandContext
-        from hahobot.utils.restart import (
-            RESTART_NOTIFY_CHANNEL_ENV,
-            RESTART_NOTIFY_CHAT_ID_ENV,
-            RESTART_STARTED_AT_ENV,
-        )
 
         loop, bus = _make_loop()
         msg = InboundMessage(channel="cli", sender_id="user", chat_id="direct", content="/restart")
         ctx = CommandContext(msg=msg, session=None, key=msg.session_key, raw="/restart", loop=loop)
+        loop.restart_handler = AsyncMock()
+        assert await cmd_restart(ctx) is None
+        assert "Restarting" in (await bus.consume_outbound()).content
+        loop.restart_handler.assert_awaited_once_with(msg)
 
-        with (
-            patch.dict(os.environ, {}, clear=False),
-            patch("hahobot.command.builtin.os.execv") as mock_execv,
-        ):
-            out = await cmd_restart(ctx)
-            assert "Restarting" in out.content
-            assert os.environ.get(RESTART_NOTIFY_CHANNEL_ENV) == "cli"
-            assert os.environ.get(RESTART_NOTIFY_CHAT_ID_ENV) == "direct"
-            assert os.environ.get(RESTART_STARTED_AT_ENV)
+    @pytest.mark.parametrize("failure", ["timeout", "network", "cancel"])
+    async def test_restart_owner_runs_even_if_ack_fails(self, monkeypatch, failure):
+        loop, bus = _make_loop()
+        msg = InboundMessage("test", "user", "chat", "/restart")
+        started = asyncio.Event()
 
-            await asyncio.sleep(1.5)
-            mock_execv.assert_called_once()
+        async def publish(ack):
+            started.set()
+            if failure == "network":
+                raise OSError("unavailable")
+            await asyncio.Event().wait()
 
-    @pytest.mark.asyncio
+        monkeypatch.setattr(bus, "publish_outbound", publish)
+        monkeypatch.setattr("hahobot.agent.dispatch_runtime._RESTART_ACK_TIMEOUT_S", 0.02)
+        loop.restart_handler = AsyncMock()
+        task = asyncio.create_task(loop._handle_restart(msg))
+        async with asyncio.timeout(2):
+            await started.wait()
+            if failure == "cancel":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                await task
+        loop.restart_handler.assert_awaited_once_with(msg)
+
     async def test_restart_intercepted_in_run_loop(self):
-        """Verify /restart is handled at the run-loop level, not inside _dispatch."""
         loop, bus = _make_loop()
         msg = InboundMessage(channel="telegram", sender_id="u1", chat_id="c1", content="/restart")
-
-        with (
-            patch.object(loop, "_dispatch", new_callable=AsyncMock) as mock_dispatch,
-            patch("hahobot.command.builtin.os.execv"),
-        ):
+        loop.restart_handler = AsyncMock()
+        with patch.object(loop, "_dispatch", new_callable=AsyncMock) as dispatch:
             await bus.publish_inbound(msg)
-
-            loop._running = True
             run_task = asyncio.create_task(loop.run())
-            await asyncio.sleep(0.1)
-            loop._running = False
-            run_task.cancel()
             try:
-                await run_task
-            except asyncio.CancelledError:
-                pass
-
-            mock_dispatch.assert_not_called()
-            out = await asyncio.wait_for(bus.consume_outbound(), timeout=1.0)
+                async with asyncio.timeout(2):
+                    out = await bus.consume_outbound()
+                    await bus.inbound.join()
+            finally:
+                run_task.cancel()
+                await asyncio.gather(run_task, return_exceptions=True)
             assert "Restarting" in out.content
+            dispatch.assert_not_called()
+            loop.restart_handler.assert_awaited_once_with(msg)
 
     @pytest.mark.asyncio
     async def test_status_intercepted_in_run_loop(self):
@@ -139,172 +149,61 @@ class TestRestartCommand:
         assert "/status" in response.content
         assert response.metadata == {"render_as": "text"}
 
-    @pytest.mark.asyncio
-    async def test_update_runs_in_background_and_restarts_on_success(self, monkeypatch):
-        from hahobot.command.builtin import cmd_update
-        from hahobot.command.router import CommandContext
-        from hahobot.utils.restart import (
-            RESTART_NOTIFY_CHANNEL_ENV,
-            RESTART_NOTIFY_CHAT_ID_ENV,
-            RESTART_STARTED_AT_ENV,
-        )
-
-        loop, bus = _make_loop()
-        msg = InboundMessage(channel="cli", sender_id="user", chat_id="direct", content="/update")
-        ctx = CommandContext(msg=msg, session=None, key=msg.session_key, raw="/update", loop=loop)
-        seen: dict[str, object] = {}
-
-        async def fake_to_thread(func, /, *args, **kwargs):
-            return func(*args, **kwargs)
-
-        def fake_update(*, channels_config, language, force, bridge_only):
-            seen["language"] = language
-            seen["channels_config"] = channels_config
-            seen["force"] = force
-            seen["bridge_only"] = bridge_only
-
-        monkeypatch.setattr("hahobot.command.builtin.asyncio.to_thread", fake_to_thread)
-        monkeypatch.setattr("hahobot.command.builtin.perform_self_update", fake_update)
-
-        with (
-            patch.dict(os.environ, {}, clear=False),
-            patch("hahobot.command.builtin.os.execv") as mock_execv,
-        ):
-            out = await cmd_update(ctx)
-            assert "update" in out.content.lower()
-
-            follow_up = await asyncio.wait_for(bus.consume_outbound(), timeout=1.0)
-            assert "Restarting" in follow_up.content
-            assert seen["language"] == "en"
-            assert seen["force"] is False
-            assert seen["bridge_only"] is False
-            assert os.environ.get(RESTART_NOTIFY_CHANNEL_ENV) == "cli"
-            assert os.environ.get(RESTART_NOTIFY_CHAT_ID_ENV) == "direct"
-            assert os.environ.get(RESTART_STARTED_AT_ENV)
-            await asyncio.sleep(1.1)
-            mock_execv.assert_called_once()
-            if loop._background_tasks:
-                await asyncio.wait_for(
-                    asyncio.gather(*tuple(loop._background_tasks), return_exceptions=True),
-                    timeout=1.0,
-                )
-
-    @pytest.mark.asyncio
-    async def test_update_force_passes_force_flag(self, monkeypatch):
+    @pytest.mark.parametrize("mode", ["", "force", "bridge"])
+    async def test_update_with_process_owner_restarts_only_after_success(self, mode):
         from hahobot.command.builtin import cmd_update
         from hahobot.command.router import CommandContext
 
         loop, bus = _make_loop()
-        msg = InboundMessage(
-            channel="cli", sender_id="user", chat_id="direct", content="/update force"
-        )
+        loop.restart_handler = AsyncMock()
+        msg = InboundMessage("cli", "user", "direct", f"/update {mode}".strip())
         ctx = CommandContext(
-            msg=msg,
-            session=None,
-            key=msg.session_key,
-            raw="/update force",
-            args="force",
-            loop=loop,
+            msg=msg, session=None, key=msg.session_key, raw=msg.content, args=mode, loop=loop
         )
-        seen: dict[str, object] = {}
+        with patch("hahobot.command.builtin.perform_self_update") as update:
+            start_reply = await cmd_update(ctx)
+            assert "updat" in start_reply.content.lower() or "bridge" in start_reply.content.lower()
+            async with asyncio.timeout(2):
+                await asyncio.gather(*tuple(loop._background_tasks))
+                completed = await bus.consume_outbound()
+            assert "Restarting" in completed.content
+            assert (completed.channel, completed.chat_id) == ("cli", "direct")
+            if mode == "bridge":
+                assert "bridge" in completed.content.lower()
+            update.assert_called_once_with(
+                channels_config=loop.channels_config,
+                language="en",
+                force=mode == "force",
+                bridge_only=mode == "bridge",
+            )
+            loop.restart_handler.assert_awaited_once_with(msg)
 
-        async def fake_to_thread(func, /, *args, **kwargs):
-            return func(*args, **kwargs)
+    @pytest.mark.parametrize("mode", ["", "force", "bridge"])
+    async def test_unmanaged_update_refuses_before_any_changes(self, mode):
+        loop, bus = _make_loop(outbound_enabled=False)
+        loop._connect_mcp = AsyncMock()
+        with patch("hahobot.command.builtin.perform_self_update") as update:
+            reply = await loop.process_direct(f"/update {mode}".strip())
+        assert reply is not None and "/update check" in reply.content
+        assert not loop._background_tasks and bus.outbound.empty()
+        update.assert_not_called()
 
-        def fake_update(*, channels_config, language, force, bridge_only):
-            seen["force"] = force
-            seen["bridge_only"] = bridge_only
-
-        monkeypatch.setattr("hahobot.command.builtin.asyncio.to_thread", fake_to_thread)
-        monkeypatch.setattr("hahobot.command.builtin.perform_self_update", fake_update)
-
-        with patch("hahobot.command.builtin.os.execv"):
-            out = await cmd_update(ctx)
-            assert "force" in out.content.lower()
-            await asyncio.wait_for(bus.consume_outbound(), timeout=1.0)
-            await asyncio.sleep(1.1)
-            if loop._background_tasks:
-                await asyncio.wait_for(
-                    asyncio.gather(*tuple(loop._background_tasks), return_exceptions=True),
-                    timeout=1.0,
-                )
-
-        assert seen == {"force": True, "bridge_only": False}
-
-    @pytest.mark.asyncio
-    async def test_update_bridge_passes_bridge_flag(self, monkeypatch):
+    @pytest.mark.parametrize("error", [SelfUpdateError("dirty worktree"), OSError("disk error")])
+    async def test_update_reports_failure_without_restarting(self, error):
         from hahobot.command.builtin import cmd_update
         from hahobot.command.router import CommandContext
 
         loop, bus = _make_loop()
-        msg = InboundMessage(
-            channel="cli", sender_id="user", chat_id="direct", content="/update bridge"
-        )
-        ctx = CommandContext(
-            msg=msg,
-            session=None,
-            key=msg.session_key,
-            raw="/update bridge",
-            args="bridge",
-            loop=loop,
-        )
-        seen: dict[str, object] = {}
-
-        async def fake_to_thread(func, /, *args, **kwargs):
-            return func(*args, **kwargs)
-
-        def fake_update(*, channels_config, language, force, bridge_only):
-            seen["force"] = force
-            seen["bridge_only"] = bridge_only
-
-        monkeypatch.setattr("hahobot.command.builtin.asyncio.to_thread", fake_to_thread)
-        monkeypatch.setattr("hahobot.command.builtin.perform_self_update", fake_update)
-
-        with patch("hahobot.command.builtin.os.execv"):
-            out = await cmd_update(ctx)
-            assert "bridge" in out.content.lower()
-            follow_up = await asyncio.wait_for(bus.consume_outbound(), timeout=1.0)
-            assert "bridge" in follow_up.content.lower()
-            await asyncio.sleep(1.1)
-            if loop._background_tasks:
-                await asyncio.wait_for(
-                    asyncio.gather(*tuple(loop._background_tasks), return_exceptions=True),
-                    timeout=1.0,
-                )
-
-        assert seen == {"force": False, "bridge_only": True}
-
-    @pytest.mark.asyncio
-    async def test_update_reports_failure_without_restarting(self, monkeypatch):
-        from hahobot.command.builtin import cmd_update
-        from hahobot.command.router import CommandContext
-
-        loop, bus = _make_loop()
-        msg = InboundMessage(channel="cli", sender_id="user", chat_id="direct", content="/update")
-        ctx = CommandContext(msg=msg, session=None, key=msg.session_key, raw="/update", loop=loop)
-
-        async def fake_to_thread(func, /, *args, **kwargs):
-            return func(*args, **kwargs)
-
-        def fake_update(*, channels_config, language, force, bridge_only):
-            raise SelfUpdateError("dirty worktree")
-
-        monkeypatch.setattr("hahobot.command.builtin.asyncio.to_thread", fake_to_thread)
-        monkeypatch.setattr("hahobot.command.builtin.perform_self_update", fake_update)
-
-        with patch("hahobot.command.builtin.os.execv") as mock_execv:
-            out = await cmd_update(ctx)
-            assert "update" in out.content.lower()
-
-            follow_up = await asyncio.wait_for(bus.consume_outbound(), timeout=1.0)
-            assert "Update failed" in follow_up.content
-            assert "dirty worktree" in follow_up.content
-            mock_execv.assert_not_called()
-            if loop._background_tasks:
-                await asyncio.wait_for(
-                    asyncio.gather(*tuple(loop._background_tasks), return_exceptions=True),
-                    timeout=1.0,
-                )
+        loop.restart_handler = AsyncMock()
+        msg = InboundMessage("cli", "user", "direct", "/update")
+        ctx = CommandContext(msg=msg, session=None, key=msg.session_key, raw=msg.content, loop=loop)
+        with patch("hahobot.command.builtin.perform_self_update", side_effect=error):
+            await cmd_update(ctx)
+            async with asyncio.timeout(2):
+                await asyncio.gather(*tuple(loop._background_tasks))
+                reply = await bus.consume_outbound()
+            assert "Update failed" in reply.content and str(error) in reply.content
+            loop.restart_handler.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_update_check_returns_rendered_report(self, monkeypatch):

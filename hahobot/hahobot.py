@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from hahobot.agent.loop import AgentLoop
 from hahobot.agent.run_runtime import capture_direct_result
 from hahobot.bootstrap import build_agent_loop
 from hahobot.bootstrap import make_provider as _make_provider
+from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
 
 
@@ -56,6 +58,7 @@ class Hahobot:
         config_path: str | Path | None = None,
         *,
         workspace: str | Path | None = None,
+        on_outbound: Callable[[OutboundMessage], Awaitable[None]] | None = None,
     ) -> Hahobot:
         """Create a Hahobot instance from a config file.
 
@@ -63,6 +66,8 @@ class Hahobot:
             config_path: Path to ``config.json``.  Defaults to
                 ``~/.hahobot/config.json``.
             workspace: Override the workspace directory from config.
+            on_outbound: Async receiver for proactive messages from this bot, including
+                the ``message`` tool. Raise on delivery failure.
         """
         from hahobot.config.loader import load_runtime_config
         from hahobot.config.schema import Config
@@ -76,7 +81,8 @@ class Hahobot:
         config: Config = load_runtime_config(resolved, workspace_override=workspace)
 
         provider = _make_provider(config)
-        return cls(build_agent_loop(config, bus=MessageBus(), provider=provider))
+        bus = MessageBus(outbound_enabled=False, on_outbound=on_outbound)
+        return cls(build_agent_loop(config, bus=bus, provider=provider))
 
     async def run(
         self,
@@ -84,6 +90,7 @@ class Hahobot:
         *,
         session_key: str = "sdk:default",
         hooks: list[AgentHook] | None = None,
+        on_progress: Callable[[str], Awaitable[None]] | None = None,
     ) -> RunResult:
         """Run the agent once and return the result.
 
@@ -92,6 +99,8 @@ class Hahobot:
             session_key: Session identifier for conversation isolation.
                 Different keys get independent history.
             hooks: Optional lifecycle hooks for this run.
+            on_progress: Async observer for this run's progress text. It may also
+                accept a keyword-only ``tool_hint=False`` to identify tool activity.
         """
         # Serialize concurrent run() calls so _extra_hooks is not corrupted
         # when multiple callers overlap.
@@ -100,8 +109,9 @@ class Hahobot:
             if hooks is not None:
                 self._loop._extra_hooks = list(hooks)
             try:
+                progress_options = {"on_progress": on_progress} if on_progress is not None else {}
                 response, details = await capture_direct_result(
-                    self._loop.process_direct(message, session_key=session_key)
+                    self._loop.process_direct(message, session_key=session_key, **progress_options)
                 )
             finally:
                 self._loop._extra_hooks = prev

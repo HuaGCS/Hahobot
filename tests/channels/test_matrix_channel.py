@@ -13,7 +13,7 @@ pytest.importorskip("mistune")
 from nio import JoinResponse, RoomSendResponse
 
 import hahobot.channels.matrix as matrix_module
-from hahobot.bus.events import OutboundMessage
+from hahobot.bus.events import InboundMessage, OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.channels.matrix import (
     MATRIX_HTML_FORMAT,
@@ -363,6 +363,20 @@ async def test_on_message_sets_typing_for_allowed_sender() -> None:
     assert client.typing_calls == [
         ("!room:matrix.org", True, TYPING_NOTICE_TIMEOUT_MS),
     ]
+
+
+async def test_saturated_inbound_releases_matrix_typing_owner():
+    bus = MessageBus(inbound_maxsize=1)
+    channel = MatrixChannel(_make_config(), bus)
+    channel.client = _FakeAsyncClient("", "", "", None)
+    channel._running = True
+    room = SimpleNamespace(room_id="!room:matrix.org", display_name="Test room")
+    event = SimpleNamespace(sender="@alice:matrix.org", body="overflow", source={})
+    await bus.publish_inbound(InboundMessage("matrix", event.sender, room.room_id, "first"))
+    await channel._on_message(room, event)
+    assert room.room_id not in channel._typing_tasks
+    assert channel.client.typing_calls[-1][1] is False
+    assert "/stop" in (await bus.consume_outbound()).content
 
 
 @pytest.mark.asyncio

@@ -23,6 +23,11 @@ class InboundMessage:
         """Unique key for session identification."""
         return self.session_key_override or f"{self.channel}:{self.chat_id}"
 
+    @property
+    def is_stop(self) -> bool:
+        """An exact user stop command may enter even when normal turns are saturated."""
+        return self.channel != "system" and self.content.strip().lower() == "/stop"
+
 
 @dataclass
 class OutboundMessage:

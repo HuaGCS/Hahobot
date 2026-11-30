@@ -9,7 +9,7 @@ import pytest
 
 discord = pytest.importorskip("discord")
 
-from hahobot.bus.events import OutboundMessage  # noqa: E402
+from hahobot.bus.events import InboundMessage, OutboundMessage  # noqa: E402
 from hahobot.bus.queue import MessageBus  # noqa: E402
 from hahobot.channels.discord import (  # noqa: E402
     MAX_MESSAGE_LEN,
@@ -317,6 +317,16 @@ async def test_on_message_accepts_allowlisted_dm(monkeypatch) -> None:
     assert len(handled) == 1
     assert handled[0]["chat_id"] == "456"
     assert handled[0]["metadata"] == {"message_id": "789", "guild_id": None, "reply_to": None}
+
+
+async def test_overflow_cleans_up_working_reactions_and_typing():
+    bus = MessageBus(inbound_maxsize=1)
+    channel = DiscordChannel(DiscordConfig(enabled=True, allow_from=["123"]), bus)
+    await bus.publish_inbound(InboundMessage("discord", "123", "456", "first"))
+    await channel._on_message(_make_message(author_id=123, channel_id=456))
+    assert not channel._typing_tasks and not channel._working_emoji_tasks
+    assert not channel._pending_reactions
+    assert "/stop" in (await bus.consume_outbound()).content
 
 
 @pytest.mark.asyncio

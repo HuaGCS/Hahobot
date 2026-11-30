@@ -148,7 +148,7 @@ class XiaoyiChannel(BaseChannel):
                 failures.append(f"{url_key}: {exc}")
             else:
                 successful_sends += 1
-        if session_id:
+        if session_id and task_id == self._session_task_map.get(session_id):
             await self._stop_session_heartbeat(session_id)
         if successful_sends == 0:
             detail = "; ".join(failures) or "no usable connection"
@@ -250,10 +250,7 @@ class XiaoyiChannel(BaseChannel):
                 text = part.get("text") or ""
                 break
 
-        if session_id:
-            self._session_task_map[session_id] = task_id
-
-        await self._handle_message(
+        accepted = await self._handle_message(
             sender_id="xiaoyi",
             chat_id=session_id or task_id or message.get("id", ""),
             content=text,
@@ -264,7 +261,8 @@ class XiaoyiChannel(BaseChannel):
             },
         )
 
-        if session_id:
+        if session_id and accepted:
+            self._session_task_map[session_id] = task_id
             await self._start_session_heartbeat(session_id, task_id)
 
     async def _handle_clear_context(self, message: dict[str, Any]) -> None:

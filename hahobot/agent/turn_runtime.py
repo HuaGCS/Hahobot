@@ -196,9 +196,11 @@ class TurnRuntimeManager:
             media=msg.media if msg.media else None,
         )
 
+        if on_progress is None and self.loop.bus.queues_outbound:
+            on_progress = self._bus_progress_callback(msg)
         final_content, _, all_msgs, stop_reason = await self.loop._run_agent_loop(
             initial_messages,
-            on_progress=on_progress or self._bus_progress_callback(msg),
+            on_progress=on_progress,
             on_stream=on_stream,
             on_stream_end=on_stream_end,
             session=turn.state.session,

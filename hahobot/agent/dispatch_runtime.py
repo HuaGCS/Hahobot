@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
@@ -20,6 +18,9 @@ from hahobot.bus.events import OutboundMessage
 if TYPE_CHECKING:
     from hahobot.agent.loop import AgentLoop
     from hahobot.bus.events import InboundMessage
+    from hahobot.bus.queue import InboundDelivery
+
+_RESTART_ACK_TIMEOUT_S = 5.0
 
 
 class DispatchRuntimeManager:
@@ -76,7 +77,8 @@ class DispatchRuntimeManager:
                     self.loop._schedule_background, self.active_session_keys
                 )
             try:
-                msg = await asyncio.wait_for(self.loop.bus.consume_inbound(), timeout=1.0)
+                async with asyncio.timeout(1.0):
+                    admission = await self.loop.bus.inbound.claim()
             except TimeoutError:
                 continue
             except asyncio.CancelledError:
@@ -87,29 +89,47 @@ class DispatchRuntimeManager:
                 logger.warning("Error consuming inbound message: {}, continuing...", exc)
                 continue
 
-            if self.loop._command_router.is_priority(msg.content):
-                async with self.loop.workspace_operation(
-                    interrupt=msg.content.strip().lower() == "/stop"
-                ):
-                    msg = self.loop._normalize_session_message(msg)
-                    ctx = self.loop._command_context(
-                        msg, session=self.loop.sessions.get_or_create(msg.session_key)
-                    )
-                    result = await self.loop._command_router.dispatch_priority(ctx)
-                    if result is not None:
-                        await self.loop.bus.publish_outbound(result)
-                continue
+            msg = admission.message
+            try:
+                if msg.is_stop:
+                    # Earlier FIFO entries are already tracked. Cancel them before
+                    # dispatching later messages from the same session.
+                    await self._dispatch_priority(msg)
+                else:
+                    routed = self.loop._normalize_session_message(msg)
+                    key = self.turn_key(routed, routed.session_key)
+                    task = asyncio.create_task(self._dispatch_queued(admission, key))
+                    # Cancellation before the first coroutine step must also return its slot.
+                    task.add_done_callback(lambda _, item=admission: self._finish_inbound(item))
+                    self._track_inbound(key, task)
+                    continue
+            except asyncio.CancelledError:
+                self._finish_inbound(admission)
+                raise
+            except Exception:
+                logger.exception("Could not dispatch inbound message for {}", msg.session_key)
+            self._finish_inbound(admission)
 
-            routed = self.loop._normalize_session_message(msg)
-            key = self.turn_key(routed, routed.session_key)
-            task = asyncio.create_task(self._dispatch_queued(msg, key))
-            self._track_inbound(key, task)
+    def _finish_inbound(self, admission: InboundDelivery) -> None:
+        admission.release()
+        self.loop.bus.inbound.task_done()
+
+    async def _dispatch_priority(self, msg: InboundMessage) -> None:
+        async with self.loop.workspace_operation(interrupt=msg.is_stop):
+            msg = self.loop._normalize_session_message(msg)
+            ctx = self.loop._command_context(
+                msg, session=self.loop.sessions.get_or_create(msg.session_key)
+            )
+            result = await self.loop._command_router.dispatch_priority(ctx)
+            if result is not None:
+                await self.loop.bus.publish_outbound(result)
 
     def _track_inbound(self, key: str, task: asyncio.Task) -> None:
         self.loop._active_tasks.setdefault(key, []).append(task)
         task.add_done_callback(lambda done: self.discard_active_task(key, done))
 
-    async def _dispatch_queued(self, msg: InboundMessage, tracked_key: str) -> None:
+    async def _dispatch_queued(self, admission: InboundDelivery, tracked_key: str) -> None:
+        msg = admission.message
         async with self.loop.workspace_operation():
             routed = self.loop._normalize_session_message(msg)
             key = self.turn_key(routed, routed.session_key)
@@ -118,9 +138,14 @@ class DispatchRuntimeManager:
                 task = asyncio.current_task()
                 self.discard_active_task(tracked_key, task)
                 self._track_inbound(key, task)
-            await self.loop._dispatch(routed)
+            if msg.channel != "system" and self.loop._command_router.is_priority(msg.content):
+                # Other priority commands bypass model locks but remain bounded
+                # until they finish, even when their outbound transport is busy.
+                await self._dispatch_priority(routed)
+            else:
+                await self.loop._dispatch(routed, admission=admission)
 
-    async def handle_stop(self, msg: InboundMessage) -> None:
+    async def handle_stop(self, msg: InboundMessage) -> OutboundMessage | None:
         """Cancel all active tasks and subagents for the session."""
         msg = self.loop._normalize_session_message(msg)
         self.loop.exec_approval_store.clear_session(msg.session_key)
@@ -143,31 +168,49 @@ class DispatchRuntimeManager:
             if total
             else text(language, "no_active_task")
         )
-        await self.loop.bus.publish_outbound(
-            OutboundMessage(
-                channel=msg.channel,
-                chat_id=msg.chat_id,
-                content=content,
-            )
+        reply = OutboundMessage(
+            channel=msg.channel,
+            chat_id=msg.chat_id,
+            content=content,
+            metadata={**msg.metadata, "render_as": "text"},
         )
+        if self.loop.bus.queues_outbound:
+            if not self.loop.bus.try_queue_outbound(reply):
+                logger.warning("Could not queue /stop acknowledgement for {}", msg.channel)
+            return None
+        return reply
 
-    async def handle_restart(self, msg: InboundMessage) -> None:
-        """Restart the process in-place via os.execv."""
+    async def handle_restart(
+        self, msg: InboundMessage, *, acknowledgement: str | None = None
+    ) -> OutboundMessage | None:
+        """Acknowledge the request and hand process replacement to its host."""
         session = self.loop.sessions.get_or_create(msg.session_key)
         language = self.loop._get_session_language(session)
-        await self.loop.bus.publish_outbound(
-            OutboundMessage(
-                channel=msg.channel,
-                chat_id=msg.chat_id,
-                content=text(language, "restarting"),
+        handler = self.loop.restart_handler
+        if handler is None:
+            return OutboundMessage(
+                msg.channel,
+                msg.chat_id,
+                text(language, "restart_requires_host"),
+                metadata={**msg.metadata, "render_as": "text"},
             )
+        reply = OutboundMessage(
+            msg.channel,
+            msg.chat_id,
+            acknowledgement or text(language, "restarting"),
+            metadata={**msg.metadata, "render_as": "text"},
         )
-
-        async def _do_restart() -> None:
-            await asyncio.sleep(1)
-            os.execv(sys.executable, [sys.executable, "-m", "hahobot"] + sys.argv[1:])
-
-        asyncio.create_task(_do_restart())
+        try:
+            if self.loop.bus.queues_outbound:
+                async with asyncio.timeout(_RESTART_ACK_TIMEOUT_S):
+                    await self.loop.bus.publish_outbound(reply)
+        except Exception as exc:
+            logger.warning(
+                "Restart acknowledgement failed for {}: {}", msg.channel, type(exc).__name__
+            )
+        finally:
+            await handler(msg)
+        return None if self.loop.bus.queues_outbound else reply
 
     def discard_active_task(self, session_key: str, task: asyncio.Task) -> None:
         """Remove a finished task from active-task tracking."""
@@ -192,7 +235,9 @@ class DispatchRuntimeManager:
             self.loop._active_tasks.pop(key, None)
         return active
 
-    async def dispatch(self, msg: InboundMessage) -> None:
+    async def dispatch(
+        self, msg: InboundMessage, *, admission: InboundDelivery | None = None
+    ) -> None:
         """Process a message: per-session serial, cross-session concurrent."""
         async with self.loop.workspace_operation():
             if (
@@ -205,6 +250,8 @@ class DispatchRuntimeManager:
             msg = self.loop._normalize_session_message(msg)
             key = self.turn_key(msg, msg.session_key)
             async with self.turn_guard(msg, key):
+                if admission is not None:
+                    admission.release()
                 try:
                     on_stream, on_stream_end = self._stream_callbacks(msg)
                     response = await self.loop._process_message(

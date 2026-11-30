@@ -49,6 +49,7 @@ class BaseChannel(ABC):
     transcription_api_key: str = ""
     transcription_language: str | None = None
     _stream_bufs: StreamBuffers | None = None
+    wait_for_inbound_capacity: bool = False
 
     @classmethod
     def default_config(cls) -> dict[str, Any] | None:
@@ -238,8 +239,35 @@ class BaseChannel(ABC):
             session_key_override=session_key,
         )
 
+        if (
+            not self.wait_for_inbound_capacity
+            and not msg.is_stop
+            and not self.bus.inbound.can_accept(msg)
+        ):
+            self._report_inbound_busy(msg)
+            return False
         await self.bus.publish_inbound(msg)
         return True
+
+    def _report_inbound_busy(self, msg: InboundMessage) -> None:
+        """Keep the transport reader available for the next message, including /stop."""
+        from hahobot.agent.i18n import text
+
+        # Preserve the platform's reply/thread identifiers. Internal stream or
+        # progress flags would turn this independent notice into a partial response.
+        metadata = {k: v for k, v in msg.metadata.items() if not k.startswith("_")}
+        message_id = metadata.get("message_id") or metadata.get("event_id")
+        notice = OutboundMessage(
+            channel=msg.channel,
+            chat_id=msg.chat_id,
+            content=text(metadata.get("language_code"), "channel_inbound_busy"),
+            reply_to=str(message_id) if message_id is not None else None,
+            metadata=metadata,
+        )
+        if not self.bus.try_queue_outbound(notice):
+            logger.warning(
+                "{}: inbound capacity exhausted; could not queue a busy notice", self.name
+            )
 
     @property
     def is_running(self) -> bool:
