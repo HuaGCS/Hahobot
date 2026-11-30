@@ -68,3 +68,19 @@ def test_provider_init_does_not_publish_compatibility_aliases(monkeypatch) -> No
 
     assert "ZAI_API_KEY" not in os.environ
     assert "ZHIPUAI_API_KEY" not in os.environ
+
+
+async def test_anthropic_uses_only_the_configured_auth_headers_and_endpoint(monkeypatch):
+    from hahobot.providers.anthropic_provider import AnthropicProvider
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient-key")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-token")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://ambient.invalid")
+
+    provider = AnthropicProvider(extra_headers={"Authorization": "Bearer configured-token"})
+    try:
+        assert "X-Api-Key" not in provider._client.default_headers
+        assert provider._client.default_headers["Authorization"] == "Bearer configured-token"
+        assert provider._client.base_url.host == "api.anthropic.com"
+    finally:
+        await provider._client.close()

@@ -1530,6 +1530,8 @@ _CONFIG_SECTIONS = (
             "gateway_cron_max_sleep_ms",
             "gateway_admin_enabled",
             "gateway_admin_auth_key",
+            "gateway_webui_enabled",
+            "gateway_webui_title",
             "gateway_status_enabled",
             "gateway_status_auth_key",
         ),
@@ -1549,7 +1551,7 @@ _CONFIG_SECTIONS = (
     (
         "admin_config_section_api_title",
         "admin_config_section_api_desc",
-        ("api_host", "api_port", "api_timeout"),
+        ("api_host", "api_port", "api_timeout", "api_auth_key"),
     ),
     (
         "admin_config_section_a2a_title",

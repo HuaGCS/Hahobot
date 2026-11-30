@@ -644,36 +644,6 @@ async def test_invalid_multipart_messages_returns_400(aiohttp_client, mock_agent
 
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
 @pytest.mark.asyncio
-async def test_empty_response_retry_then_success(aiohttp_client) -> None:
-    call_count = 0
-
-    async def sometimes_empty(content, session_key="", channel="", chat_id=""):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            return ""
-        return "recovered response"
-
-    agent = MagicMock()
-    agent.process_direct = sometimes_empty
-    agent._connect_mcp = AsyncMock()
-    agent.close_mcp = AsyncMock()
-    agent._last_usage = {}
-
-    app = create_app(agent, model_name="m")
-    client = await aiohttp_client(app)
-    resp = await client.post(
-        "/v1/chat/completions",
-        json={"messages": [{"role": "user", "content": "hello"}]},
-    )
-    assert resp.status == 200
-    body = await resp.json()
-    assert body["choices"][0]["message"]["content"] == "recovered response"
-    assert call_count == 2
-
-
-@pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
-@pytest.mark.asyncio
 async def test_empty_response_falls_back(aiohttp_client) -> None:
     from hahobot.utils.runtime import EMPTY_FINAL_RESPONSE_MESSAGE
 
@@ -699,4 +669,87 @@ async def test_empty_response_falls_back(aiohttp_client) -> None:
     assert resp.status == 200
     body = await resp.json()
     assert body["choices"][0]["message"]["content"] == EMPTY_FINAL_RESPONSE_MESSAGE
-    assert call_count == 2
+    assert call_count == 1
+
+
+@pytest.mark.parametrize(
+    "session_id", ["", ".hidden", "a/b", "two words", "a" * 129, None, 123, False]
+)
+async def test_invalid_session_id_is_rejected_before_dispatch(
+    aiohttp_client, mock_agent, session_id
+):
+    client = await aiohttp_client(create_app(mock_agent))
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hello"}],
+            "session_id": session_id,
+        },
+    )
+    assert resp.status == 400
+    mock_agent.process_direct.assert_not_called()
+
+
+async def test_usage_belongs_to_request_across_overlapping_turns(
+    aiohttp_client, tmp_path, monkeypatch
+):
+    from hahobot.agent.loop import AgentLoop
+    from hahobot.bus.queue import MessageBus
+    from hahobot.providers.base import GenerationSettings, LLMResponse
+
+    provider = MagicMock()
+    provider.generation = GenerationSettings()
+    provider.chat_with_retry = AsyncMock(
+        side_effect=[
+            LLMResponse(content="A", usage={"prompt_tokens": 10, "completion_tokens": 1}),
+            LLMResponse(content="B", usage={"prompt_tokens": 20, "completion_tokens": 2}),
+        ]
+    )
+    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test")
+    first_committing, release_first = asyncio.Event(), asyncio.Event()
+
+    async def commit(**kwargs):
+        if kwargs["inbound_content"] == "first":
+            first_committing.set()
+            await release_first.wait()
+
+    monkeypatch.setattr(loop, "_commit_memory_turn", commit)
+    client = await aiohttp_client(create_app(loop))
+
+    async def post(message, session_id):
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={
+                "messages": [{"role": "user", "content": message}],
+                "session_id": session_id,
+            },
+        )
+        assert resp.status == 200
+        return await resp.json()
+
+    first = asyncio.create_task(post("first", "Team.1-queue"))
+    try:
+        await asyncio.wait_for(first_committing.wait(), 3)
+        second = await post("second", "Team.2_queue")
+    finally:
+        release_first.set()
+    assert (await first)["usage"]["total_tokens"] == 11
+    assert second["usage"]["total_tokens"] == 22
+    command = await post("/help", "Team.2_queue")
+    assert command["usage"]["total_tokens"] == 0
+    await loop.close_mcp()
+
+
+async def test_queued_request_times_out_before_dispatch(aiohttp_client, mock_agent):
+    from hahobot.api.server import SESSION_LOCKS_KEY
+
+    app = create_app(mock_agent, request_timeout=0.02)
+    client = await aiohttp_client(app)
+    lock = asyncio.Lock()
+    app[SESSION_LOCKS_KEY][API_SESSION_KEY] = lock
+    async with lock:
+        response = await client.post(
+            "/v1/chat/completions", json={"messages": [{"role": "user", "content": "queued"}]}
+        )
+    assert response.status == 504
+    mock_agent.process_direct.assert_not_called()

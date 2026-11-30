@@ -1272,10 +1272,24 @@ async def test_proactive_push_routes_through_channel_manager(tmp_path: Path) -> 
     broadcaster.register(conn)
     manager.channels["webui"] = WebUIChannel(broadcaster, bus, tmp_path / "workspace")
 
+    old_file = tmp_path / "workspace" / "out" / "old.png"
+    new_file = tmp_path / "new" / "out" / "new.png"
+    for file in (old_file, new_file):
+        file.parent.mkdir(parents=True)
+        file.write_bytes(b"image")
+    updated = Config()
+    updated.agents.defaults.workspace = str(tmp_path / "new")
+    manager.apply_runtime_config(updated)
+
     task = asyncio.create_task(manager._dispatch_outbound())
     try:
         await bus.publish_outbound(
-            OutboundMessage(channel="webui", chat_id="default", content="scheduled ping")
+            OutboundMessage(
+                channel="webui",
+                chat_id="default",
+                content="scheduled ping",
+                media=[str(old_file), str(new_file)],
+            )
         )
         frame = await asyncio.wait_for(conn.queue.get(), timeout=2.0)
     finally:
@@ -1285,6 +1299,7 @@ async def test_proactive_push_routes_through_channel_manager(tmp_path: Path) -> 
 
     assert frame["event"] == "push"
     assert frame["text"] == "scheduled ping"
+    assert frame["media"] == ["/app/media/new.png"]
 
 
 # --- schedule form (reminder → cron → webui push) -------------------------

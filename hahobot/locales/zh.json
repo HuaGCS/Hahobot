@@ -467,6 +467,7 @@
         "admin_config_save_visual": "保存可视化配置",
         "admin_config_save_raw": "保存高级 JSON",
         "admin_config_advanced_title": "高级 JSON 编辑器",
+        "admin_config_raw_only": "部分必填配置由进程环境提供。可在下方 JSON 编辑器中修改磁盘上的配置。",
         "admin_config_advanced_desc": "当你需要编辑 provider 凭据、多实例 channel 配置或当前表单未覆盖的字段时，使用这里的原始 <code>config.json</code>。",
         "admin_config_raw_label": "config.json",
         "admin_config_reload_notice": "保存后，当前实例会立即强制重载支持热更新的配置项。下面每个可视化字段都会标注“可热重载”或“需重启”。",

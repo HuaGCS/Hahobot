@@ -4,7 +4,8 @@
  */
 
 import { WebSocketServer, WebSocket } from 'ws';
-import { WhatsAppClient, InboundMessage } from './whatsapp.js';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { WhatsAppClient } from './whatsapp.js';
 
 interface SendCommand {
   type: 'send';
@@ -32,13 +33,21 @@ export class BridgeServer {
   private wss: WebSocketServer | null = null;
   private wa: WhatsAppClient | null = null;
   private clients: Set<WebSocket> = new Set();
+  private tokenDigest: Buffer;
 
   constructor(
     private port: number,
     private authDir: string,
     private token: string,
     private mediaRoots: string[],
-  ) {}
+  ) {
+    this.tokenDigest = createHash('sha256').update(token).digest();
+  }
+
+  private acceptsToken(candidate: unknown): boolean {
+    return typeof candidate === 'string' &&
+      timingSafeEqual(this.tokenDigest, createHash('sha256').update(candidate).digest());
+  }
 
   async start(): Promise<void> {
     if (!this.token.trim()) {
@@ -79,7 +88,7 @@ export class BridgeServer {
         clearTimeout(timeout);
         try {
           const msg = JSON.parse(data.toString());
-          if (msg.type === 'auth' && msg.token === this.token) {
+          if (msg.type === 'auth' && this.acceptsToken(msg.token)) {
             console.log('🔗 Python client authenticated');
             this.setupClient(ws);
           } else {

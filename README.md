@@ -113,7 +113,7 @@ metadata. Installed wheels continue to report their packaged metadata version.
 
 ### Optional runtime requirements
 
-- Node.js >= 18 if you use the local WhatsApp bridge.
+- Node.js >= 20.18.1 if you use the local WhatsApp bridge.
 - `npm` available in `PATH` for `hahobot channels login whatsapp`.
 
 Windows installs automatically include the IANA timezone database through the conditional `tzdata`
@@ -165,7 +165,10 @@ Provider-supplied retry delays are also bounded: hints through 60 seconds are ho
 finite retry returns the current transient error immediately for a larger or infinite hint so a
 provider pool can fail over instead of hanging. Explicit persistent retry keeps recovering with each
 wait capped at 60 seconds. Compound waits such as `1m30s` count as 90 seconds. A 429
-reporting insufficient credits ends rate-limit retries for that target.
+reporting insufficient credits ends rate-limit retries for that target. In a pool, transient failures
+put a target on cooldown. Earlier targets get a single attempt and the final available target uses
+the configured retry budget. A deterministic client error ends the request. Streaming deltas go
+straight to the caller, and delivery of the first delta ends eligibility for replay or failover.
 Responses API function arguments retain their optional fields unless the tool opts into strict
 mode. Streaming finishes at the completed or incomplete event, even if the connection stays open.
 When the provider filters a response, the turn ends with any text already delivered. An empty
@@ -173,7 +176,8 @@ filtered segment gets an explanation in the session language.
 Provider keys loaded from config are passed directly to their SDK client and are never copied into
 process-global environment variables, so one configured provider cannot overwrite another or leak
 its credential into hooks and child processes through environment inheritance. Environment keys
-that the operator set before startup remain untouched.
+that the operator set before startup remain untouched. To use an environment credential for Anthropic,
+set `providers.anthropic.apiKey` to `${ANTHROPIC_API_KEY}` in the instance config.
 For direct Moonshot requests, Kimi K2.5/K2.6 leave `temperature` to the server's thinking mode;
 K2.7 variants keep the provider-required `1.0` override.
 Qwen thinking controls are selected by model family rather than applied to every model on an
@@ -766,6 +770,10 @@ processing attachments or sending reactions. Telegram also applies it to `/start
 `hahobot channels login whatsapp` passes the active workspace's delivery directory to the bridge.
 If you run the bridge separately with a custom workspace, set `BRIDGE_MEDIA_ROOTS` to a JSON array
 of absolute delivery directories, such as `["/srv/bot/workspace/out"]`, then restart the bridge.
+After upgrading, restart the local bridge with `hahobot channels login whatsapp` to install the
+locked Baileys release. Group replies go back to the group, and `allowFrom` checks the individual
+participant. The channel drops group messages without a participant identity and checks access
+before sending downloaded voice notes to the configured transcription provider.
 Xiaoyi WSS endpoints need a trusted certificate valid for the configured hostname or IP address.
 Weixin media uploads require `pycryptodome` or `cryptography`.
 
@@ -906,6 +914,9 @@ Notable gateway features:
   used when the current process started, lists the exact changed paths, and offers a one-click
   restart for the current gateway. `api.*` / `a2a.*` changes are kept separate and show the
   corresponding `hahobot serve --config ...` command because they belong to another process
+- runtime reloads expand environment references in string settings, including credentials and URLs.
+  Admin visual and raw edits preserve the references on disk and keep environment-only credentials
+  out of the editor and saved file
 - config, admin and onboarding saves replace `config.json` atomically. POSIX permissions are
   capped at `0600`, preserving narrower owner permissions
 - with `tools.restrictToWorkspace`, file tools can read incoming media and write workspace files.
@@ -950,7 +961,9 @@ Admin and status routes are disabled by default and should be explicitly configu
 This API is intentionally narrow:
 
 - local bind by default
-- fixed session key `api:default`
+- default session `api:default`. An optional `session_id` selects a separate session. Use 1–128 ASCII
+  letters, digits, underscores, hyphens or dots, with a character other than a dot first
+- each request executes one agent turn. Empty replies use fallback text, and usage comes from that turn
 - exactly one `user` message per request
 - accepts either `application/json` or `multipart/form-data`
 - content arrays may include inline base64/data-URL file blocks, and multipart uploads are also accepted
@@ -969,12 +982,12 @@ When `a2a.enabled` is set, `hahobot serve` additionally speaks the standard
 - `GET /.well-known/agent-card.json` (plus the legacy `/.well-known/agent.json` alias) — the Agent Card
 - `POST /a2a` — JSON-RPC 2.0 endpoint supporting `message/send`, `message/stream`, `tasks/get`, and `tasks/cancel`
 
-Each A2A `contextId` maps to a hahobot session (`a2a:{contextId}`). `message/send` runs the turn
-synchronously and returns a completed `Task` whose artifact holds the reply. `message/stream`
-returns a `text/event-stream` (SSE): an initial `Task` (state `working`), one
-`TaskArtifactUpdateEvent` per streamed delta, and a final `TaskStatusUpdateEvent`
-(`state=completed`, `final=true`); the completed task is also retained for `tasks/get`. Configure
-it under the top-level `a2a` block:
+Requests with the same `contextId` run in order. By default `message/send` waits for the final task.
+Set `params.configuration.blocking` to `false` for an immediate task ID. `message/stream` returns the
+ID in the first SSE event. Use it with `tasks/get` or `tasks/cancel` while generation is in progress.
+The final artifact update carries `lastChunk: true`, followed by a terminal status event.
+Set `historyLength` to `0` on `tasks/get` to omit messages. Tasks are retained in memory up to
+`a2a.max_tasks`.
 
 ```toml
 [a2a]

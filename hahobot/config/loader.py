@@ -75,7 +75,8 @@ def load_config(config_path: Path | None = None) -> Config:
             )
             config = Config.model_validate(data).bind_config_path(target_path)
             if source_path != target_path or data != original_data:
-                save_config(config, target_path)
+                # A migration writes only disk data, never BaseSettings environment values.
+                _write_config_data(target_path, data)
                 if source_path != target_path:
                     logger.info(
                         "Copied legacy config from {} to {}",
@@ -92,6 +93,11 @@ def load_config(config_path: Path | None = None) -> Config:
     return Config().bind_config_path(target_path)
 
 
+def load_runtime_config(config_path: Path | None = None) -> Config:
+    """Load an instance for execution. Editors use load_config to retain env references."""
+    return resolve_config_env_vars(load_config(config_path))
+
+
 def save_config(config: Config, config_path: Path | None = None) -> None:
     """
     Save configuration to file.
@@ -101,11 +107,12 @@ def save_config(config: Config, config_path: Path | None = None) -> None:
         config_path: Optional path to save to. Uses default if not provided.
     """
     path = (config_path or get_config_path()).expanduser().resolve(strict=False)
-    path.parent.mkdir(parents=True, exist_ok=True)
     config.bind_config_path(path)
+    _write_config_data(path, config.model_dump(mode="json", by_alias=True))
 
-    data = config.model_dump(mode="json", by_alias=True)
 
+def _write_config_data(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     _write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False), mode_mask=0o600)
 
 

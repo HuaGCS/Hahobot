@@ -209,17 +209,19 @@ class RuntimeConfigManager:
         if not force and mtime_ns == self.loop._runtime_config_mtime_ns:
             return
 
-        self.loop._runtime_config_mtime_ns = mtime_ns
-
-        from hahobot.config.loader import load_config
+        from hahobot.config.loader import load_runtime_config
 
         if mtime_ns is None:
+            self.loop._runtime_config_mtime_ns = None
             await self.loop._reset_mcp_connections()
             self.loop._mcp_servers = {}
             return
 
-        reloaded = load_config(self.loop.config_path)
-        if self.apply_runtime_config(reloaded):
+        reloaded = load_runtime_config(self.loop.config_path)
+        mcp_changed = self.apply_runtime_config(reloaded)
+        # Publish the applied revision before yielding to another turn.
+        self.loop._runtime_config_mtime_ns = mtime_ns
+        if mcp_changed:
             await self.loop._reset_mcp_connections()
         await self.loop.memory_router.start()
 

@@ -168,6 +168,7 @@ def make_task(
     state: str,
     agent_text: str,
     history: list[dict[str, Any]] | None = None,
+    artifact_id: str | None = None,
 ) -> dict[str, Any]:
     """Build a standard A2A ``Task`` dict.
 
@@ -190,7 +191,7 @@ def make_task(
         },
         "artifacts": [
             {
-                "artifactId": uuid.uuid4().hex,
+                "artifactId": artifact_id or uuid.uuid4().hex,
                 "name": "response",
                 "parts": [make_text_part(agent_text)],
             }

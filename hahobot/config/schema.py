@@ -1016,8 +1016,8 @@ class MemoryConfig(Base):
     archive: ArchiveMemoryConfig = Field(default_factory=ArchiveMemoryConfig)
 
 
-class Config(BaseSettings):
-    """Root configuration for hahobot."""
+class FileConfig(BaseModel):
+    """Schema for the configuration file without process environment defaults."""
 
     agents: AgentsConfig = Field(default_factory=AgentsConfig)
     channels: ChannelsConfig = Field(default_factory=ChannelsConfig)
@@ -1027,6 +1027,11 @@ class Config(BaseSettings):
     gateway: GatewayConfig = Field(default_factory=GatewayConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+
+
+class Config(FileConfig, BaseSettings):
+    """Instance settings, including legacy nested environment overrides."""
+
     _config_path: Path | None = PrivateAttr(default=None)
 
     def bind_config_path(self, config_path: Path | None) -> "Config":

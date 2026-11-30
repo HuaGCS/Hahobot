@@ -6,7 +6,7 @@ import math
 import os
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -82,6 +82,44 @@ class LLMResponse:
     def has_tool_calls(self) -> bool:
         """Check if response contains tool calls."""
         return len(self.tool_calls) > 0
+
+
+class StreamDelivery:
+    """Remember when a stream has exposed output and can no longer be replayed."""
+
+    def __init__(self, callback: Callable[[str], Awaitable[None]]):
+        self.callback = callback
+        self.started = False
+        self.callback_failed = False
+
+    @classmethod
+    def track(cls, callback: Callable[[str], Awaitable[None]] | None) -> "StreamDelivery | None":
+        if callback is None or isinstance(callback, cls):
+            return callback
+        return cls(callback)
+
+    async def __call__(self, delta: str) -> None:
+        if delta:
+            self.started = True
+        try:
+            await self.callback(delta)
+        except Exception:
+            self.started = True
+            self.callback_failed = True
+            raise
+
+
+async def iter_stream_with_idle_timeout(
+    stream: AsyncIterable[Any], timeout: float
+) -> AsyncIterator[Any]:
+    iterator = aiter(stream)
+    while True:
+        try:
+            async with asyncio.timeout(timeout):
+                event = await anext(iterator)
+        except StopAsyncIteration:
+            return
+        yield event
 
 
 @dataclass(frozen=True)
@@ -463,6 +501,12 @@ class LLMProvider(ABC):
                 return cls._is_retryable_429_response(response)
             if status in cls._RETRYABLE_STATUS_CODES or status >= 500:
                 return True
+            if 400 <= status < 500:
+                # Relays sometimes wrap a transient upstream failure in a 400.
+                detail = (response.content or "").lower()
+                return status == 400 and any(
+                    marker in detail for marker in ("upstream request failed", "upstream error")
+                )
 
         kind = (response.error_kind or "").strip().lower()
         if kind in cls._TRANSIENT_ERROR_KINDS:
@@ -654,7 +698,7 @@ class LLMProvider(ABC):
             reasoning_effort=reasoning_effort,
             tool_choice=tool_choice,
         )
-        if on_content_delta and response.content:
+        if on_content_delta and response.content and response.finish_reason != "error":
             await on_content_delta(response.content)
         return response
 
@@ -864,15 +908,20 @@ class LLMProvider(ABC):
         on_retry_wait: Callable[[str], Awaitable[None]] | None,
     ) -> LLMResponse:
         attempt = 0
-        delays = list(self._CHAT_RETRY_DELAYS)
+        delays = () if retry_mode == "single_attempt" else self._CHAT_RETRY_DELAYS
         persistent = retry_mode == "persistent"
         last_response: LLMResponse | None = None
         last_error_key: str | None = None
         identical_error_count = 0
+        delivery = StreamDelivery.track(kw.get("on_content_delta"))
+        if delivery is not None:
+            kw["on_content_delta"] = delivery
         while True:
             attempt += 1
             response = await call(**kw)
             self._notify_usage_observers(response.usage)
+            if delivery is not None and delivery.started:
+                return response
             if response.finish_reason != "error":
                 if self._is_blank_retryable_response(response) and attempt <= len(delays):
                     last_response = response

@@ -91,16 +91,19 @@ class AnthropicProvider(LLMProvider):
 
         from anthropic import AsyncAnthropic
 
-        client_kw: dict[str, Any] = {}
-        if api_key:
-            client_kw["api_key"] = api_key
-        if api_base:
-            client_kw["base_url"] = api_base
-        if extra_headers:
-            client_kw["default_headers"] = extra_headers
-        # Keep retries centralized in LLMProvider._run_with_retry to avoid retry amplification.
-        client_kw["max_retries"] = 0
-        self._client = AsyncAnthropic(**client_kw)
+        # The SDK infers credentials (and endpoint) from the process environment.
+        # Bind this client to the instance's config, including header-only gateways.
+        self._client = AsyncAnthropic(
+            api_key=api_key or "",
+            auth_token="",
+            base_url=api_base or "https://api.anthropic.com",
+            default_headers=extra_headers,
+            max_retries=0,
+        )
+        # The SDK omits auth headers only for None, but reads the environment
+        # when passed None during construction.
+        self._client.api_key = api_key or None
+        self._client.auth_token = None
 
     @classmethod
     def _handle_error(cls, e: Exception) -> LLMResponse:
@@ -122,7 +125,7 @@ class AnthropicProvider(LLMProvider):
         msg = (
             f"Error: {payload_text.strip()[:500]}"
             if payload_text.strip()
-            else f"Error calling LLM: {e}"
+            else cls._error_response(e).content
         )
         retry_after = cls._extract_retry_after_from_headers(headers)
         if retry_after is None:
@@ -646,7 +649,7 @@ class AnthropicProvider(LLMProvider):
             response = await self._client.messages.create(**kwargs)
             return self._parse_response(response)
         except Exception as e:
-            return self._error_response(e)
+            return self._handle_error(e)
 
     async def chat_stream(
         self,
@@ -696,7 +699,7 @@ class AnthropicProvider(LLMProvider):
                 error_kind="timeout",
             )
         except Exception as e:
-            return self._error_response(e)
+            return self._handle_error(e)
 
     def get_default_model(self) -> str:
         return self.default_model

@@ -23,11 +23,13 @@ import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any
+from weakref import WeakValueDictionary
 
 from aiohttp import web
 from loguru import logger
 
 from hahobot.a2a.models import (
+    JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS,
     JSONRPC_INVALID_REQUEST,
     JSONRPC_METHOD_NOT_FOUND,
@@ -56,6 +58,8 @@ from hahobot.utils.runtime import EMPTY_FINAL_RESPONSE_MESSAGE
 A2A_AGENT_LOOP_KEY = web.AppKey("a2a_agent_loop", Any)
 A2A_CARD_KEY = web.AppKey("a2a_card", dict[str, Any])
 A2A_TASKS_KEY = web.AppKey("a2a_tasks", dict[str, dict[str, Any]])
+A2A_WORKERS_KEY = web.AppKey("a2a_workers", dict[str, asyncio.Task])
+A2A_LOCKS_KEY = web.AppKey("a2a_context_locks", WeakValueDictionary)
 A2A_TIMEOUT_KEY = web.AppKey("a2a_timeout", float)
 A2A_MAX_TASKS_KEY = web.AppKey("a2a_max_tasks", int)
 A2A_STREAMING_KEY = web.AppKey("a2a_streaming", bool)
@@ -100,19 +104,98 @@ async def _sse_write(resp: web.StreamResponse, req_id: Any, event: dict[str, Any
 # ---------------------------------------------------------------------------
 
 
-def _store_task(app: web.Application, task: dict[str, Any]) -> None:
-    """Insert *task* into the bounded in-memory store, evicting oldest entries."""
+def _reserve_task(app: web.Application, task: dict[str, Any]) -> bool:
+    """Evict completed tasks only. Every accepted live task remains cancelable."""
     store = app[A2A_TASKS_KEY]
-    task_id = task["id"]
-    store[task_id] = task
-    max_tasks = app[A2A_MAX_TASKS_KEY]
-    while len(store) > max_tasks:
-        # Dicts are insertion-ordered (Python 3.7+); pop the first key.
-        try:
-            oldest = next(iter(store))
-            del store[oldest]
-        except StopIteration:
-            break
+    if len(store) >= app[A2A_MAX_TASKS_KEY]:
+        oldest = next((key for key in store if key not in app[A2A_WORKERS_KEY]), None)
+        if oldest is None:
+            return False
+        del store[oldest]
+    store[task["id"]] = task
+    return True
+
+
+def _mark_canceled(task: dict[str, Any]) -> None:
+    task["status"] = {"state": STATE_CANCELED, "timestamp": datetime.now(UTC).isoformat()}
+
+
+class _TaskStream:
+    """The writer acknowledges each delta before the agent can produce the next."""
+
+    def __init__(self) -> None:
+        self.ready = asyncio.Event()
+        self.queue: asyncio.Queue[tuple[str, asyncio.Future[None]] | None] = asyncio.Queue()
+        self.artifact_id = uuid.uuid4().hex
+        self.delivered: list[str] = []
+
+    async def on_stream(self, delta: str) -> None:
+        ack = asyncio.get_running_loop().create_future()
+        self.queue.put_nowait((delta, ack))
+        await ack
+
+
+async def _execute_task(
+    app: web.Application,
+    task: dict[str, Any],
+    text: str,
+    stream: _TaskStream | None,
+) -> None:
+    task_id, context_id = task["id"], task["contextId"]
+    lock = app[A2A_LOCKS_KEY].setdefault(context_id, asyncio.Lock())
+    callbacks = {"on_stream": stream.on_stream} if stream else {}
+    try:
+        async with asyncio.timeout(app[A2A_TIMEOUT_KEY]):
+            if stream:
+                await stream.ready.wait()
+            async with lock:
+                response = await app[A2A_AGENT_LOOP_KEY].process_direct(
+                    content=text,
+                    session_key=f"a2a:{context_id}",
+                    channel="a2a",
+                    chat_id=context_id,
+                    **callbacks,
+                )
+        agent_text = _response_text(response)
+        if not agent_text.strip():
+            streamed = "".join(stream.delivered) if stream else ""
+            agent_text = streamed or EMPTY_FINAL_RESPONSE_MESSAGE
+        state = STATE_COMPLETED
+    except asyncio.CancelledError:
+        _mark_canceled(task)
+        raise
+    except TimeoutError:
+        agent_text, state = "Request timed out.", STATE_FAILED
+    except Exception:
+        logger.exception("A2A request failed for context_id={}", context_id)
+        agent_text, state = "Internal error processing request.", STATE_FAILED
+
+    if task["status"]["state"] == STATE_CANCELED:
+        return
+    agent_msg = make_message(
+        role="agent",
+        text=agent_text,
+        message_id=uuid.uuid4().hex,
+        context_id=context_id,
+        task_id=task_id,
+    )
+    task.update(
+        make_task(
+            task_id=task_id,
+            context_id=context_id,
+            state=state,
+            agent_text=agent_text,
+            history=[*task["history"], agent_msg],
+            artifact_id=stream.artifact_id if stream else None,
+        )
+    )
+
+
+async def _stop_workers(app: web.Application) -> None:
+    workers = list(app[A2A_WORKERS_KEY].values())
+    for worker in workers:
+        worker.cancel()
+    await asyncio.gather(*workers, return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------
@@ -140,15 +223,17 @@ async def handle_a2a_rpc(request: web.Request) -> web.Response:
         return _jsonrpc_error(None, JSONRPC_INVALID_REQUEST, "Missing or invalid method")
 
     req_id = body.get("id")
-    params = body.get("params") or {}
+    params = body.get("params", {})
+    if not isinstance(params, dict):
+        return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid params")
 
     # --- Dispatch ---
     if method == "message/send":
-        return await _handle_message_send(request, req_id, params)
+        return await _handle_message(request, req_id, params, streaming=False)
     if method == "message/stream":
         if not request.app.get(A2A_STREAMING_KEY, False):
             return _jsonrpc_error(req_id, UNSUPPORTED_OPERATION, "Streaming is not supported")
-        return await _handle_message_stream(request, req_id, params)
+        return await _handle_message(request, req_id, params, streaming=True)
     if method == "tasks/get":
         return await _handle_tasks_get(request, req_id, params)
     if method == "tasks/cancel":
@@ -157,79 +242,60 @@ async def handle_a2a_rpc(request: web.Request) -> web.Response:
     return _jsonrpc_error(req_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}")
 
 
-async def _handle_message_send(
-    request: web.Request, req_id: Any, params: dict[str, Any]
-) -> web.Response:
-    """Handle ``message/send`` — process the user message synchronously."""
+async def _handle_message(
+    request: web.Request,
+    req_id: Any,
+    params: dict[str, Any],
+    *,
+    streaming: bool,
+) -> web.StreamResponse:
     message = params.get("message")
-    if not isinstance(message, dict):
-        return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Missing or invalid 'message'")
-    parts = message.get("parts")
-    if not isinstance(parts, list):
+    if not isinstance(message, dict) or not isinstance(message.get("parts"), list):
         return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Missing or invalid 'message.parts'")
-
-    # Extract text from the incoming parts.
     try:
-        text = extract_text_from_parts(parts)
+        text = extract_text_from_parts(message["parts"])
     except ValueError as exc:
         return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, str(exc))
 
-    context_id = message.get("contextId") or uuid.uuid4().hex
+    context_id = message.get("contextId", uuid.uuid4().hex)
+    if not isinstance(context_id, str) or not context_id.strip():
+        return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid contextId")
+    config = params.get("configuration", {})
+    if not isinstance(config, dict) or not isinstance(config.get("blocking", True), bool):
+        return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid configuration.blocking")
+
     task_id = uuid.uuid4().hex
-    user_msg_id = message.get("messageId") or uuid.uuid4().hex
-
-    # Build the user echo message for history.
     user_echo = make_message(
-        role="user", text=text, message_id=user_msg_id, context_id=context_id, task_id=task_id
-    )
-    history = [user_echo]
-
-    # Call the agent runtime.
-    agent_loop = request.app[A2A_AGENT_LOOP_KEY]
-    timeout = request.app[A2A_TIMEOUT_KEY]
-
-    try:
-        response = await asyncio.wait_for(
-            agent_loop.process_direct(
-                content=text,
-                session_key=f"a2a:{context_id}",
-                channel="a2a",
-                chat_id=context_id,
-            ),
-            timeout=timeout,
-        )
-        agent_text = _response_text(response)
-        if not agent_text or not agent_text.strip():
-            agent_text = EMPTY_FINAL_RESPONSE_MESSAGE
-        state = STATE_COMPLETED
-    except TimeoutError:
-        logger.warning("A2A request timed out for context_id={}", context_id)
-        agent_text = "Request timed out."
-        state = STATE_FAILED
-    except Exception:
-        logger.exception("A2A request failed for context_id={}", context_id)
-        agent_text = "Internal error processing request."
-        state = STATE_FAILED
-
-    # Append the agent response to history.
-    agent_msg = make_message(
-        role="agent",
-        text=agent_text,
-        message_id=uuid.uuid4().hex,
+        role="user",
+        text=text,
+        message_id=message.get("messageId") or uuid.uuid4().hex,
         context_id=context_id,
         task_id=task_id,
     )
-    history.append(agent_msg)
-
-    task = make_task(
-        task_id=task_id,
-        context_id=context_id,
-        state=state,
-        agent_text=agent_text,
-        history=history,
+    task = make_initial_task(
+        task_id=task_id, context_id=context_id, state=STATE_WORKING, history=[user_echo]
     )
+    app = request.app
+    if not _reserve_task(app, task):
+        return _jsonrpc_error(req_id, JSONRPC_INTERNAL_ERROR, "All task slots are busy", 503)
 
-    _store_task(request.app, task)
+    stream = _TaskStream() if streaming else None
+    workers = app[A2A_WORKERS_KEY]
+    worker = asyncio.create_task(_execute_task(app, task, text, stream))
+    workers[task_id] = worker
+
+    def finished(done: asyncio.Task) -> None:
+        if done.cancelled():
+            _mark_canceled(task)
+        workers.pop(task_id, None)
+        if stream:
+            stream.queue.put_nowait(None)
+
+    worker.add_done_callback(finished)
+    if stream:
+        return await _stream_task(request, req_id, task, worker, stream)
+    if config.get("blocking", True):
+        await asyncio.gather(worker, return_exceptions=True)
     return _jsonrpc_result(req_id, task)
 
 
@@ -247,11 +313,14 @@ async def _handle_tasks_get(
         return _jsonrpc_error(req_id, TASK_NOT_FOUND, f"Task not found: {task_id}")
 
     # Optional historyLength — slice history without mutating the stored task.
-    history_length = params.get("historyLength")
-    if isinstance(history_length, int) and history_length >= 0 and task.get("history"):
-        result = dict(task)  # shallow copy
-        result["history"] = task["history"][-history_length:]
-        return _jsonrpc_result(req_id, result)
+    if "historyLength" in params:
+        length = params["historyLength"]
+        if type(length) is not int or length < 0:
+            return _jsonrpc_error(
+                req_id, JSONRPC_INVALID_PARAMS, "historyLength must be a non-negative integer"
+            )
+        history = task.get("history", [])
+        return _jsonrpc_result(req_id, {**task, "history": history[-length:] if length else []})
 
     return _jsonrpc_result(req_id, task)
 
@@ -273,170 +342,74 @@ async def _handle_tasks_cancel(
     if current_state in (STATE_COMPLETED, STATE_FAILED, STATE_CANCELED):
         return _jsonrpc_error(req_id, TASK_NOT_CANCELABLE, "Task is already in a terminal state")
 
-    # Mutate the stored task in place.
-    task["status"]["state"] = STATE_CANCELED
-    task["status"]["timestamp"] = datetime.now(UTC).isoformat()
+    _mark_canceled(task)
+    if worker := request.app[A2A_WORKERS_KEY].get(task_id):
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
     return _jsonrpc_result(req_id, task)
 
 
-async def _handle_message_stream(
-    request: web.Request, req_id: Any, params: dict[str, Any]
+async def _stream_task(
+    request: web.Request,
+    req_id: Any,
+    task: dict[str, Any],
+    worker: asyncio.Task,
+    stream: _TaskStream,
 ) -> web.StreamResponse:
-    """Handle ``message/stream`` — stream the agent response via SSE.
-
-    Validates the request before starting the SSE stream; on validation
-    failure a standard JSON-RPC error response is returned instead.
-    Once the SSE response is prepared, all events (initial Task,
-    artifact-update deltas, final status-update) are written as SSE frames.
-    The final task is also stored so that ``tasks/get`` can retrieve it.
-    """
-    message = params.get("message")
-    if not isinstance(message, dict):
-        return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Missing or invalid 'message'")
-    parts = message.get("parts")
-    if not isinstance(parts, list):
-        return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Missing or invalid 'message.parts'")
-
-    try:
-        text = extract_text_from_parts(parts)
-    except ValueError as exc:
-        return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, str(exc))
-
-    context_id = message.get("contextId") or uuid.uuid4().hex
-    task_id = uuid.uuid4().hex
-    user_msg_id = message.get("messageId") or uuid.uuid4().hex
-
-    user_echo = make_message(
-        role="user", text=text, message_id=user_msg_id, context_id=context_id, task_id=task_id
-    )
-    history = [user_echo]
-
-    # Prepare SSE stream response.
     resp = web.StreamResponse(
-        status=200,
-        headers={
-            "Content-Type": "text/event-stream",
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-        },
+        headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"}
     )
-    await resp.prepare(request)
+    task_id, context_id = task["id"], task["contextId"]
 
-    artifact_id = uuid.uuid4().hex
-    chunks_sent: int = 0
-    collected: list[str] = []
-    agent_loop = request.app[A2A_AGENT_LOOP_KEY]
-    timeout = request.app[A2A_TIMEOUT_KEY]
-
-    # --- Send initial Task event (state=working, no artifacts) ---
-    try:
-        initial_task = make_initial_task(
-            task_id=task_id, context_id=context_id, state=STATE_WORKING, history=history
+    async def artifact(text: str, *, append: bool, last: bool) -> None:
+        event = make_artifact_update_event(
+            task_id=task_id,
+            context_id=context_id,
+            artifact_id=stream.artifact_id,
+            text=text,
+            append=append,
+            last_chunk=last,
         )
-        await _sse_write(resp, req_id, initial_task)
-    except Exception:
-        return resp
+        await _sse_write(resp, req_id, event)
 
-    # --- Set up streaming callbacks ---
-    async def on_stream(delta: str) -> None:
-        nonlocal chunks_sent
-        try:
-            event = make_artifact_update_event(
+    try:
+        await resp.prepare(request)
+        await _sse_write(resp, req_id, task)
+        stream.ready.set()
+        while (item := await stream.queue.get()) is not None:
+            delta, ack = item
+            if ack.cancelled():
+                continue
+            await artifact(delta, append=bool(stream.delivered), last=False)
+            stream.delivered.append(delta)
+            if not ack.done():
+                ack.set_result(None)
+
+        state = task["status"]["state"]
+        if task["artifacts"]:
+            final_text = task["artifacts"][0]["parts"][0]["text"]
+            prefix = "".join(stream.delivered)
+            append = bool(prefix) and final_text.startswith(prefix)
+            await artifact(
+                final_text[len(prefix) :] if append else final_text, append=append, last=True
+            )
+        elif stream.delivered:
+            await artifact("", append=True, last=True)
+        await _sse_write(
+            resp,
+            req_id,
+            make_status_update_event(
                 task_id=task_id,
                 context_id=context_id,
-                artifact_id=artifact_id,
-                text=delta,
-                append=(chunks_sent > 0),
-                last_chunk=False,
-            )
-            await _sse_write(resp, req_id, event)
-            chunks_sent += 1
-            collected.append(delta)
-        except Exception:
-            pass
-
-    async def on_stream_end(*, resuming: bool) -> None:
-        pass
-
-    # --- Run the agent ---
-    full_text = ""
-    state = STATE_COMPLETED
-
-    try:
-        response = await asyncio.wait_for(
-            agent_loop.process_direct(
-                content=text,
-                session_key=f"a2a:{context_id}",
-                channel="a2a",
-                chat_id=context_id,
-                on_stream=on_stream,
-                on_stream_end=on_stream_end,
+                state=state,
+                final=True,
             ),
-            timeout=timeout,
         )
-
-        final_text = _response_text(response)
-        if not final_text or not final_text.strip():
-            final_text = EMPTY_FINAL_RESPONSE_MESSAGE
-
-        if chunks_sent == 0:
-            # No streamed chunks — send one artifact update with the full text.
-            try:
-                event = make_artifact_update_event(
-                    task_id=task_id,
-                    context_id=context_id,
-                    artifact_id=artifact_id,
-                    text=final_text,
-                    append=False,
-                    last_chunk=True,
-                )
-                await _sse_write(resp, req_id, event)
-            except Exception:
-                pass
-            full_text = final_text
-        else:
-            full_text = "".join(collected)
-    except TimeoutError:
-        logger.warning("A2A stream timed out for context_id={}", context_id)
-        state = STATE_FAILED
-        full_text = "Request timed out."
-    except Exception:
-        logger.exception("A2A stream failed for context_id={}", context_id)
-        state = STATE_FAILED
-        full_text = "Internal error processing request."
-
-    # --- Build and store the final task ---
-    agent_msg = make_message(
-        role="agent",
-        text=full_text,
-        message_id=uuid.uuid4().hex,
-        context_id=context_id,
-        task_id=task_id,
-    )
-    history.append(agent_msg)
-
-    stored_task = make_task(
-        task_id=task_id,
-        context_id=context_id,
-        state=state,
-        agent_text=full_text,
-        history=history,
-    )
-    _store_task(request.app, stored_task)
-
-    # --- Send final status-update ---
-    try:
-        status_event = make_status_update_event(
-            task_id=task_id, context_id=context_id, state=state, final=True
-        )
-        await _sse_write(resp, req_id, status_event)
-    except Exception:
-        pass
-
-    try:
         await resp.write_eof()
-    except Exception:
-        pass
+    finally:
+        if not worker.done():
+            worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
     return resp
 
 
@@ -483,6 +456,9 @@ def register_a2a_routes(
     app[A2A_AGENT_LOOP_KEY] = agent_loop
     app[A2A_CARD_KEY] = card
     app[A2A_TASKS_KEY] = {}
+    app[A2A_WORKERS_KEY] = {}
+    app[A2A_LOCKS_KEY] = WeakValueDictionary()
+    app.on_shutdown.append(_stop_workers)
     app[A2A_TIMEOUT_KEY] = timeout
     app[A2A_MAX_TASKS_KEY] = max_tasks
     app[A2A_STREAMING_KEY] = streaming

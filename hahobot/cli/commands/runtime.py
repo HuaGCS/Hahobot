@@ -80,122 +80,14 @@ def _onboard_plugins(config_path: Path) -> None:
     )
 
 
-def _make_single_provider(
-    config: Config,
-    *,
-    model: str,
-    provider_name: str | None = None,
-):
-    """Create one provider instance from config."""
-    from hahobot.providers.base import GenerationSettings
-    from hahobot.providers.registry import find_by_name
-
-    resolved_provider_name = provider_name or config.get_provider_name(model)
-    spec = find_by_name(resolved_provider_name) if resolved_provider_name else None
-    if provider_name and spec is None:
-        console.print(f"[red]Error: Unknown provider: {provider_name}[/red]")
-        raise typer.Exit(1)
-
-    if spec is not None:
-        p = getattr(config.providers, spec.name, None)
-    else:
-        p = config.get_provider(model)
-    backend = spec.backend if spec else "openai_compat"
-    api_base = None
-    if p and p.api_base:
-        api_base = p.api_base
-    elif spec and (spec.is_gateway or spec.is_local) and spec.default_api_base:
-        api_base = spec.default_api_base
-
-    # --- validation ---
-    if backend == "azure_openai":
-        if not p or not p.api_key or not p.api_base:
-            console.print("[red]Error: Azure OpenAI requires api_key and api_base.[/red]")
-            console.print("Set them in ~/.hahobot/config.json under providers.azure_openai section")
-            console.print("Use the model field to specify the deployment name.")
-            raise typer.Exit(1)
-    elif backend == "openai_compat" and not model.startswith("bedrock/"):
-        needs_key = not (p and p.api_key)
-        exempt = spec and (spec.is_oauth or spec.is_local or spec.is_direct)
-        if needs_key and not exempt:
-            console.print("[red]Error: No API key configured.[/red]")
-            console.print("Set one in ~/.hahobot/config.json under providers section")
-            raise typer.Exit(1)
-
-    # --- instantiation by backend ---
-    if backend == "openai_codex":
-        from hahobot.providers.openai_codex_provider import OpenAICodexProvider
-
-        provider = OpenAICodexProvider(default_model=model)
-    elif backend == "azure_openai":
-        from hahobot.providers.azure_openai_provider import AzureOpenAIProvider
-
-        provider = AzureOpenAIProvider(
-            api_key=p.api_key,
-            api_base=p.api_base,
-            default_model=model,
-        )
-    elif backend == "github_copilot":
-        from hahobot.providers.github_copilot_provider import GitHubCopilotProvider
-
-        provider = GitHubCopilotProvider(default_model=model)
-    elif backend == "anthropic":
-        from hahobot.providers.anthropic_provider import AnthropicProvider
-
-        provider = AnthropicProvider(
-            api_key=p.api_key if p else None,
-            api_base=api_base,
-            default_model=model,
-            extra_headers=p.extra_headers if p else None,
-        )
-    else:
-        from hahobot.providers.openai_compat_provider import OpenAICompatProvider
-
-        provider = OpenAICompatProvider(
-            api_key=p.api_key if p else None,
-            api_base=api_base,
-            default_model=model,
-            extra_headers=p.extra_headers if p else None,
-            spec=spec,
-        )
-
-    defaults = config.agents.defaults
-    provider.generation = GenerationSettings(
-        temperature=defaults.temperature,
-        max_tokens=defaults.max_tokens,
-        reasoning_effort=defaults.reasoning_effort,
-    )
-    return provider
-
-
 def _make_provider(config: Config):
-    """Create the configured LLM provider or provider pool from config."""
-    defaults = config.agents.defaults
-    provider_pool = defaults.provider_pool
-    if provider_pool and provider_pool.targets:
-        from hahobot.providers.pool_provider import ProviderPoolEntry, ProviderPoolProvider
+    from hahobot.bootstrap import make_provider
 
-        entries = [
-            ProviderPoolEntry(
-                name=target.provider,
-                model=target.model,
-                provider=_make_single_provider(
-                    config,
-                    model=target.model or defaults.model,
-                    provider_name=target.provider,
-                ),
-            )
-            for target in provider_pool.targets
-        ]
-        pooled = ProviderPoolProvider(
-            entries,
-            strategy=provider_pool.strategy,
-            default_model=defaults.model,
-        )
-        pooled.generation = entries[0].provider.generation
-        return pooled
-
-    return _make_single_provider(config, model=defaults.model)
+    try:
+        return make_provider(config)
+    except ValueError as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(1) from None
 
 
 def _load_runtime_config(
@@ -205,7 +97,7 @@ def _load_runtime_config(
     quiet: bool = False,
 ) -> Config:
     """Load config and optionally override the active workspace."""
-    from hahobot.config.loader import load_config, resolve_config_env_vars, set_config_path
+    from hahobot.config.loader import load_runtime_config, set_config_path
 
     config_path = None
     if config:
@@ -218,7 +110,7 @@ def _load_runtime_config(
             console.print(f"[dim]Using config: {config_path}[/dim]")
 
     try:
-        loaded = resolve_config_env_vars(load_config(config_path))
+        loaded = load_runtime_config(config_path)
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(1) from None

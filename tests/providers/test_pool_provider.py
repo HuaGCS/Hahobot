@@ -48,7 +48,8 @@ async def test_pool_failover_uses_next_provider_after_error() -> None:
     first = ScriptedProvider(
         [
             LLMResponse(
-                content="401 unauthorized",
+                content="service unavailable",
+                error_status_code=503,
                 finish_reason="error",
                 usage={"prompt_tokens": 5, "completion_tokens": 1},
             )
@@ -190,7 +191,9 @@ async def test_pool_round_robin_rotates_starting_provider() -> None:
 
 @pytest.mark.asyncio
 async def test_pool_round_robin_falls_through_after_selected_provider_error() -> None:
-    first = ScriptedProvider([LLMResponse(content="401 unauthorized", finish_reason="error")])
+    first = ScriptedProvider(
+        [LLMResponse(content="service unavailable", error_status_code=503, finish_reason="error")]
+    )
     second = ScriptedProvider([LLMResponse(content="recovered")])
     pool = ProviderPoolProvider(
         [
@@ -209,31 +212,97 @@ async def test_pool_round_robin_falls_through_after_selected_provider_error() ->
 
 
 @pytest.mark.asyncio
-async def test_pool_stream_failover_discards_failed_partial_deltas() -> None:
-    first = ScriptedProvider([LLMResponse(content="bad stream", finish_reason="error")])
-    second = ScriptedProvider([LLMResponse(content="good stream")])
-    pool = ProviderPoolProvider(
-        [
-            ProviderPoolEntry(name="openrouter", provider=first),
-            ProviderPoolEntry(name="deepseek", provider=second),
-        ],
-        strategy="failover",
-        default_model="stream-model",
-    )
-    deltas: list[str] = []
+@pytest.mark.parametrize("first_target", [True, False])
+async def test_pool_forwards_deltas_immediately_and_never_replays_after_output(first_target):
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    deltas = []
 
-    async def _on_retry_wait(_message: str) -> None:
+    class InterruptedStream(ScriptedProvider):
+        async def chat_stream(self, *, on_content_delta, **kwargs):
+            self.calls += 1
+            await on_content_delta("partial")
+            started.set()
+            await finish.wait()
+            return LLMResponse(
+                content="stream timeout", finish_reason="error", error_kind="timeout"
+            )
+
+    interrupted = InterruptedStream([])
+    other = ScriptedProvider([RuntimeError("connection reset")])
+    entries = [ProviderPoolEntry("first", interrupted), ProviderPoolEntry("other", other)]
+    pool = ProviderPoolProvider(entries if first_target else entries[::-1])
+    task = asyncio.create_task(
+        pool.chat_stream_with_retry(
+            messages=[],
+            on_content_delta=lambda d: _collect_delta(deltas, d),
+            retry_mode="persistent",
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        assert deltas == ["partial"]
+    finally:
+        finish.set()
+        response = await asyncio.wait_for(task, 1)
+
+    assert response.error_kind == "timeout"
+    assert interrupted.calls == 1
+    assert other.calls == (0 if first_target else 1)
+    assert deltas == ["partial"]
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422, 429])
+async def test_pool_deterministic_client_errors_stop_at_current_target(status):
+    error = LLMResponse(
+        content="invalid parameter: timeout",
+        finish_reason="error",
+        error_status_code=status,
+        error_code="insufficient_quota" if status == 429 else None,
+    )
+    first, second = ScriptedProvider([error]), ScriptedProvider([])
+    pool = ProviderPoolProvider([ProviderPoolEntry("a", first), ProviderPoolEntry("b", second)])
+
+    assert await pool.chat_with_retry(messages=[], retry_mode="persistent") is error
+    assert (first.calls, second.calls) == (1, 0)
+
+
+async def test_pool_skips_cooling_targets_and_resumes_after_cooldown(monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr("hahobot.providers.pool_provider.monotonic", lambda: now)
+    error = LLMResponse(content="busy", finish_reason="error", error_status_code=503)
+    first = ScriptedProvider([error, LLMResponse(content="primary")])
+    second = ScriptedProvider([LLMResponse(content="fallback"), error])
+    pool = ProviderPoolProvider([ProviderPoolEntry("a", first), ProviderPoolEntry("b", second)])
+
+    assert (await pool.chat([])).content == "fallback"
+    assert await pool.chat([]) is error
+    backoff = await pool.chat([])
+    assert backoff.error_status_code == 503
+    assert backoff.retry_after == 30
+    assert (first.calls, second.calls) == (1, 2)
+    now += backoff.retry_after
+    assert (await pool.chat([])).content == "primary"
+
+
+async def test_only_final_target_spends_persistent_retry_budget(monkeypatch):
+    error = LLMResponse(content="busy", finish_reason="error", error_status_code=503)
+    first = ScriptedProvider([error])
+    second = ScriptedProvider([error, LLMResponse(content="ready")])
+    pool = ProviderPoolProvider([ProviderPoolEntry("a", first), ProviderPoolEntry("b", second)])
+    progress = []
+
+    async def wait_message(message):
+        progress.append(message)
+
+    async def no_sleep(_delay):
         return None
 
-    response = await pool.chat_stream_with_retry(
-        messages=[{"role": "user", "content": "hello"}],
-        on_content_delta=lambda delta: _collect_delta(deltas, delta),
-        retry_mode="persistent",
-        on_retry_wait=_on_retry_wait,
-    )
-
-    assert response.content == "good stream"
-    assert "".join(deltas) == "good stream"
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    result = await pool.chat_with_retry([], retry_mode="persistent", on_retry_wait=wait_message)
+    assert result.content == "ready"
+    assert (first.calls, second.calls) == (1, 2)
+    assert len(progress) == 1 and "persistent retry" in progress[0]
 
 
 @pytest.mark.asyncio
@@ -261,3 +330,47 @@ async def test_pool_generation_settings_propagate_to_children() -> None:
 async def _collect_delta(deltas: list[str], delta: str) -> None:
     deltas.append(delta)
     await asyncio.sleep(0)
+
+
+async def test_callback_failure_does_not_replay_or_cool_healthy_target():
+    first = ScriptedProvider([LLMResponse(content="first"), LLMResponse(content="still healthy")])
+    second = ScriptedProvider([])
+    pool = ProviderPoolProvider([ProviderPoolEntry("a", first), ProviderPoolEntry("b", second)])
+    delivered = []
+
+    async def broken_sink(delta):
+        delivered.append(delta)
+        raise ConnectionError("client disconnected")
+
+    failed = await pool.chat_stream_with_retry(
+        [], on_content_delta=broken_sink, retry_mode="persistent"
+    )
+    assert failed.finish_reason == "error" and len(delivered) == 1
+    assert (await pool.chat([])).content == "still healthy"
+    assert (first.calls, second.calls) == (2, 0)
+
+
+async def test_concurrent_failover_skips_target_cooled_during_primary_attempt():
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    error = LLMResponse(content="busy", finish_reason="error", error_status_code=503)
+
+    class BlockFirst(ScriptedProvider):
+        async def chat(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                first_started.set()
+                await release_first.wait()
+            return error
+
+    first, second = BlockFirst([]), ScriptedProvider([error])
+    pool = ProviderPoolProvider([ProviderPoolEntry("a", first), ProviderPoolEntry("b", second)])
+    task = asyncio.create_task(pool.chat([]))
+    try:
+        await asyncio.wait_for(first_started.wait(), 1)
+        assert await pool.chat([]) is error
+    finally:
+        release_first.set()
+        assert await asyncio.wait_for(task, 1) is error
+    assert (first.calls, second.calls) == (2, 1)
+    assert (await pool.chat([])).retry_after is not None

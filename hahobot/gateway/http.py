@@ -13,9 +13,10 @@ from markupsafe import Markup
 
 from hahobot.agent.memory_metadata import load_persona_memory_layer_status
 from hahobot.agent.personas import DEFAULT_PERSONA
-from hahobot.config.loader import load_config
+from hahobot.config.loader import load_runtime_config
 from hahobot.gateway.admin import register_admin_routes, update_admin_runtime_workspace
 from hahobot.gateway.admin.base import _require_admin_auth, _require_admin_enabled
+from hahobot.gateway.admin.constants import _ADMIN_WORKSPACE_KEY
 from hahobot.gateway.admin.security import _require_csrf
 from hahobot.gateway.runtime_status import GatewayRuntimeStatusTracker
 from hahobot.gateway.webui import register_webui_routes
@@ -267,7 +268,7 @@ def create_http_app(
         if config_path is None:
             raise web.HTTPNotFound()
 
-        config = load_config(config_path)
+        config = load_runtime_config(config_path)
         status_cfg = config.gateway.status
         if not status_cfg.enabled:
             raise web.HTTPNotFound()
@@ -290,7 +291,7 @@ def create_http_app(
                 else _default_heartbeat_snapshot()
             )
             html = _render_status_page(
-                workspace=workspace,
+                workspace=request.app.get(_ADMIN_WORKSPACE_KEY),
                 runtime_snapshot=runtime_tracker.snapshot(star_snapshot),
                 heartbeat_snapshot=heartbeat_snapshot,
                 admin_enabled=config.gateway.admin.enabled,

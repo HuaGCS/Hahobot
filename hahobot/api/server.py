@@ -1,7 +1,7 @@
-"""OpenAI-compatible HTTP API server for a fixed hahobot session.
+"""OpenAI-compatible HTTP API server for hahobot sessions.
 
 Provides /v1/chat/completions and /v1/models endpoints.
-All requests route to a single persistent API session.
+Requests share the default API session unless they specify a session_id.
 """
 
 from __future__ import annotations
@@ -17,11 +17,13 @@ import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
+from weakref import WeakValueDictionary
 
 from aiohttp import web
 from aiohttp.web_request import FileField
 from loguru import logger
 
+from hahobot.agent.run_runtime import capture_direct_result
 from hahobot.utils.runtime import EMPTY_FINAL_RESPONSE_MESSAGE
 
 API_SESSION_KEY = "api:default"
@@ -29,8 +31,7 @@ API_CHAT_ID = "default"
 AGENT_LOOP_KEY = web.AppKey("agent_loop", Any)
 MODEL_NAME_KEY = web.AppKey("model_name", str)
 REQUEST_TIMEOUT_KEY = web.AppKey("request_timeout", float)
-SESSION_LOCKS_KEY = web.AppKey("session_locks", dict[str, asyncio.Lock])
-MAX_SESSION_LOCKS_KEY = web.AppKey("max_session_locks", int)
+SESSION_LOCKS_KEY = web.AppKey("session_locks", WeakValueDictionary)
 _MISSING = object()
 _API_CLIENT_MAX_SIZE = 16 * 1024**2
 _MAX_INLINE_FILE_BYTES = 2 * 1024**2
@@ -432,71 +433,40 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
     if (requested_model := body.get("model")) and requested_model != model_name:
         return _error_json(400, f"Only configured model '{model_name}' is available")
 
-    session_key = f"api:{body['session_id']}" if body.get("session_id") else API_SESSION_KEY
+    session_id = body.get("session_id", "default")
+    if not isinstance(session_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", session_id
+    ):
+        return _error_json(
+            400,
+            "session_id must be 1–128 ASCII letters, digits, underscores, dots or hyphens and cannot start with a dot.",
+        )
+    session_key = f"api:{session_id}"
     session_locks = _app_value(request.app, SESSION_LOCKS_KEY, "session_locks", {})
     session_lock = session_locks.setdefault(session_key, asyncio.Lock())
 
-    # Prune unlocked entries when the cache grows too large.
-    max_locks = _app_value(request.app, MAX_SESSION_LOCKS_KEY, "_max_session_locks", 1024)
-    if len(session_locks) > max_locks:
-        to_remove = [k for k, v in session_locks.items() if not v.locked()]
-        for k in to_remove[: len(session_locks) - max_locks]:
-            session_locks.pop(k, None)
-
-    logger.info("API request session_key={} content={}", session_key, user_content[:80])
-
-    fallback = EMPTY_FINAL_RESPONSE_MESSAGE
-
+    logger.info("API request session_key={}", session_key)
     try:
-        async with session_lock:
-            try:
-                response = await asyncio.wait_for(
+        async with asyncio.timeout(timeout_s):
+            async with session_lock:
+                response, details = await capture_direct_result(
                     agent_loop.process_direct(
                         content=user_content,
                         session_key=session_key,
                         channel="api",
                         chat_id=API_CHAT_ID,
-                    ),
-                    timeout=timeout_s,
+                    )
                 )
-                response_text = _response_text(response)
-
-                if not response_text or not response_text.strip():
-                    logger.warning(
-                        "Empty response for session {}, retrying",
-                        session_key,
-                    )
-                    retry_response = await asyncio.wait_for(
-                        agent_loop.process_direct(
-                            content=user_content,
-                            session_key=session_key,
-                            channel="api",
-                            chat_id=API_CHAT_ID,
-                        ),
-                        timeout=timeout_s,
-                    )
-                    response_text = _response_text(retry_response)
-                    if not response_text or not response_text.strip():
-                        logger.warning(
-                            "Empty response after retry for session {}, using fallback",
-                            session_key,
-                        )
-                        response_text = fallback
-
-            except TimeoutError:
-                return _error_json(504, f"Request timed out after {timeout_s}s")
-            except Exception:
-                logger.exception("Error processing request for session {}", session_key)
-                return _error_json(500, "Internal server error", err_type="server_error")
+        response_text = _response_text(response)
+        if not response_text.strip():
+            response_text = EMPTY_FINAL_RESPONSE_MESSAGE
+    except TimeoutError:
+        return _error_json(504, f"Request timed out after {timeout_s}s")
     except Exception:
-        logger.exception("Unexpected API lock error for session {}", session_key)
+        logger.exception("Error processing request for session {}", session_key)
         return _error_json(500, "Internal server error", err_type="server_error")
 
-    return web.json_response(
-        _chat_completion_response(
-            response_text, model_name, getattr(agent_loop, "_last_usage", None)
-        )
-    )
+    return web.json_response(_chat_completion_response(response_text, model_name, details.usage))
 
 
 async def handle_models(request: web.Request) -> web.Response:
@@ -552,12 +522,8 @@ def create_app(
     app[AGENT_LOOP_KEY] = agent_loop
     app[MODEL_NAME_KEY] = model_name
     app[REQUEST_TIMEOUT_KEY] = request_timeout
-    # Bounded session lock cache to prevent unbounded memory growth.
-    # Uses a simple LRU-style dict: when the cache exceeds the limit, the
-    # oldest entries (those not currently held) are pruned.
-    max_session_locks = 1024
-    app[SESSION_LOCKS_KEY] = {}  # per-user locks, keyed by session_key
-    app[MAX_SESSION_LOCKS_KEY] = max_session_locks
+    # Each owner and waiter retains its lock until its turn finishes.
+    app[SESSION_LOCKS_KEY] = WeakValueDictionary()
 
     auth_key = (auth_key or "").strip()
     if auth_key:

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from time import monotonic
 from typing import Any
 
 from loguru import logger
 
-from hahobot.providers.base import GenerationSettings, LLMProvider, LLMResponse
+from hahobot.providers.base import GenerationSettings, LLMProvider, LLMResponse, StreamDelivery
 
 
 @dataclass(slots=True)
@@ -24,6 +26,8 @@ class ProviderPoolEntry:
 class ProviderPoolProvider(LLMProvider):
     """Route requests across multiple providers."""
 
+    _TARGET_COOLDOWN_S = 30.0
+
     def __init__(
         self,
         entries: list[ProviderPoolEntry],
@@ -37,6 +41,7 @@ class ProviderPoolProvider(LLMProvider):
         self.strategy = strategy
         self._default_model = default_model or entries[0].provider.get_default_model()
         self._selection_lock = asyncio.Lock()
+        self._cooldown_until: dict[int, float] = {}
         self._round_robin_index = 0
         self._generation = GenerationSettings()
         self._last_successful_entry = entries[0]
@@ -93,58 +98,34 @@ class ProviderPoolProvider(LLMProvider):
             if entry.model is None and hasattr(entry.provider, "default_model"):
                 entry.provider.default_model = value
 
-    async def _ordered_entries(self) -> list[ProviderPoolEntry]:
-        if self.strategy != "round_robin" or len(self.entries) <= 1:
-            return list(self.entries)
+    async def _ordered_entries(self) -> tuple[list[ProviderPoolEntry], float]:
         async with self._selection_lock:
-            start = self._round_robin_index % len(self.entries)
-            self._round_robin_index = (self._round_robin_index + 1) % len(self.entries)
-        return [*self.entries[start:], *self.entries[:start]]
+            now = monotonic()
+            ready = [e for e in self.entries if self._cooldown_until.get(id(e), 0) <= now]
+            if not ready:
+                return [], min(self._cooldown_until.values()) - now
+            if self.strategy == "round_robin":
+                start = self._round_robin_index % len(ready)
+                self._round_robin_index = (start + 1) % len(ready)
+                ready = ready[start:] + ready[:start]
+            return ready, 0.0
 
-    def _resolve_model(self, entry: ProviderPoolEntry, requested_model: str | None) -> str:
-        return entry.model or requested_model or self.default_model
+    async def _mark_success(self, entry: ProviderPoolEntry) -> None:
+        async with self._selection_lock:
+            self._cooldown_until.pop(id(entry), None)
+            self._last_successful_entry = entry
+            self.api_key = entry.provider.api_key
+            self.api_base = entry.provider.api_base
 
-    def _mark_success(self, entry: ProviderPoolEntry) -> None:
-        self._last_successful_entry = entry
-        self.api_key = entry.provider.api_key
-        self.api_base = entry.provider.api_base
-
-    async def _run_attempt(
-        self,
-        entry: ProviderPoolEntry,
-        *,
-        streaming: bool,
-        use_retry: bool,
-        on_content_delta: Callable[[str], Awaitable[None]] | None = None,
-        **kwargs: Any,
-    ) -> tuple[LLMResponse, list[str]]:
-        method_name = {
-            (False, False): "chat",
-            (False, True): "chat_with_retry",
-            (True, False): "chat_stream",
-            (True, True): "chat_stream_with_retry",
-        }[(streaming, use_retry)]
-        method = getattr(entry.provider, method_name)
-        deltas: list[str] = []
-        call_kwargs = dict(kwargs)
-
-        if streaming:
-            if on_content_delta is None or len(self.entries) <= 1:
-                call_kwargs["on_content_delta"] = on_content_delta
-            else:
-
-                async def _buffer(delta: str) -> None:
-                    deltas.append(delta)
-
-                call_kwargs["on_content_delta"] = _buffer
-
-        try:
-            response = await method(**call_kwargs)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            response = self._error_response(exc)
-        return response, deltas
+    @classmethod
+    def _can_fail_over(cls, response: LLMResponse) -> bool:
+        if response.error_status_code is not None or response.error_should_retry is not None:
+            return cls._is_transient_response(response)
+        # Older adapters sometimes return an HTTP status only in the error text.
+        status = re.search(r"(?:^|\bHTTP\s+|\bError:\s*)(4\d\d)\b", response.content or "", re.I)
+        if status:
+            return cls._is_transient_response(replace(response, error_status_code=int(status[1])))
+        return True
 
     async def _dispatch(
         self,
@@ -154,28 +135,54 @@ class ProviderPoolProvider(LLMProvider):
         on_content_delta: Callable[[str], Awaitable[None]] | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        last_response: LLMResponse | None = None
-        ordered = await self._ordered_entries()
+        ordered, retry_after = await self._ordered_entries()
+        if not ordered:
+            return LLMResponse(
+                content="All provider pool targets are cooling down.",
+                finish_reason="error",
+                error_status_code=503,
+                retry_after=retry_after,
+            )
+        delivery = StreamDelivery.track(on_content_delta)
+        if streaming:
+            kwargs["on_content_delta"] = delivery
+        method_name = "chat_stream" if streaming else "chat"
+        if use_retry:
+            method_name += "_with_retry"
 
         for index, entry in enumerate(ordered, start=1):
-            resolved_model = self._resolve_model(entry, kwargs.get("model"))
-            response, deltas = await self._run_attempt(
-                entry,
-                streaming=streaming,
-                use_retry=use_retry,
-                on_content_delta=on_content_delta,
-                **{**kwargs, "model": resolved_model},
-            )
-            if response.finish_reason != "error" and not self._is_blank_retryable_response(
-                response
-            ):
-                self._mark_success(entry)
-                if streaming and on_content_delta and deltas:
-                    for delta in deltas:
-                        await on_content_delta(delta)
+            # Another request can trip a fallback while our primary is in flight.
+            if index > 1 and self._cooldown_until.get(id(entry), 0) > monotonic():
+                continue
+            resolved_model = entry.model or kwargs.get("model") or self.default_model
+            call_kwargs = {**kwargs, "model": resolved_model}
+            # Let healthy alternatives run immediately. Only the final target
+            # spends the caller's retry budget; each attempt still reports usage.
+            if use_retry and index < len(ordered):
+                call_kwargs["retry_mode"] = "single_attempt"
+            try:
+                response = await getattr(entry.provider, method_name)(**call_kwargs)
+            except Exception as exc:
+                response = self._error_response(exc)
+
+            if delivery is not None and delivery.callback_failed:
+                return response
+            if response.finish_reason == "error":
+                if not self._can_fail_over(response):
+                    return response
+            elif not self._is_blank_retryable_response(response):
+                await self._mark_success(entry)
                 return response
 
-            last_response = response
+            hint = self._extract_retry_after_from_response(response) or 0.0
+            cooldown = min(self._MAX_RETRY_AFTER, max(self._TARGET_COOLDOWN_S, hint))
+            async with self._selection_lock:
+                self._cooldown_until[id(entry)] = max(
+                    self._cooldown_until.get(id(entry), 0), monotonic() + cooldown
+                )
+
+            if delivery is not None and delivery.started:
+                return response
             if index < len(ordered):
                 logger.warning(
                     "Provider pool {} failed on {} (model: {}), trying next target: {}",
@@ -184,11 +191,7 @@ class ProviderPoolProvider(LLMProvider):
                     resolved_model,
                     (response.content or "")[:160],
                 )
-
-        return last_response or LLMResponse(
-            content="Error calling LLM: provider pool is empty",
-            finish_reason="error",
-        )
+        return response
 
     async def chat(
         self,

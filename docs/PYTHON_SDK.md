@@ -1,20 +1,18 @@
 # Python SDK
 
-> **Note:** This interface ships as part of the hahobot `v0.1.0` release.
-
-Use nanobot programmatically — load config, run the agent, get results.
+Use hahobot programmatically — load config, run the agent, get results.
 
 ## Quick Start
 
 ```python
 import asyncio
-from nanobot import Nanobot
+from hahobot import Hahobot
 
 
 async def main():
-    bot = Nanobot.from_config()
-    result = await bot.run("What time is it in Tokyo?")
-    print(result.content)
+    async with Hahobot.from_config() as bot:
+        result = await bot.run("What time is it in Tokyo?")
+        print(result.content)
 
 
 asyncio.run(main())
@@ -22,13 +20,13 @@ asyncio.run(main())
 
 ## API
 
-### `Nanobot.from_config(config_path?, *, workspace?)`
+### `Hahobot.from_config(config_path?, *, workspace?)`
 
-Create a `Nanobot` from a config file.
+Create a `Hahobot` from a config file.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
-| `config_path` | `str \| Path \| None` | `None` | Path to `config.json`. Defaults to `~/.nanobot/config.json`. |
+| `config_path` | `str \| Path \| None` | `None` | Path to `config.json`. Defaults to `~/.hahobot/config.json`. |
 | `workspace` | `str \| Path \| None` | `None` | Override workspace directory from config. |
 
 Raises `FileNotFoundError` if an explicit path doesn't exist.
@@ -55,7 +53,7 @@ await bot.run("hi", session_key="user-bob")
 |-------|------|-------------|
 | `content` | `str` | The agent's final text response. |
 | `tools_used` | `list[str]` | Tool names invoked during the run. |
-| `messages` | `list[dict]` | Raw message history (for debugging). |
+| `messages` | `list[dict]` | Current input and the messages generated in this run, including assistant tool calls and tool results. |
 
 ## Hooks
 
@@ -67,15 +65,15 @@ Subclass `AgentHook` and override any method:
 |--------|------|
 | `before_iteration(ctx)` | Before each LLM call |
 | `on_stream(ctx, delta)` | On each streamed token |
-| `on_stream_end(ctx)` | When streaming finishes |
+| `on_stream_end(ctx, *, resuming)` | When streaming finishes |
 | `before_execute_tools(ctx)` | Before tool execution (inspect `ctx.tool_calls`) |
-| `after_iteration(ctx, response)` | After each LLM response |
+| `after_iteration(ctx)` | After each LLM response |
 | `finalize_content(ctx, content)` | Transform final output text |
 
 ### Example: Audit Hook
 
 ```python
-from nanobot.agent import AgentHook, AgentHookContext
+from hahobot.agent import AgentHook, AgentHookContext
 
 
 class AuditHook(AgentHook):
@@ -117,30 +115,24 @@ class Censor(AgentHook):
 
 ```python
 import asyncio
-from nanobot import Nanobot
-from nanobot.agent import AgentHook, AgentHookContext
+import time
+from hahobot import Hahobot
+from hahobot.agent import AgentHook, AgentHookContext
 
 
 class TimingHook(AgentHook):
     async def before_iteration(self, ctx: AgentHookContext) -> None:
-        import time
+        self.started = time.monotonic()
 
-        ctx.metadata["_t0"] = time.time()
-
-    async def after_iteration(self, ctx, response) -> None:
-        import time
-
-        elapsed = time.time() - ctx.metadata.get("_t0", 0)
+    async def after_iteration(self, ctx: AgentHookContext) -> None:
+        elapsed = time.monotonic() - self.started
         print(f"[timing] iteration took {elapsed:.2f}s")
 
 
 async def main():
-    bot = Nanobot.from_config(workspace="/my/project")
-    result = await bot.run(
-        "Explain the main function",
-        hooks=[TimingHook()],
-    )
-    print(result.content)
+    async with Hahobot.from_config(workspace="/my/project") as bot:
+        result = await bot.run("Explain the main function", hooks=[TimingHook()])
+        print(result.content)
 
 
 asyncio.run(main())

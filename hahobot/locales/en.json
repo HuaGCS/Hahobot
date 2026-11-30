@@ -467,6 +467,7 @@
         "admin_config_save_visual": "Save visual config",
         "admin_config_save_raw": "Save raw JSON",
         "admin_config_advanced_title": "Advanced JSON editor",
+        "admin_config_raw_only": "Some required settings come from the process environment. Edit the stored values in the JSON form below.",
         "admin_config_advanced_desc": "Use the raw <code>config.json</code> editor when you need provider credentials, multi-instance channel blocks, or fields not exposed in the visual form.",
         "admin_config_raw_label": "config.json",
         "admin_config_reload_notice": "After saving, this instance immediately force-reloads configuration fields that support hot reload. Each visual field below is tagged as “Hot reload” or “Requires restart”.",

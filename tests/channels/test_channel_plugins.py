@@ -280,7 +280,6 @@ def test_channels_login_sets_custom_config_path(monkeypatch, tmp_path):
     from typer.testing import CliRunner
 
     from hahobot.cli.commands import app
-    from hahobot.config.schema import Config
 
     runner = CliRunner()
     seen: dict[str, object] = {}
@@ -288,9 +287,11 @@ def test_channels_login_sets_custom_config_path(monkeypatch, tmp_path):
 
     class _LoginPlugin(_FakePlugin):
         async def login(self, force: bool = False) -> bool:
+            seen["token"] = self.config["token"]
             return True
 
-    monkeypatch.setattr("hahobot.config.loader.load_config", lambda config_path=None: Config())
+    monkeypatch.setenv("PLUGIN_TOKEN", "resolved-plugin-token")
+    config_path.write_text('{"channels":{"fakeplugin":{"token":"${PLUGIN_TOKEN}"}}}')
     monkeypatch.setattr(
         "hahobot.config.loader.set_config_path",
         lambda path: seen.__setitem__("config_path", path),
@@ -304,6 +305,7 @@ def test_channels_login_sets_custom_config_path(monkeypatch, tmp_path):
 
     assert result.exit_code == 0
     assert seen["config_path"] == config_path.resolve()
+    assert seen["token"] == "resolved-plugin-token"
 
 
 def test_channels_status_sets_custom_config_path(monkeypatch, tmp_path):

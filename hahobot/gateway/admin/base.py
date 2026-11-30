@@ -16,7 +16,7 @@ from markupsafe import Markup
 
 from hahobot.agent.i18n import language_label, normalize_language_code
 from hahobot.agent.i18n import text as i18n_text
-from hahobot.config.loader import _migrate_config, load_config
+from hahobot.config.loader import _migrate_config, load_runtime_config
 from hahobot.config.schema import Config
 from hahobot.gateway.admin.constants import (
     _ADMIN_CONFIG_PATH_KEY,
@@ -50,7 +50,7 @@ def _runtime_workspace(request: web.Request) -> Path:
 
 
 def _load_current_config(request: web.Request) -> Config:
-    return load_config(_current_config_path(request))
+    return load_runtime_config(_current_config_path(request))
 
 
 def _load_raw_config_data(request: web.Request) -> dict[str, Any]:

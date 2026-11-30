@@ -7,6 +7,7 @@ helpers from :mod:`hahobot.providers.openai_responses`.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -14,7 +15,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-from hahobot.providers.base import LLMProvider, LLMResponse
+from hahobot.providers.base import LLMProvider, LLMResponse, iter_stream_with_idle_timeout
 from hahobot.providers.openai_responses import (
     consume_sdk_stream,
     convert_messages,
@@ -72,7 +73,7 @@ class AzureOpenAIProvider(LLMProvider):
         reasoning_effort: str | None = None,
     ) -> bool:
         """Return True when temperature is likely supported for this deployment."""
-        if reasoning_effort:
+        if reasoning_effort and reasoning_effort.lower() != "none":
             return False
         name = deployment_name.lower()
         return not any(token in name for token in ("gpt-5", "o1", "o3", "o4"))
@@ -103,7 +104,7 @@ class AzureOpenAIProvider(LLMProvider):
         if self._supports_temperature(deployment, reasoning_effort):
             body["temperature"] = temperature
 
-        if reasoning_effort:
+        if reasoning_effort and reasoning_effort.lower() != "none":
             body["reasoning"] = {"effort": reasoning_effort}
             body["include"] = ["reasoning.encrypted_content"]
 
@@ -176,7 +177,9 @@ class AzureOpenAIProvider(LLMProvider):
         body["stream"] = True
 
         try:
-            stream = await self._client.responses.create(**body)
+            idle_timeout = self._stream_idle_timeout_s()
+            async with asyncio.timeout(idle_timeout):
+                stream = await self._client.responses.create(**body)
             async with stream:
                 (
                     content,
@@ -184,7 +187,9 @@ class AzureOpenAIProvider(LLMProvider):
                     finish_reason,
                     usage,
                     reasoning_content,
-                ) = await consume_sdk_stream(stream, on_content_delta)
+                ) = await consume_sdk_stream(
+                    iter_stream_with_idle_timeout(stream, idle_timeout), on_content_delta
+                )
             return LLMResponse(
                 content=content or None,
                 tool_calls=tool_calls,

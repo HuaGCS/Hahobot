@@ -177,3 +177,95 @@ def test_import_from_top_level():
     assert hahobot.ExternalHookBridge is nanobot.ExternalHookBridge
     assert hahobot.Hahobot is Hahobot
     assert hahobot.RunResult is RunResult
+
+
+def test_sdk_configures_the_shared_runtime(tmp_path):
+    config = _write_config(
+        tmp_path,
+        {
+            "agents": {
+                "defaults": {
+                    "model": "openai/gpt-4.1",
+                    "subagent": {"models": {"research": "test-model"}},
+                    "contextBlockLimit": 17,
+                    "maxToolResultChars": 321,
+                    "providerRetryMode": "persistent",
+                }
+            },
+            "tools": {"web": {"enable": False}},
+        },
+    )
+    loop = Hahobot.from_config(config, workspace=tmp_path)._loop
+    assert loop.subagent_config.models == {"research": "test-model"}
+    assert loop.context_block_limit == 17
+    assert loop.max_tool_result_chars == 321
+    assert loop.provider_retry_mode == "persistent"
+    assert not loop.web_enabled
+
+
+def test_sdk_missing_credential_names_its_target(tmp_path):
+    config = _write_config(
+        tmp_path,
+        {
+            "providers": {},
+            "agents": {"defaults": {"provider": "openai", "model": "gpt-4.1"}},
+        },
+    )
+    with pytest.raises(ValueError, match="No API key configured for 'openai'"):
+        Hahobot.from_config(config, workspace=tmp_path)
+
+
+async def test_run_returns_only_this_turn_and_actual_tool_messages(tmp_path):
+    from hahobot.providers.base import LLMResponse, ToolCallRequest
+
+    (tmp_path / "note.txt").write_text("read from disk")
+    async with Hahobot.from_config(_write_config(tmp_path), workspace=tmp_path) as bot:
+        bot._loop.provider.chat_with_retry = AsyncMock(
+            side_effect=[
+                LLMResponse(content="First reply"),
+                LLMResponse(
+                    content=None,
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="call_1",
+                            name="read_file",
+                            arguments={"path": str(tmp_path / "note.txt")},
+                        )
+                    ],
+                ),
+                LLMResponse(content="Second reply"),
+            ]
+        )
+        await bot.run("First input")
+        result = await bot.run("Read the note")
+    assert result.content == "Second reply"
+    assert result.tools_used == ["read_file"]
+    assert [m["role"] for m in result.messages] == ["user", "assistant", "tool", "assistant"]
+    assert result.messages[0]["content"] == "Read the note"
+    assert result.messages[1]["tool_calls"][0]["function"]["name"] == "read_file"
+    assert "read from disk" in result.messages[2]["content"]
+    assert result.messages[3]["content"] == result.content
+
+
+async def test_message_tool_delivery_keeps_sdk_turn_details(tmp_path):
+    from hahobot.providers.base import LLMResponse, ToolCallRequest
+
+    async with Hahobot.from_config(_write_config(tmp_path), workspace=tmp_path) as bot:
+        sent = AsyncMock()
+        bot._loop.tools.get("message").set_send_callback(sent)
+        bot._loop.provider.chat_with_retry = AsyncMock(
+            side_effect=[
+                LLMResponse(
+                    content=None,
+                    tool_calls=[
+                        ToolCallRequest(id="notify", name="message", arguments={"content": "once"})
+                    ],
+                ),
+                LLMResponse(content="done"),
+            ]
+        )
+        result = await bot.run("Send the notice")
+    sent.assert_awaited_once()
+    assert result.content == ""
+    assert result.tools_used == ["message"]
+    assert [m["role"] for m in result.messages] == ["user", "assistant", "tool", "assistant"]

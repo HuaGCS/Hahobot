@@ -1,6 +1,6 @@
 """Configuration module for hahobot."""
 
-from hahobot.config.loader import get_config_path, load_config
+from hahobot.config.loader import get_config_path, load_config, load_runtime_config
 from hahobot.config.paths import (
     get_bridge_install_dir,
     get_cli_history_path,
@@ -18,6 +18,7 @@ from hahobot.config.schema import Config
 __all__ = [
     "Config",
     "load_config",
+    "load_runtime_config",
     "get_config_path",
     "get_data_dir",
     "get_runtime_subdir",

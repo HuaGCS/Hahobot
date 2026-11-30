@@ -10,6 +10,7 @@
         <span class="pill hot">{{ hot_reload_label }}</span>
         <span class="pill restart">{{ restart_required_label }}</span>
       </div>
+      {% if show_visual %}
       <div class="stat-grid">
         <div class="stat-card">
           <span>{{ sections_label }}</span>
@@ -20,7 +21,9 @@
           <strong>{{ fields_count }}</strong>
         </div>
       </div>
+      {% endif %}
     </div>
+    {% if show_visual %}
     <nav class="card stack">
       <div class="section-head">
         <h2>{{ jump_title }}</h2>
@@ -30,9 +33,11 @@
         {{ jump_links_html }}
       </div>
     </nav>
+    {% endif %}
   </aside>
   <div class="stack">
     {{ restart_card_html }}
+    {% if show_visual %}
     <form method="post" action="/admin/config" class="stack">
       {{ csrf_field }}
       <input type="hidden" name="mode" value="visual">
@@ -41,6 +46,9 @@
         <button type="submit">{{ save_visual_label }}</button>
       </div>
     </form>
+    {% else %}
+    <div class="notice">{{ raw_only_notice }}</div>
+    {% endif %}
     {{ memory_migrate_card_html }}
     <details class="card stack"{% if raw_open %} open{% endif %}>
       <summary>{{ advanced_title }}</summary>

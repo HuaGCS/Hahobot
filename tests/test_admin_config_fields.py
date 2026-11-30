@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from hahobot.config.schema import Config
 from hahobot.gateway.admin.config_view import (
     _config_form_values,
@@ -192,6 +194,18 @@ def test_exec_confirmation_mode_is_registered_as_hot_reloadable_select() -> None
 def test_validate_admin_config_specs_passes() -> None:
     # Must not raise for the shipped specs/locales (gateway startup guard).
     validate_admin_config_specs()
+
+
+def test_validate_admin_config_specs_rejects_unwired_and_repeated_names(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "hahobot.gateway.admin.config_view._CONFIG_SECTIONS",
+        ((_CONFIG_SECTIONS[0][0], _CONFIG_SECTIONS[0][1], ("api_port", "api_port", "typo")),),
+    )
+    with pytest.raises(RuntimeError) as error:
+        validate_admin_config_specs()
+    assert "'api_auth_key' is missing" in str(error.value)
+    assert "unknown field 'typo'" in str(error.value)
+    assert "'api_port' is listed more than once" in str(error.value)
 
 
 def test_serve_process_sections_note_restart() -> None:

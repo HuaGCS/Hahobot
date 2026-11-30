@@ -202,14 +202,37 @@ class WhatsAppChannel(BaseChannel):
         msg_type = data.get("type")
 
         if msg_type == "message":
-            # Incoming message from WhatsApp
-            # Deprecated by whatsapp: old phone number style typically: <phone>@s.whatspp.net
-            pn = data.get("pn", "")
-            # New LID sytle typically:
-            sender = data.get("sender", "")
-            content = data.get("content", "")
-            message_id = data.get("id", "")
+            # The conversation JID is the reply destination. Group authorization uses
+            # only the participant identities supplied by the current bridge.
+            chat_id = data.get("sender", "")
+            if not chat_id:
+                return
+            is_group = chat_id.endswith("@g.us") or data.get("isGroup", False)
+            if is_group and self.config.group_policy == "mention" and not data.get("wasMentioned"):
+                return
 
+            if is_group:
+                identities = (data.get("participant"), data.get("participantAlt"))
+            else:
+                identities = (chat_id, data.get("pn"))
+            phone_id = lid_id = ""
+            for jid in identities:
+                if not isinstance(jid, str) or not jid:
+                    continue
+                user, _, server = jid.partition("@")
+                user = user.split(":")[0]
+                if server in {"s.whatsapp.net", "c.us", "hosted"} or (not is_group and not server):
+                    phone_id = user
+                elif server in {"lid", "lid.whatsapp.net", "hosted.lid"}:
+                    lid_id = user
+
+            sender_id = phone_id or self._lid_to_phone.get(lid_id) or lid_id
+            if not sender_id or not self.is_allowed(sender_id):
+                return
+            if phone_id and lid_id:
+                self._lid_to_phone[lid_id] = phone_id
+
+            message_id = data.get("id", "")
             if message_id:
                 if message_id in self._processed_message_ids:
                     return
@@ -217,42 +240,8 @@ class WhatsAppChannel(BaseChannel):
                 while len(self._processed_message_ids) > 1000:
                     self._processed_message_ids.popitem(last=False)
 
-            # Extract just the phone number or lid as chat_id
-            is_group = data.get("isGroup", False)
-            was_mentioned = data.get("wasMentioned", False)
-
-            if is_group and self.config.group_policy == "mention" and not was_mentioned:
-                return
-
-            # Classify by JID suffix: @s.whatsapp.net = phone, @lid.whatsapp.net = LID
-            # The bridge's pn/sender fields don't consistently map to phone/LID across versions.
-            raw_a = pn or ""
-            raw_b = sender or ""
-            id_a = raw_a.split("@")[0] if "@" in raw_a else raw_a
-            id_b = raw_b.split("@")[0] if "@" in raw_b else raw_b
-
-            phone_id = ""
-            lid_id = ""
-            for raw, extracted in [(raw_a, id_a), (raw_b, id_b)]:
-                if "@s.whatsapp.net" in raw:
-                    phone_id = extracted
-                elif "@lid.whatsapp.net" in raw:
-                    lid_id = extracted
-                elif extracted and not phone_id:
-                    phone_id = extracted  # best guess for bare values
-
-            if phone_id and lid_id:
-                self._lid_to_phone[lid_id] = phone_id
-            sender_id = phone_id or self._lid_to_phone.get(lid_id, "") or lid_id or id_a or id_b
-
-            logger.info(
-                "Sender phone={} lid={} → sender_id={}",
-                phone_id or "(empty)",
-                lid_id or "(empty)",
-                sender_id,
-            )
-
-            # Extract media paths (images/documents/videos downloaded by the bridge)
+            content = data.get("content", "")
+            # Attachments (including voice notes) are downloaded by the bridge.
             media_paths = data.get("media") or []
 
             # Handle voice transcription if it's a voice message
@@ -280,13 +269,13 @@ class WhatsAppChannel(BaseChannel):
 
             await self._handle_message(
                 sender_id=sender_id,
-                chat_id=sender,  # Use full LID for replies
+                chat_id=chat_id,
                 content=content,
                 media=media_paths,
                 metadata={
                     "message_id": message_id,
                     "timestamp": data.get("timestamp"),
-                    "is_group": data.get("isGroup", False),
+                    "is_group": is_group,
                 },
             )
 
@@ -319,7 +308,7 @@ def _ensure_bridge_setup() -> Path:
 
     user_bridge = get_bridge_install_dir()
     dist = user_bridge / "dist"
-    ready = dist / ".media-policy-v1-ready"
+    ready = dist / ".participant-auth-v2-ready"
     modules = [dist / name for name in ("index.js", "server.js", "whatsapp.js", "media.js")]
     # tsc can emit output on failure. Only reuse a successfully completed build.
     if ready.is_file() and all(module.is_file() for module in modules):
@@ -327,7 +316,7 @@ def _ensure_bridge_setup() -> Path:
 
     npm_path = shutil.which("npm")
     if not npm_path:
-        raise RuntimeError("npm not found. Please install Node.js >= 18.")
+        raise RuntimeError("npm not found. Please install Node.js >= 20.18.1.")
 
     # Find source bridge
     current_file = Path(__file__)
@@ -357,7 +346,7 @@ def _ensure_bridge_setup() -> Path:
     )
 
     logger.info("  Installing dependencies...")
-    subprocess.run([npm_path, "install"], cwd=user_bridge, check=True, capture_output=True)
+    subprocess.run([npm_path, "ci"], cwd=user_bridge, check=True, capture_output=True)
 
     logger.info("  Building...")
     subprocess.run([npm_path, "run", "build"], cwd=user_bridge, check=True, capture_output=True)

@@ -37,8 +37,8 @@ def serve(
 
     from loguru import logger
 
-    from hahobot.agent.loop import AgentLoop
     from hahobot.api.server import create_app
+    from hahobot.bootstrap import build_agent_loop
     from hahobot.bus.queue import MessageBus
     from hahobot.config.loader import get_config_path
     from hahobot.session.manager import SessionManager
@@ -58,30 +58,12 @@ def serve(
     bus = MessageBus()
     provider = runtime._make_provider(runtime_config)
     session_manager = SessionManager(runtime_config.workspace_path)
-    agent_loop = AgentLoop(
+    agent_loop = build_agent_loop(
+        runtime_config,
         bus=bus,
         provider=provider,
-        workspace=runtime_config.workspace_path,
         config_path=runtime_config_path,
-        model=runtime_config.agents.defaults.model,
-        max_iterations=runtime_config.agents.defaults.max_tool_iterations,
-        context_window_tokens=runtime_config.agents.defaults.context_window_tokens,
-        context_block_limit=runtime_config.agents.defaults.context_block_limit,
-        max_tool_result_chars=runtime_config.agents.defaults.max_tool_result_chars,
-        provider_retry_mode=runtime_config.agents.defaults.provider_retry_mode,
-        tool_hint_max_length=runtime_config.agents.defaults.tool_hint_max_length,
-        web_config=runtime_config.tools.web,
-        exec_config=runtime_config.tools.exec,
-        memory_config=runtime_config.memory,
-        restrict_to_workspace=runtime_config.tools.restrict_to_workspace,
         session_manager=session_manager,
-        mcp_servers=runtime_config.tools.mcp_servers,
-        channels_config=runtime_config.channels,
-        timezone=runtime_config.agents.defaults.timezone,
-        unified_session=runtime_config.agents.defaults.unified_session,
-        session_ttl_minutes=runtime_config.agents.defaults.session_ttl_minutes,
-        dream_config=runtime_config.agents.defaults.dream,
-        disabled_skills=runtime_config.agents.defaults.disabled_skills,
     )
 
     model_name = runtime_config.agents.defaults.model
@@ -138,10 +120,10 @@ def gateway(
     config: str | None = typer.Option(None, "--config", "-c", help="Path to config file"),
 ):
     """Start the hahobot gateway."""
-    from hahobot.agent.loop import AgentLoop
+    from hahobot.bootstrap import build_agent_loop
     from hahobot.bus.queue import MessageBus
     from hahobot.channels.manager import ChannelManager
-    from hahobot.config.loader import get_config_path, load_config
+    from hahobot.config.loader import get_config_path, load_runtime_config
     from hahobot.cron.service import CronService
     from hahobot.cron.types import CronJob
     from hahobot.gateway.http import GatewayHttpServer
@@ -181,34 +163,14 @@ def gateway(
     cron = CronService(cron_store_path, max_sleep_ms=config.gateway.cron.max_sleep_ms)
 
     # Create agent with cron service
-    agent = AgentLoop(
+    agent = build_agent_loop(
+        config,
         bus=bus,
         provider=provider,
-        workspace=config.workspace_path,
         config_path=runtime_config_path,
-        model=config.agents.defaults.model,
-        max_iterations=config.agents.defaults.max_tool_iterations,
-        context_window_tokens=config.agents.defaults.context_window_tokens,
-        tool_hint_max_length=config.agents.defaults.tool_hint_max_length,
-        brave_api_key=config.tools.web.search.api_key or None,
-        web_proxy=config.tools.web.proxy or None,
-        web_search_provider=config.tools.web.search.provider,
-        web_search_base_url=config.tools.web.search.base_url or None,
-        web_search_max_results=config.tools.web.search.max_results,
-        exec_config=config.tools.exec,
-        image_gen_config=config.tools.image_gen,
-        memory_config=config.memory,
         cron_service=cron,
-        restrict_to_workspace=config.tools.restrict_to_workspace,
         session_manager=session_manager,
-        mcp_servers=config.tools.mcp_servers,
-        channels_config=config.channels,
-        timezone=config.agents.defaults.timezone,
         hooks=[StarOfficeHook(star_office_tracker), GatewayStatusHook(runtime_status_tracker)],
-        unified_session=config.agents.defaults.unified_session,
-        session_ttl_minutes=config.agents.defaults.session_ttl_minutes,
-        dream_config=config.agents.defaults.dream,
-        disabled_skills=config.agents.defaults.disabled_skills,
     )
     runtime_status_tracker.set_model(agent.model)
 
@@ -291,7 +253,7 @@ def gateway(
 
     async def _reload_runtime_state() -> None:
         """Force-reload runtime-configurable state after admin config saves."""
-        reloaded = load_config(runtime_config_path)
+        reloaded = load_runtime_config(runtime_config_path)
         runtime.sync_workspace_templates(reloaded.workspace_path, silent=True)
         await cron.rebind_store_async(reloaded.workspace_path / "cron" / "jobs.json")
         cron.apply_runtime_config(reloaded.gateway.cron.max_sleep_ms)

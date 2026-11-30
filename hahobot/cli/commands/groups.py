@@ -145,7 +145,7 @@ def sessions_compact(
     """Manually run session token consolidation for one saved session."""
     import json
 
-    from hahobot.agent.loop import AgentLoop
+    from hahobot.bootstrap import build_agent_loop
     from hahobot.bus.queue import MessageBus
     from hahobot.cli.session_compactor import compact_session, render_session_compact_text
     from hahobot.config.loader import get_config_path
@@ -162,31 +162,12 @@ def sessions_compact(
 
     provider = runtime._make_provider(loaded)
     runtime_config_path = Path(config).expanduser().resolve() if config else get_config_path()
-    loop = AgentLoop(
+    loop = build_agent_loop(
+        loaded,
         bus=MessageBus(),
         provider=provider,
-        workspace=loaded.workspace_path,
         config_path=runtime_config_path,
-        model=loaded.agents.defaults.model,
-        max_iterations=loaded.agents.defaults.max_tool_iterations,
-        context_window_tokens=loaded.agents.defaults.context_window_tokens,
-        context_block_limit=loaded.agents.defaults.context_block_limit,
-        max_tool_result_chars=loaded.agents.defaults.max_tool_result_chars,
-        provider_retry_mode=loaded.agents.defaults.provider_retry_mode,
-        tool_hint_max_length=loaded.agents.defaults.tool_hint_max_length,
-        web_config=loaded.tools.web,
-        exec_config=loaded.tools.exec,
-        image_gen_config=loaded.tools.image_gen,
-        memory_config=loaded.memory,
-        restrict_to_workspace=loaded.tools.restrict_to_workspace,
         session_manager=manager,
-        mcp_servers=loaded.tools.mcp_servers,
-        channels_config=loaded.channels,
-        timezone=loaded.agents.defaults.timezone,
-        unified_session=loaded.agents.defaults.unified_session,
-        session_ttl_minutes=loaded.agents.defaults.session_ttl_minutes,
-        dream_config=loaded.agents.defaults.dream,
-        disabled_skills=loaded.agents.defaults.disabled_skills,
     )
 
     async def _run_compaction() -> Any:
@@ -580,13 +561,13 @@ def channels_status(
 ):
     """Show channel status."""
     from hahobot.channels.registry import discover_channel_names, load_channel_class
-    from hahobot.config.loader import load_config, set_config_path
+    from hahobot.config.loader import load_runtime_config, set_config_path
 
     resolved_config_path = Path(config_path).expanduser().resolve() if config_path else None
     if resolved_config_path is not None:
         set_config_path(resolved_config_path)
 
-    config = load_config(resolved_config_path)
+    config = load_runtime_config(resolved_config_path)
 
     table = Table(title="Channel Status")
     table.add_column("Channel", style="cyan")
@@ -618,13 +599,13 @@ def channels_login(
 ):
     """Authenticate with a channel via QR code or other interactive login."""
     from hahobot.channels.registry import discover_all
-    from hahobot.config.loader import load_config, set_config_path
+    from hahobot.config.loader import load_runtime_config, set_config_path
 
     resolved_config_path = Path(config_path).expanduser().resolve() if config_path else None
     if resolved_config_path is not None:
         set_config_path(resolved_config_path)
 
-    config = load_config(resolved_config_path)
+    config = load_runtime_config(resolved_config_path)
     channel_cfg = getattr(config.channels, channel_name, None) or {}
 
     # Validate channel exists
@@ -651,9 +632,9 @@ def channels_login(
 def plugins_list():
     """List all discovered channels (built-in and plugins)."""
     from hahobot.channels.registry import discover_all, discover_channel_names
-    from hahobot.config.loader import load_config
+    from hahobot.config.loader import load_runtime_config
 
-    config = load_config()
+    config = load_runtime_config()
     builtin_names = set(discover_channel_names())
     all_channels = discover_all()
 
@@ -684,10 +665,10 @@ def plugins_list():
 @app.command()
 def status():
     """Show hahobot status."""
-    from hahobot.config.loader import get_config_path, load_config
+    from hahobot.config.loader import get_config_path, load_runtime_config
 
     config_path = get_config_path()
-    config = load_config()
+    config = load_runtime_config()
     workspace = config.workspace_path
 
     console.print(f"{__logo__} hahobot Status\n")

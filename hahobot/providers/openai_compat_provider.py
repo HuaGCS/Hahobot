@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import importlib.util
 import os
@@ -30,7 +29,13 @@ else:
         )
     from openai import AsyncOpenAI
 
-from hahobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
+from hahobot.providers.base import (
+    LLMProvider,
+    LLMResponse,
+    StreamDelivery,
+    ToolCallRequest,
+    iter_stream_with_idle_timeout,
+)
 from hahobot.providers.openai_responses import (
     consume_sdk_stream,
     convert_messages,
@@ -122,6 +127,12 @@ def _coerce_dict(value: Any) -> dict[str, Any] | None:
         if isinstance(dumped, dict) and dumped:
             return dumped
     return None
+
+
+def _tool_arguments(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        value = json_repair.loads(value)
+    return value if isinstance(value, dict) else {}
 
 
 def _extract_tc_extras(
@@ -348,6 +359,9 @@ class OpenAICompatProvider(LLMProvider):
         name = model_name.lower()
         return not any(token in name for token in ("gpt-5", "o1", "o3", "o4"))
 
+    def _wire_model(self, model: str) -> str:
+        return model.rsplit("/", 1)[-1] if self._spec and self._spec.strip_model_prefix else model
+
     def _build_kwargs(
         self,
         messages: list[dict[str, Any]],
@@ -362,12 +376,10 @@ class OpenAICompatProvider(LLMProvider):
         spec = self._spec
 
         if spec and spec.supports_prompt_caching:
-            model_name = model or self.default_model
             if any(model_name.lower().startswith(k) for k in ("anthropic/", "claude")):
                 messages, tools = self._apply_cache_control(messages, tools)
 
-        if spec and spec.strip_model_prefix:
-            model_name = model_name.split("/")[-1]
+        model_name = self._wire_model(model_name)
 
         kwargs: dict[str, Any] = {
             "model": model_name,
@@ -526,8 +538,10 @@ class OpenAICompatProvider(LLMProvider):
         tool_choice: str | dict[str, Any] | None,
     ) -> dict[str, Any]:
         """Build a Responses API body for direct OpenAI requests."""
-        model_name = model or self.default_model
-        sanitized_messages = self._sanitize_messages(self._sanitize_empty_content(messages))
+        model_name = self._wire_model(model or self.default_model)
+        # Responses conversion selects the wire fields and splits call_id|item_id.
+        # Chat Completions' short-ID normalization would destroy that pairing.
+        sanitized_messages = self._enforce_role_alternation(self._sanitize_empty_content(messages))
         instructions, input_items = convert_messages(sanitized_messages)
 
         body: dict[str, Any] = {
@@ -715,9 +729,6 @@ class OpenAICompatProvider(LLMProvider):
             for tc in raw_tool_calls:
                 tc_map = self._maybe_mapping(tc) or {}
                 fn = self._maybe_mapping(tc_map.get("function")) or {}
-                args = fn.get("arguments", {})
-                if isinstance(args, str):
-                    args = json_repair.loads(args)
                 ec, prov, fn_prov = _extract_tc_extras(tc)
                 raw_id = str(tc_map.get("id") or _short_tool_id())
                 if not raw_id or raw_id in _seen_tc_ids:
@@ -727,7 +738,7 @@ class OpenAICompatProvider(LLMProvider):
                     ToolCallRequest(
                         id=raw_id,
                         name=str(fn.get("name") or ""),
-                        arguments=args if isinstance(args, dict) else {},
+                        arguments=_tool_arguments(fn.get("arguments")),
                         extra_content=ec,
                         provider_specific_fields=prov,
                         function_provider_specific_fields=fn_prov,
@@ -766,9 +777,6 @@ class OpenAICompatProvider(LLMProvider):
         _seen_tc_ids: set[str] = set()
         tool_calls = []
         for tc in raw_tool_calls:
-            args = tc.function.arguments
-            if isinstance(args, str):
-                args = json_repair.loads(args)
             ec, prov, fn_prov = _extract_tc_extras(tc)
             raw_id = str(getattr(tc, "id", None) or _short_tool_id())
             if not raw_id or raw_id in _seen_tc_ids:
@@ -778,7 +786,7 @@ class OpenAICompatProvider(LLMProvider):
                 ToolCallRequest(
                     id=raw_id,
                     name=tc.function.name,
-                    arguments=args,
+                    arguments=_tool_arguments(tc.function.arguments),
                     extra_content=ec,
                     provider_specific_fields=prov,
                     function_provider_specific_fields=fn_prov,
@@ -904,7 +912,7 @@ class OpenAICompatProvider(LLMProvider):
                 ToolCallRequest(
                     id=b["id"] or _short_tool_id(),
                     name=b["name"],
-                    arguments=json_repair.loads(b["arguments"]) if b["arguments"] else {},
+                    arguments=_tool_arguments(b["arguments"]),
                     extra_content=b.get("extra_content"),
                     provider_specific_fields=b.get("prov"),
                     function_provider_specific_fields=b.get("fn_prov"),
@@ -1032,6 +1040,7 @@ class OpenAICompatProvider(LLMProvider):
         idle_timeout_s = LLMProvider._stream_idle_timeout_s()
         try:
             if self._should_use_responses_api(model, reasoning_effort):
+                delivery = StreamDelivery.track(on_content_delta)
                 try:
                     body = self._build_responses_body(
                         messages,
@@ -1045,17 +1054,6 @@ class OpenAICompatProvider(LLMProvider):
                     body["stream"] = True
                     stream = await self._client.responses.create(**body)
 
-                    async def _timed_stream():
-                        stream_iter = stream.__aiter__()
-                        while True:
-                            try:
-                                yield await asyncio.wait_for(
-                                    stream_iter.__anext__(),
-                                    timeout=idle_timeout_s,
-                                )
-                            except StopAsyncIteration:
-                                break
-
                     async with stream:
                         (
                             content,
@@ -1063,7 +1061,9 @@ class OpenAICompatProvider(LLMProvider):
                             finish_reason,
                             usage,
                             reasoning_content,
-                        ) = await consume_sdk_stream(_timed_stream(), on_content_delta)
+                        ) = await consume_sdk_stream(
+                            iter_stream_with_idle_timeout(stream, idle_timeout_s), delivery
+                        )
                     self._record_responses_success(model, reasoning_effort)
                     return LLMResponse(
                         content=content or None,
@@ -1073,7 +1073,9 @@ class OpenAICompatProvider(LLMProvider):
                         reasoning_content=reasoning_content,
                     )
                 except Exception as responses_error:
-                    if not self._should_fallback_from_responses_error(responses_error):
+                    if (
+                        delivery is not None and delivery.started
+                    ) or not self._should_fallback_from_responses_error(responses_error):
                         raise
                     self._record_responses_failure(model, reasoning_effort)
 
@@ -1090,20 +1092,13 @@ class OpenAICompatProvider(LLMProvider):
             kwargs["stream_options"] = {"include_usage": True}
             stream = await self._client.chat.completions.create(**kwargs)
             chunks: list[Any] = []
-            stream_iter = stream.__aiter__()
-            while True:
-                try:
-                    chunk = await asyncio.wait_for(
-                        stream_iter.__anext__(),
-                        timeout=idle_timeout_s,
-                    )
-                except StopAsyncIteration:
-                    break
-                chunks.append(chunk)
-                if on_content_delta and chunk.choices:
-                    text = getattr(chunk.choices[0].delta, "content", None)
-                    if text:
-                        await on_content_delta(text)
+            async with stream:
+                async for chunk in iter_stream_with_idle_timeout(stream, idle_timeout_s):
+                    chunks.append(chunk)
+                    if on_content_delta and chunk.choices:
+                        text = getattr(chunk.choices[0].delta, "content", None)
+                        if text:
+                            await on_content_delta(text)
             return self._parse_chunks(chunks)
         except TimeoutError:
             return LLMResponse(

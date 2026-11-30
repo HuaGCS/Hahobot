@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -16,6 +17,31 @@ from hahobot.bus.events import InboundMessage, OutboundMessage
 if TYPE_CHECKING:
     from hahobot.agent.loop import AgentLoop
     from hahobot.session.manager import Session
+
+
+@dataclass(slots=True)
+class DirectTurnDetails:
+    """Runner output for this invocation, excluding previous history and system prompts."""
+
+    tools_used: list[str] = field(default_factory=list)
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    usage: dict[str, int] = field(default_factory=dict)
+
+
+_direct_turn: ContextVar[DirectTurnDetails | None] = ContextVar("direct_turn", default=None)
+
+
+async def capture_direct_result(
+    invocation: Awaitable[OutboundMessage | None],
+) -> tuple[OutboundMessage | None, DirectTurnDetails]:
+    """Capture this task's runner result even if the message tool suppresses its reply."""
+    empty = DirectTurnDetails()
+    token = _direct_turn.set(empty)
+    try:
+        response = await invocation
+        return response, _direct_turn.get() or empty
+    finally:
+        _direct_turn.reset(token)
 
 
 class RunRuntimeManager:
@@ -53,6 +79,15 @@ class RunRuntimeManager:
                 sender_id=sender_id,
             )
         )
+        if _direct_turn.get() is not None:
+            # Replace the task-local value so child tasks cannot mutate their parent's result.
+            _direct_turn.set(
+                DirectTurnDetails(
+                    tools_used=result.tools_used,
+                    messages=result.messages[len(initial_messages) :],
+                    usage=result.usage,
+                )
+            )
         self._record_usage_and_logs(result)
         return result.final_content, result.tools_used, result.messages, result.stop_reason
 

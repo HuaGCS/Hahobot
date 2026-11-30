@@ -32,7 +32,9 @@ def test_agent_loop_registers_cron_tool_with_configured_timezone(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_agent_loop_runtime_reload_updates_workspace_and_timezone(tmp_path: Path) -> None:
+async def test_agent_loop_runtime_reload_updates_workspace_and_timezone(
+    tmp_path: Path, monkeypatch
+) -> None:
     bus = MessageBus()
     provider = MagicMock()
     provider.get_default_model.return_value = "test-model"
@@ -57,11 +59,17 @@ async def test_agent_loop_runtime_reload_updates_workspace_and_timezone(tmp_path
     )
 
     updated = Config().bind_config_path(config_path)
-    updated.agents.defaults.workspace = str(reloaded_workspace)
+    updated.agents.defaults.workspace = "${ACTIVE_WORKSPACE}"
+    monkeypatch.delenv("ACTIVE_WORKSPACE", raising=False)
     updated.agents.defaults.timezone = "Asia/Shanghai"
     save_config(updated, config_path)
 
-    await loop.reload_runtime_config(force=True)
+    with pytest.raises(ValueError, match="ACTIVE_WORKSPACE"):
+        await loop.reload_runtime_config(force=True)
+    assert loop.workspace == initial_workspace
+    monkeypatch.setenv("ACTIVE_WORKSPACE", str(reloaded_workspace))
+    await loop.reload_runtime_config()
+    assert "${ACTIVE_WORKSPACE}" in config_path.read_text()
 
     cron_tool = loop.tools.get("cron")
 

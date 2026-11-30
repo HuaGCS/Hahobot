@@ -6,6 +6,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import makeWASocket, {
   DisconnectReason,
+  type WAMessage,
+  type WAMessageContent,
+  jidNormalizedUser,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
@@ -28,6 +31,8 @@ export interface InboundMessage {
   id: string;
   sender: string;
   pn: string;
+  participant?: string;
+  participantAlt?: string;
   content: string;
   timestamp: number;
   isGroup: boolean;
@@ -46,7 +51,8 @@ export interface WhatsAppClientOptions {
 export class WhatsAppClient {
   private sock: any = null;
   private options: WhatsAppClientOptions;
-  private reconnecting = false;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private generation = 0;
   private static readonly FALLBACK_BAILEYS_VERSION: [number, number, number] = [2, 3000, 1033846690];
 
   constructor(options: WhatsAppClientOptions) {
@@ -92,37 +98,47 @@ export class WhatsAppClient {
     }
   }
 
-  private normalizeJid(jid: string | undefined | null): string {
-    return (jid || '').split(':')[0];
-  }
-
-  private wasMentioned(msg: any): boolean {
-    if (!msg?.key?.remoteJid?.endsWith('@g.us')) return false;
-
+  private wasMentioned(message: WAMessageContent): boolean {
     const candidates = [
-      msg?.message?.extendedTextMessage?.contextInfo?.mentionedJid,
-      msg?.message?.imageMessage?.contextInfo?.mentionedJid,
-      msg?.message?.videoMessage?.contextInfo?.mentionedJid,
-      msg?.message?.documentMessage?.contextInfo?.mentionedJid,
-      msg?.message?.audioMessage?.contextInfo?.mentionedJid,
+      message.extendedTextMessage?.contextInfo?.mentionedJid,
+      message.imageMessage?.contextInfo?.mentionedJid,
+      message.videoMessage?.contextInfo?.mentionedJid,
+      message.documentMessage?.contextInfo?.mentionedJid,
+      message.audioMessage?.contextInfo?.mentionedJid,
     ];
     const mentioned = candidates.flatMap((items) => (Array.isArray(items) ? items : []));
     if (mentioned.length === 0) return false;
 
     const selfIds = new Set(
       [this.sock?.user?.id, this.sock?.user?.lid, this.sock?.user?.jid]
-        .map((jid) => this.normalizeJid(jid))
+        .map(jidNormalizedUser)
         .filter(Boolean),
     );
-    return mentioned.some((jid: string) => selfIds.has(this.normalizeJid(jid)));
+    return mentioned.some((jid: string) => selfIds.has(jidNormalizedUser(jid)));
   }
 
   async connect(): Promise<void> {
+    await this.openSocket(++this.generation);
+  }
+
+  private scheduleReconnect(generation: number): void {
+    if (generation !== this.generation || this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      void this.openSocket(generation).catch((error) => {
+        console.error('Failed to reconnect to WhatsApp:', error);
+        this.scheduleReconnect(generation);
+      });
+    }, 5000);
+  }
+
+  private async openSocket(generation: number): Promise<void> {
     const logger = pino({ level: 'silent' });
     const { state, saveCreds } = await useMultiFileAuthState(this.options.authDir);
     const proxyUrl = this.configuredProxyUrl();
-    const proxyAgents = proxyUrl ? this.createProxyAgents(proxyUrl) : null;
     const version = await this.resolveBaileysVersion(proxyUrl);
+    if (generation !== this.generation) return;
+    const proxyAgents = proxyUrl ? this.createProxyAgents(proxyUrl) : null;
 
     if (proxyUrl) {
       console.log(`Using WhatsApp proxy: ${this.redactProxyUrl(proxyUrl)}`);
@@ -147,7 +163,8 @@ export class WhatsAppClient {
       socketOptions.fetchAgent = proxyAgents.fetchAgent;
     }
 
-    this.sock = makeWASocket(socketOptions);
+    const socket = makeWASocket(socketOptions);
+    this.sock = socket;
 
     // Handle WebSocket errors
     if (this.sock.ws && typeof this.sock.ws.on === 'function') {
@@ -157,7 +174,8 @@ export class WhatsAppClient {
     }
 
     // Handle connection updates
-    this.sock.ev.on('connection.update', async (update: any) => {
+    socket.ev.on('connection.update', (update: any) => {
+      if (socket !== this.sock) return;
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
@@ -172,16 +190,10 @@ export class WhatsAppClient {
         const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
         console.log(`Connection closed. Status: ${statusCode}, Will reconnect: ${shouldReconnect}`);
+        this.sock = null;
         this.options.onStatus('disconnected');
 
-        if (shouldReconnect && !this.reconnecting) {
-          this.reconnecting = true;
-          console.log('Reconnecting in 5 seconds...');
-          setTimeout(() => {
-            this.reconnecting = false;
-            this.connect();
-          }, 5000);
-        }
+        if (shouldReconnect) this.scheduleReconnect(generation);
       } else if (connection === 'open') {
         console.log('✅ Connected to WhatsApp');
         this.options.onStatus('connected');
@@ -189,59 +201,53 @@ export class WhatsAppClient {
     });
 
     // Save credentials on update
-    this.sock.ev.on('creds.update', saveCreds);
+    socket.ev.on('creds.update', saveCreds);
 
     // Handle incoming messages
-    this.sock.ev.on('messages.upsert', async ({ messages, type }: { messages: any[]; type: string }) => {
+    socket.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify') return;
-
       for (const msg of messages) {
-        if (msg.key.fromMe) continue;
-        if (msg.key.remoteJid === 'status@broadcast') continue;
-
-        const unwrapped = baileysExtractMessageContent(msg.message);
-        if (!unwrapped) continue;
-
-        const content = this.getTextContent(unwrapped);
-        let fallbackContent: string | null = null;
-        const mediaPaths: string[] = [];
-
-        if (unwrapped.imageMessage) {
-          fallbackContent = '[Image]';
-          const path = await this.downloadMedia(msg, unwrapped.imageMessage.mimetype ?? undefined);
-          if (path) mediaPaths.push(path);
-        } else if (unwrapped.documentMessage) {
-          fallbackContent = '[Document]';
-          const path = await this.downloadMedia(msg, unwrapped.documentMessage.mimetype ?? undefined,
-            unwrapped.documentMessage.fileName ?? undefined);
-          if (path) mediaPaths.push(path);
-        } else if (unwrapped.videoMessage) {
-          fallbackContent = '[Video]';
-          const path = await this.downloadMedia(msg, unwrapped.videoMessage.mimetype ?? undefined);
-          if (path) mediaPaths.push(path);
-        }
-
-        const finalContent = content || (mediaPaths.length === 0 ? fallbackContent : '') || '';
-        if (!finalContent && mediaPaths.length === 0) continue;
-
-        const isGroup = msg.key.remoteJid?.endsWith('@g.us') || false;
-        const wasMentioned = this.wasMentioned(msg);
-
-        this.options.onMessage({
-          id: msg.key.id || '',
-          sender: msg.key.remoteJid || '',
-          pn: msg.key.remoteJidAlt || '',
-          content: finalContent,
-          timestamp: msg.messageTimestamp as number,
-          isGroup,
-          ...(isGroup ? { wasMentioned } : {}),
-          ...(mediaPaths.length > 0 ? { media: mediaPaths } : {}),
-        });
+        if (socket !== this.sock) return;
+        await this.handleInbound(msg);
       }
     });
   }
 
-  private async downloadMedia(msg: any, mimetype?: string, fileName?: string): Promise<string | null> {
+  private async handleInbound(msg: WAMessage): Promise<void> {
+    const chat = msg.key.remoteJid;
+    if (!chat || msg.key.fromMe || chat === 'status@broadcast') return;
+    const isGroup = chat.endsWith('@g.us');
+    const { participant, participantAlt } = msg.key;
+    if (isGroup && !participant && !participantAlt) return;
+
+    const message = baileysExtractMessageContent(msg.message);
+    if (!message) return;
+    let content = this.getTextContent(message) || '';
+    const attachment = message.imageMessage || message.documentMessage ||
+      message.videoMessage || message.audioMessage;
+    const path = attachment && await this.downloadMedia(
+      msg, attachment.mimetype ?? undefined, message.documentMessage?.fileName ?? undefined,
+    );
+    if (!content && !path) {
+      if (message.imageMessage) content = '[Image]';
+      else if (message.documentMessage) content = '[Document]';
+      else if (message.videoMessage) content = '[Video]';
+      else return;
+    }
+
+    this.options.onMessage({
+      id: msg.key.id || '',
+      sender: chat,
+      pn: isGroup ? '' : msg.key.remoteJidAlt || '',
+      content,
+      timestamp: Number(msg.messageTimestamp ?? 0),
+      isGroup,
+      ...(isGroup ? { participant: participant ?? undefined, participantAlt, wasMentioned: this.wasMentioned(message) } : {}),
+      ...(path ? { media: [path] } : {}),
+    });
+  }
+
+  private async downloadMedia(msg: WAMessage, mimetype?: string, fileName?: string): Promise<string | null> {
     try {
       const buffer = await downloadMediaMessage(msg, 'buffer', {}) as Buffer;
       return await writeInboundMedia(this.options.authDir, buffer, mimetype, fileName);
@@ -251,7 +257,7 @@ export class WhatsAppClient {
     }
   }
 
-  private getTextContent(message: any): string | null {
+  private getTextContent(message: WAMessageContent): string | null {
     // Text message
     if (message.conversation) {
       return message.conversation;
@@ -320,9 +326,11 @@ export class WhatsAppClient {
   }
 
   async disconnect(): Promise<void> {
-    if (this.sock) {
-      this.sock.end(undefined);
-      this.sock = null;
-    }
+    ++this.generation;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    const socket = this.sock;
+    this.sock = null;
+    socket?.end(undefined);
   }
 }

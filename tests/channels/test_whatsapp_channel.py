@@ -156,7 +156,9 @@ async def test_send_when_disconnected_raises_retryable_error():
 
 @pytest.mark.asyncio
 async def test_group_policy_mention_skips_unmentioned_group_message():
-    ch = WhatsAppChannel({"enabled": True, "groupPolicy": "mention"}, MagicMock())
+    ch = WhatsAppChannel(
+        {"enabled": True, "groupPolicy": "mention", "allowFrom": ["user"]}, MagicMock()
+    )
     ch._handle_message = AsyncMock()
 
     await ch._handle_bridge_message(
@@ -165,7 +167,7 @@ async def test_group_policy_mention_skips_unmentioned_group_message():
                 "type": "message",
                 "id": "m1",
                 "sender": "12345@g.us",
-                "pn": "user@s.whatsapp.net",
+                "participant": "user@s.whatsapp.net",
                 "content": "hello group",
                 "timestamp": 1,
                 "isGroup": True,
@@ -179,7 +181,9 @@ async def test_group_policy_mention_skips_unmentioned_group_message():
 
 @pytest.mark.asyncio
 async def test_group_policy_mention_accepts_mentioned_group_message():
-    ch = WhatsAppChannel({"enabled": True, "groupPolicy": "mention"}, MagicMock())
+    ch = WhatsAppChannel(
+        {"enabled": True, "groupPolicy": "mention", "allowFrom": ["user"]}, MagicMock()
+    )
     ch._handle_message = AsyncMock()
 
     await ch._handle_bridge_message(
@@ -188,7 +192,7 @@ async def test_group_policy_mention_accepts_mentioned_group_message():
                 "type": "message",
                 "id": "m1",
                 "sender": "12345@g.us",
-                "pn": "user@s.whatsapp.net",
+                "participant": "user@s.whatsapp.net",
                 "content": "hello @bot",
                 "timestamp": 1,
                 "isGroup": True,
@@ -206,7 +210,7 @@ async def test_group_policy_mention_accepts_mentioned_group_message():
 @pytest.mark.asyncio
 async def test_sender_id_prefers_phone_jid_over_lid():
     """sender_id should resolve to phone number when @s.whatsapp.net JID is present."""
-    ch = WhatsAppChannel({"enabled": True}, MagicMock())
+    ch = WhatsAppChannel({"enabled": True, "allowFrom": ["*"]}, MagicMock())
     ch._handle_message = AsyncMock()
 
     await ch._handle_bridge_message(
@@ -229,7 +233,7 @@ async def test_sender_id_prefers_phone_jid_over_lid():
 @pytest.mark.asyncio
 async def test_lid_to_phone_cache_resolves_lid_only_messages():
     """When only LID is present, a cached LID→phone mapping should be used."""
-    ch = WhatsAppChannel({"enabled": True}, MagicMock())
+    ch = WhatsAppChannel({"enabled": True, "allowFrom": ["*"]}, MagicMock())
     ch._handle_message = AsyncMock()
 
     # First message: both phone and LID → builds cache
@@ -266,7 +270,7 @@ async def test_lid_to_phone_cache_resolves_lid_only_messages():
 @pytest.mark.asyncio
 async def test_voice_message_transcription_uses_media_path():
     """Voice messages are transcribed when media path is available."""
-    ch = WhatsAppChannel({"enabled": True}, MagicMock())
+    ch = WhatsAppChannel({"enabled": True, "allowFrom": ["*"]}, MagicMock())
     ch.transcription_provider = "openai"
     ch.transcription_api_key = "sk-test"
     ch._handle_message = AsyncMock()
@@ -294,7 +298,7 @@ async def test_voice_message_transcription_uses_media_path():
 @pytest.mark.asyncio
 async def test_voice_message_no_media_shows_not_available():
     """Voice messages without media produce a fallback placeholder."""
-    ch = WhatsAppChannel({"enabled": True}, MagicMock())
+    ch = WhatsAppChannel({"enabled": True, "allowFrom": ["*"]}, MagicMock())
     ch._handle_message = AsyncMock()
 
     await ch._handle_bridge_message(
@@ -312,6 +316,70 @@ async def test_voice_message_no_media_shows_not_available():
 
     kwargs = ch._handle_message.await_args.kwargs
     assert kwargs["content"] == "[Voice Message: Audio not available]"
+
+
+@pytest.mark.parametrize(
+    ("allow_from", "participant", "alternate"),
+    [
+        (["group"], "44@lid", "55@s.whatsapp.net"),
+        (["group"], None, None),
+        (["*"], None, None),
+        (["*"], "group@g.us", None),
+        (["*"], "44", None),
+    ],
+)
+async def test_group_requires_authorized_participant_before_transcription(
+    allow_from, participant, alternate
+):
+    ch = WhatsAppChannel({"allowFrom": allow_from}, MagicMock())
+    ch._handle_message = AsyncMock()
+    ch.transcribe_audio = AsyncMock()
+    await ch._handle_bridge_message(
+        json.dumps(
+            {
+                "type": "message",
+                "sender": "group@g.us",
+                "pn": "group@s.whatsapp.net",
+                "participant": participant,
+                "participantAlt": alternate,
+                "wasMentioned": True,
+                "content": "[Voice Message]",
+                "media": ["/tmp/voice.ogg"],
+            }
+        )
+    )
+    ch._handle_message.assert_not_called()
+    ch.transcribe_audio.assert_not_called()
+    assert not ch._lid_to_phone
+
+
+async def test_group_voice_uses_member_phone_and_replies_to_group_once():
+    ch = WhatsAppChannel({"allowFrom": ["55"]}, MagicMock())
+    ch._handle_message = AsyncMock()
+    ch.transcribe_audio = AsyncMock(return_value="voice text")
+    data = {
+        "type": "message",
+        "sender": "group@g.us",
+        "participant": "44:2@lid",
+        "participantAlt": "55:1@s.whatsapp.net",
+        "id": "voice",
+        "wasMentioned": True,
+        "content": "[Voice Message]",
+        "media": ["/tmp/voice.ogg"],
+    }
+    await ch._handle_bridge_message(json.dumps(data))
+    await ch._handle_bridge_message(json.dumps(data))
+    ch.transcribe_audio.assert_awaited_once_with("/tmp/voice.ogg")
+    args = ch._handle_message.await_args.kwargs
+    assert (args["sender_id"], args["chat_id"]) == ("55", "group@g.us")
+    assert args["content"].startswith("voice text")
+    assert args["metadata"]["is_group"] is True
+
+    del data["participantAlt"]
+    data.update(id="next", content="message", media=[])
+    await ch._handle_bridge_message(json.dumps(data))
+    assert ch._handle_message.await_count == 2
+    assert ch._handle_message.await_args.kwargs["sender_id"] == "55"
 
 
 def test_load_or_create_bridge_token_persists_generated_secret(tmp_path):
@@ -337,14 +405,17 @@ def test_configured_bridge_token_skips_local_token_file(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("stale_marker", [False, True])
-def test_login_retries_incomplete_bridge_media_policy_upgrade(monkeypatch, tmp_path, stale_marker):
+def test_login_retries_incomplete_bridge_participant_upgrade(monkeypatch, tmp_path, stale_marker):
     dist = tmp_path / "dist"
     dist.mkdir()
     for name in ("index.js", "server.js", "whatsapp.js"):
         (dist / name).write_text("// old bridge")
-    ready = dist / ".media-policy-v1-ready"
+    (dist / ".media-policy-v1-ready").touch()
+    ready = dist / ".participant-auth-v2-ready"
     if stale_marker:
         ready.touch()
+    else:
+        (dist / "media.js").write_text("// complete previous-generation bridge")
     local_note = tmp_path / "local-note"
     local_note.write_text("keep")
     monkeypatch.setattr("hahobot.config.paths.get_bridge_install_dir", lambda: tmp_path)

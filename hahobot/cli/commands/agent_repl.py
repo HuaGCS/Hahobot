@@ -70,7 +70,7 @@ def agent(
 ):
     """Interact with the agent directly."""
 
-    from hahobot.agent.loop import AgentLoop
+    from hahobot.bootstrap import build_agent_loop
     from hahobot.bus.queue import MessageBus
     from hahobot.cli.session_inspector import list_session_summaries, pick_recent_cli_session_key
     from hahobot.config.loader import get_config_path
@@ -124,33 +124,13 @@ def agent(
     else:
         logger.disable("hahobot")
 
-    agent_loop = AgentLoop(
+    agent_loop = build_agent_loop(
+        config,
         bus=bus,
         provider=provider,
-        workspace=config.workspace_path,
         config_path=runtime_config_path,
-        model=config.agents.defaults.model,
-        max_iterations=config.agents.defaults.max_tool_iterations,
-        context_window_tokens=config.agents.defaults.context_window_tokens,
-        tool_hint_max_length=config.agents.defaults.tool_hint_max_length,
-        brave_api_key=config.tools.web.search.api_key or None,
-        web_proxy=config.tools.web.proxy or None,
-        web_search_provider=config.tools.web.search.provider,
-        web_search_base_url=config.tools.web.search.base_url or None,
-        web_search_max_results=config.tools.web.search.max_results,
-        exec_config=config.tools.exec,
-        image_gen_config=config.tools.image_gen,
-        memory_config=config.memory,
         cron_service=cron,
-        restrict_to_workspace=config.tools.restrict_to_workspace,
         session_manager=session_manager,
-        mcp_servers=config.tools.mcp_servers,
-        channels_config=config.channels,
-        timezone=config.agents.defaults.timezone,
-        unified_session=config.agents.defaults.unified_session,
-        session_ttl_minutes=config.agents.defaults.session_ttl_minutes,
-        dream_config=config.agents.defaults.dream,
-        disabled_skills=config.agents.defaults.disabled_skills,
     )
     restart_notice = consume_restart_notice_from_env()
     if restart_notice and should_show_cli_restart_notice(restart_notice, session_id):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -17,6 +18,7 @@ from hahobot.a2a.models import (
     STATE_CANCELED,
     STATE_COMPLETED,
     STATE_FAILED,
+    STATE_WORKING,
     TASK_NOT_CANCELABLE,
     TASK_NOT_FOUND,
     UNSUPPORTED_OPERATION,
@@ -243,6 +245,10 @@ def _rpc(method: str, params=None, req_id="1"):
     return {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
 
 
+def _message_params(text: str, context_id: str) -> dict:
+    return {"message": {"parts": [{"kind": "text", "text": text}], "contextId": context_id}}
+
+
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
 @pytest.mark.asyncio
 async def test_message_send_completed(aiohttp_client, app, mock_agent) -> None:
@@ -389,18 +395,142 @@ async def test_tasks_cancel_terminal_not_cancelable(aiohttp_client, app) -> None
 
 
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
-@pytest.mark.asyncio
-async def test_tasks_cancel_non_terminal(aiohttp_client, app) -> None:
-    """Directly seed a working task in the store, then cancel it."""
-    from hahobot.a2a.server import A2A_TASKS_KEY
-
+async def test_history_length_zero_is_empty_and_bool_is_invalid(aiohttp_client, app):
     client = await aiohttp_client(app)
-    working = make_task(task_id="tw", context_id="c", state="working", agent_text="")
-    app[A2A_TASKS_KEY]["tw"] = working
+    send = await client.post("/a2a", json=_rpc("message/send", _message_params("hi", "context")))
+    task_id = (await send.json())["result"]["id"]
+    for length in (0, True, False):
+        response = await client.post(
+            "/a2a", json=_rpc("tasks/get", {"id": task_id, "historyLength": length})
+        )
+        body = await response.json()
+        if type(length) is bool:
+            assert body["error"]["code"] == JSONRPC_INVALID_PARAMS
+        else:
+            assert body["result"]["history"] == []
+    response = await client.post("/a2a", json=_rpc("tasks/get", {"id": task_id}))
+    assert len((await response.json())["result"]["history"]) == 2
 
-    resp = await client.post("/a2a", json=_rpc("tasks/cancel", {"id": "tw"}))
-    task = (await resp.json())["result"]
-    assert task["status"]["state"] == STATE_CANCELED
+
+@pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
+async def test_nonblocking_tasks_serialize_per_context_and_remain_cancelable_at_capacity(
+    aiohttp_client, mock_agent
+):
+    calls = []
+    started = {name: asyncio.Event() for name in ("first", "other", "next")}
+    release_first = asyncio.Event()
+
+    async def run(*, content, **kwargs):
+        calls.append(content)
+        if content in started:
+            started[content].set()
+        if content == "first":
+            await release_first.wait()
+        if content == "other":
+            await asyncio.Event().wait()
+        return content
+
+    mock_agent.process_direct = run
+    client = await aiohttp_client(create_app(mock_agent, a2a_config=_a2a_config(timeout=30)))
+
+    async def submit(content, context, expected_status=200):
+        params = {**_message_params(content, context), "configuration": {"blocking": False}}
+        response = await client.post("/a2a", json=_rpc("message/send", params))
+        assert response.status == expected_status
+        return await response.json()
+
+    async def task_rpc(method, task_id):
+        response = await client.post("/a2a", json=_rpc(method, {"id": task_id}))
+        return (await response.json())["result"]
+
+    first = (await submit("first", "shared"))["result"]
+    assert first["status"]["state"] == STATE_WORKING
+    await asyncio.wait_for(started["first"].wait(), 3)
+    queued = (await submit("queued", "shared"))["result"]
+    other = (await submit("other", "independent"))["result"]
+    await asyncio.wait_for(started["other"].wait(), 3)
+    assert calls == ["first", "other"]
+    await submit("over capacity", "more", expected_status=503)
+    for task in (first, queued, other):
+        assert (await task_rpc("tasks/get", task["id"]))["status"]["state"] == STATE_WORKING
+
+    canceled = await task_rpc("tasks/cancel", queued["id"])
+    assert canceled["status"]["state"] == STATE_CANCELED
+    next_task = (await submit("next", "shared"))["result"]
+    assert calls == ["first", "other"]
+    release_first.set()
+    await asyncio.wait_for(started["next"].wait(), 3)
+    assert (await task_rpc("tasks/get", next_task["id"]))["status"]["state"] == STATE_COMPLETED
+    assert calls == ["first", "other", "next"]
+    assert (await task_rpc("tasks/cancel", other["id"]))["status"]["state"] == STATE_CANCELED
+
+
+@pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
+async def test_stream_initial_task_is_queryable_and_cancel_stops_generation(
+    aiohttp_client, mock_agent
+):
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def generate(**kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+
+    mock_agent.process_direct = generate
+    client = await aiohttp_client(create_app(mock_agent, a2a_config=_a2a_config(timeout=30)))
+    stream = await client.post("/a2a", json=_rpc("message/stream", _message_params("hi", "ctx")))
+    frame = (await stream.content.readuntil(b"\n\n")).decode()
+    initial = _parse_sse(frame)[0]["result"]
+    assert initial["kind"] == "task"
+    task_id = initial["id"]
+    await asyncio.wait_for(started.wait(), 3)
+    get = await client.post("/a2a", json=_rpc("tasks/get", {"id": task_id}))
+    assert (await get.json())["result"]["status"]["state"] == STATE_WORKING
+    cancel = await client.post("/a2a", json=_rpc("tasks/cancel", {"id": task_id}))
+    assert (await cancel.json())["result"]["status"]["state"] == STATE_CANCELED
+    await asyncio.wait_for(stopped.wait(), 3)
+    final = _parse_sse(await stream.text())[-1]["result"]
+    assert final["final"] is True
+    assert final["status"]["state"] == STATE_CANCELED
+
+
+@pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
+async def test_stream_write_failure_cancels_and_joins_generation(
+    aiohttp_client, mock_agent, monkeypatch
+):
+    from hahobot.a2a import server
+
+    send_delta, stopped = asyncio.Event(), asyncio.Event()
+    write = server._sse_write
+
+    async def closed_on_delta(resp, req_id, event):
+        if event["kind"] == "artifact-update":
+            raise ConnectionResetError("test connection closed on write")
+        await write(resp, req_id, event)
+
+    async def generate(*, on_stream, **kwargs):
+        try:
+            await send_delta.wait()
+            await on_stream("partial")
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+
+    monkeypatch.setattr(server, "_sse_write", closed_on_delta)
+    mock_agent.process_direct = generate
+    client = await aiohttp_client(create_app(mock_agent, a2a_config=_a2a_config(timeout=30)))
+    stream = await client.post("/a2a", json=_rpc("message/stream", _message_params("hi", "ctx")))
+    frame = (await stream.content.readuntil(b"\n\n")).decode()
+    task_id = _parse_sse(frame)[0]["result"]["id"]
+    send_delta.set()
+    await asyncio.wait_for(stopped.wait(), 3)
+    get = await client.post("/a2a", json=_rpc("tasks/get", {"id": task_id}))
+    assert (await get.json())["result"]["status"]["state"] == STATE_CANCELED
+    stream.close()
 
 
 # ---------------------------------------------------------------------------
@@ -481,7 +611,7 @@ async def test_message_stream_emits_sse_events(aiohttp_client) -> None:
     # initial task, two artifact-update deltas, final status-update
     assert kinds[0] == "task"
     assert events[0]["status"]["state"] == "working"
-    assert kinds.count("artifact-update") == 2
+    assert kinds.count("artifact-update") == 3
     assert kinds[-1] == "status-update"
     assert events[-1]["final"] is True
     assert events[-1]["status"]["state"] == STATE_COMPLETED
@@ -490,6 +620,7 @@ async def test_message_stream_emits_sse_events(aiohttp_client) -> None:
     artifacts = [e for e in events if e["kind"] == "artifact-update"]
     assert artifacts[0]["append"] is False
     assert artifacts[1]["append"] is True
+    assert [event["lastChunk"] for event in artifacts] == [False, False, True]
     # reconstructed text
     text = "".join(a["artifact"]["parts"][0]["text"] for a in artifacts)
     assert text == "Hello world"
@@ -500,6 +631,31 @@ async def test_message_stream_emits_sse_events(aiohttp_client) -> None:
     stored = (await got.json())["result"]
     assert stored["status"]["state"] == STATE_COMPLETED
     assert stored["artifacts"][0]["parts"][0]["text"] == "Hello world"
+
+
+@pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
+async def test_conflicting_final_response_replaces_partial_artifact(aiohttp_client, mock_agent):
+    final_text = "Unable to finish because the provider disconnected."
+
+    async def generate(*, on_stream, **kwargs):
+        await on_stream("Initial partial response")
+        return final_text
+
+    mock_agent.process_direct = generate
+    client = await aiohttp_client(create_app(mock_agent, a2a_config=_a2a_config()))
+    stream = await client.post("/a2a", json=_rpc("message/stream", _message_params("hi", "ctx")))
+    events = [frame["result"] for frame in _parse_sse(await stream.text())]
+    first, final = [event for event in events if event["kind"] == "artifact-update"]
+    assert first["artifact"]["parts"][0]["text"] == "Initial partial response"
+    assert final["artifact"]["artifactId"] == first["artifact"]["artifactId"]
+    assert final["append"] is False
+    assert final["lastChunk"] is True
+    assert final["artifact"]["parts"][0]["text"] == final_text
+
+    response = await client.post("/a2a", json=_rpc("tasks/get", {"id": events[0]["id"]}))
+    task = (await response.json())["result"]
+    assert task["artifacts"][0]["parts"][0]["text"] == final_text
+    assert task["history"][-1]["parts"][0]["text"] == final_text
 
 
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")

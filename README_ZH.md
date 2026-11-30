@@ -97,10 +97,9 @@ hahobot 启动时会自动规范化兼容配置和已废弃字段。如果检测
 为了兼容旧自动化，项目也保留了 `nanobot` 入口：`nanobot` 命令、
 `python -m nanobot`，以及 `from nanobot import Nanobot` 这类导入仍然会映射到 hahobot。
 
-如果你在使用 WhatsApp，升级后建议重建本地 bridge：
+如果你在使用 WhatsApp，升级后请停止旧 bridge，再运行登录命令。它会保留登录凭据，并按锁文件重建旧版本 bridge。
 
 ```bash
-rm -rf ~/.hahobot/bridge
 hahobot channels login whatsapp
 ```
 
@@ -223,10 +222,13 @@ hahobot config unset skills.entries.today-task.config.authCode
 }
 ```
 
-- `strategy: "failover"`：按顺序尝试，直到某个 provider 成功返回。
-- `strategy: "round_robin"`：每次请求轮换起始 provider；如果当前 provider 出错，仍会继续尝试后续目标。
+- `strategy: "failover"` 按配置顺序选择可用目标。
+- `strategy: "round_robin"` 每次请求轮换起始目标。
+- 两种策略都会让暂时故障的目标进入冷却。前面的目标各尝试一次，最后一个可用目标按配置重试。确定性客户端错误会直接返回。首段流式文字送出后，本次请求停止重试和切换。
 - 某个 target 没写 `model` 时，会回退到 `agents.defaults.model`。
 - 只要 `providerPool.targets` 非空，就会优先于 `agents.defaults.provider` 生效。
+
+需要从环境读取 Anthropic 凭据时，在配置里将 `providers.anthropic.apiKey` 写成 `${ANTHROPIC_API_KEY}`。
 
 如果 provider 日志里出现 `Error calling LLM`，hahobot 现在会尽量保留底层传输错误原因，
 例如 DNS 失败、TLS 校验失败、`Connection refused` 等。纯粹的连接错误通常更像
@@ -704,7 +706,7 @@ pip install -e ".[matrix]"
 
 需要：
 
-- Node.js >= 18
+- Node.js >= 20.18.1
 
 登录：
 
@@ -719,11 +721,14 @@ hahobot channels login whatsapp
   "channels": {
     "whatsapp": {
       "enabled": true,
-      "allowFrom": ["+1234567890"]
+      "allowFrom": ["1234567890"]
     }
   }
 }
 ```
+
+群聊按实际群成员的身份匹配 `allowFrom`，回复发回原群。缺少成员身份的群消息会被丢弃。
+Bridge 下载语音后，Python 渠道先核对发送者，再调用已配置的语音转录服务。
 
 运行时通常需要两个终端：
 
@@ -1625,6 +1630,7 @@ allowlist、SSRF 检查、workspace 边界、超时或 sandbox；真正执行前
 - 保存后，admin 会把“需重启”字段与当前进程启动时的配置基线比较，列出真正发生变化的字段路径；
   gateway / agent / provider / channel 类变更可直接点击“重启当前 gateway”，而 `api.*` / `a2a.*`
   会单独显示 `hahobot serve --config ...` 命令，避免误重启错误的进程；将字段改回启动值后提示会自动消失
+- 热重载会展开字符串配置中的环境变量引用。Admin 的表单与原始 JSON 编辑都保留磁盘上的 `${VAR}`，只由环境提供的凭据不会进入表单和保存文件。
 - 主配置、Admin 和插件初始化都通过临时文件、fsync 和原子替换保存 `config.json`。POSIX 文件权限上限为 `0600`，保留已有的更严所有者权限
 - 编辑当前 runtime workspace 下 persona 的 `SOUL.md`、`USER.md`、可选 `PROFILE.md`、可选 `INSIGHTS.md`、`STYLE.md`、`LORE.md`
 - 编辑 persona 的 `VOICE.json`
@@ -2028,7 +2034,8 @@ hahobot serve
 
 ### 行为约束
 
-- 固定会话：所有请求共享同一个 hahobot 会话 `api:default`
+- 默认会话为 `api:default`。可通过 `session_id` 指定独立会话，接受 1–128 个 ASCII 字母、数字、下划线、连字符或点，首字符不能是点。
+- 每个 HTTP 请求执行一轮。空答复返回兜底文本，用量取自本轮。
 - 单消息输入：每次请求必须只包含一条 `user` 消息
 - 固定模型：可以省略 `model`，或者传入 `/v1/models` 返回的同一个模型名
 - 支持 `application/json` 和 `multipart/form-data`
@@ -2043,6 +2050,11 @@ hahobot serve
 - `GET /health`
 - `GET /v1/models`
 - `POST /v1/chat/completions`
+
+启用 `a2a.enabled` 后，`POST /a2a` 支持同一 `contextId` 串行处理。
+`message/send` 默认等待完成，传入 `params.configuration.blocking=false` 可立即取得任务 ID。
+`message/stream` 的首个 SSE 事件也包含 ID，可在生成期间调用 `tasks/get` 或 `tasks/cancel`。
+最后一段产物标记 `lastChunk=true`，随后发送终态。查询传 `historyLength=0` 时返回空历史。
 
 ### curl 示例
 

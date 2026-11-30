@@ -54,7 +54,17 @@ def _fake_tool_call_response() -> SimpleNamespace:
     return SimpleNamespace(choices=[choice], usage=usage)
 
 
-class _StalledStream:
+class _ManagedTestStream:
+    closed = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        self.closed = True
+
+
+class _StalledStream(_ManagedTestStream):
     def __aiter__(self):
         return self
 
@@ -70,7 +80,7 @@ class _CompatibilityError(Exception):
         self.status_code = status_code
 
 
-class _ChunkStream:
+class _ChunkStream(_ManagedTestStream):
     def __init__(self, chunks: list[object]) -> None:
         self._chunks = iter(chunks)
 
@@ -567,8 +577,9 @@ def test_openai_compat_deduplicates_duplicate_tool_call_ids_in_history() -> None
 
 @pytest.mark.asyncio
 async def test_openai_compat_stream_watchdog_returns_error_on_stall(monkeypatch) -> None:
-    monkeypatch.setenv("NANOBOT_STREAM_IDLE_TIMEOUT_S", "0")
-    mock_create = AsyncMock(return_value=_StalledStream())
+    monkeypatch.setenv("HAHOBOT_STREAM_IDLE_TIMEOUT_S", "0.01")
+    stream = _StalledStream()
+    mock_create = AsyncMock(return_value=stream)
     spec = find_by_name("openai")
 
     with patch("hahobot.providers.openai_compat_provider.AsyncOpenAI") as mock_client_cls:
@@ -588,6 +599,7 @@ async def test_openai_compat_stream_watchdog_returns_error_on_stall(monkeypatch)
     assert result.finish_reason == "error"
     assert result.content is not None
     assert "stream stalled" in result.content
+    assert stream.closed
 
 
 # ---------------------------------------------------------------------------
@@ -727,3 +739,63 @@ def test_github_copilot_responses_route_for_gpt5() -> None:
         )
 
     assert provider._should_use_responses_api("github_copilot/gpt-5", None) is True
+
+
+def test_responses_replay_preserves_call_and_item_ids_and_strips_configured_model_prefix():
+    provider = OpenAICompatProvider(spec=find_by_name("github_copilot"))
+    messages = [
+        {"role": "user", "content": "look"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1|fc_abc", "function": {"name": "read", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1|fc_abc", "content": "result"},
+    ]
+    body = provider._build_responses_body(
+        messages, None, "github-copilot/gpt-5", 20, 0.1, None, None
+    )
+    assert body["model"] == "gpt-5"
+    assert body["input"][1]["id"] == "fc_abc"
+    assert body["input"][1]["call_id"] == body["input"][2]["call_id"] == "call_1"
+
+
+@pytest.mark.parametrize("raw", ["null", "12", "[1, 2]", '"text"'])
+def test_chat_tool_arguments_are_objects_for_both_sdk_and_stream(raw):
+    provider = OpenAICompatProvider()
+    reply = _fake_tool_call_response()
+    reply.choices[0].message.tool_calls[0].function.arguments = raw
+    chunk = {
+        "choices": [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {"index": 0, "id": "c1", "function": {"name": "exec", "arguments": raw}}
+                    ]
+                }
+            }
+        ]
+    }
+    assert provider._parse(reply).tool_calls[0].arguments == {}
+    assert provider._parse_chunks([chunk]).tool_calls[0].arguments == {}
+
+
+async def test_responses_callback_failure_after_first_delta_cannot_trigger_compat_fallback():
+    provider = OpenAICompatProvider(default_model="gpt-5")
+    event = SimpleNamespace(type="response.output_text.delta", delta="only prefix")
+    stream = _ChunkStream([event])
+    provider._client.responses.create = AsyncMock(return_value=stream)
+    provider._client.chat.completions.create = AsyncMock()
+    received = []
+
+    async def sink(delta):
+        received.append(delta)
+        raise _CompatibilityError("responses unsupported")
+
+    result = await provider.chat_stream_with_retry([], on_content_delta=sink)
+    assert result.finish_reason == "error"
+    assert received == ["only prefix"] and stream.closed
+    provider._client.responses.create.assert_awaited_once()
+    provider._client.chat.completions.create.assert_not_called()
+    await provider._client.close()

@@ -993,9 +993,9 @@ def test_agent_passes_web_search_config_to_agent_loop(mock_agent_runtime) -> Non
 
     assert result.exit_code == 0
     kwargs = mock_agent_runtime["agent_loop_cls"].call_args.kwargs
-    assert kwargs["web_search_provider"] == "searxng"
-    assert kwargs["web_search_base_url"] == "http://localhost:8080"
-    assert kwargs["web_search_max_results"] == 7
+    assert kwargs["web_config"].search.provider == "searxng"
+    assert kwargs["web_config"].search.base_url == "http://localhost:8080"
+    assert kwargs["web_config"].search.max_results == 7
 
 
 def test_agent_passes_image_gen_config_to_agent_loop(mock_agent_runtime) -> None:

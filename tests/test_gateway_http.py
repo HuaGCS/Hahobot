@@ -11,7 +11,7 @@ from aiohttp.test_utils import make_mocked_request
 from multidict import MultiDict, MultiDictProxy
 
 import hahobot.gateway.admin as admin_mod
-from hahobot.config.loader import save_config
+from hahobot.config.loader import load_runtime_config, save_config
 from hahobot.config.schema import Config
 from hahobot.gateway.admin.security import _request_is_https, _require_same_origin
 from hahobot.gateway.http import create_http_app
@@ -313,6 +313,12 @@ async def test_gateway_status_route_renders_html_status_page_for_browser_request
     assert 'href="/app"' in response.text
     assert 'href="/app/settings"' in response.text
     assert 'href="/status"' in response.text
+
+    moved_workspace = tmp_path / "new-workspace"
+    admin_mod.update_admin_runtime_workspace(app, moved_workspace)
+    updated_page = await _call_route(app, "GET", "/status?format=html")
+    assert str(moved_workspace) in updated_page.text
+    assert str(workspace) not in updated_page.text
 
 
 @pytest.mark.asyncio
@@ -985,6 +991,131 @@ async def test_gateway_admin_language_switch_and_raw_json_editor(tmp_path: Path)
     saved = json.loads(config_path.read_text(encoding="utf-8"))
     assert saved["agents"]["defaults"]["model"] == "openai/gpt-5-mini"
     assert saved["gateway"]["host"] == "127.0.0.1"
+
+
+@pytest.mark.parametrize("mode", ["raw", "visual"])
+async def test_gateway_admin_edits_keep_env_references_and_reload_resolved_values(
+    mode: str, tmp_path: Path, monkeypatch
+) -> None:
+    path = tmp_path / "config.json"
+    monkeypatch.setenv("INSTANCE_KEY", "resolved-for-this-instance")
+    monkeypatch.setenv("EFFORT", "medium")
+    monkeypatch.setenv("NANOBOT_PROVIDERS__OPENAI__API_KEY", "from-process-only")
+    raw = {
+        "agents": {"defaults": {"reasoningEffort": "${EFFORT}", "memoryWindow": 20}},
+        "gateway": {
+            "admin": {"enabled": True, "authKey": "${INSTANCE_KEY}"},
+            "status": {"enabled": True, "authKey": "${INSTANCE_KEY}"},
+        },
+        "api": {"authKey": "${INSTANCE_KEY}"},
+        "providers": {"custom": {"apiKey": "${INSTANCE_KEY}"}},
+        "tools": {
+            "mcpServers": {"memorix": {"headers": {"Authorization": "Bearer ${INSTANCE_KEY}"}}}
+        },
+    }
+    path.write_text(json.dumps(raw))
+    reloaded = []
+
+    async def reload():
+        reloaded.append(load_runtime_config(path))
+
+    app = create_http_app(config_path=path, workspace=tmp_path, reload_runtime=reload)
+    denied = await _call_route(
+        app, "GET", "/status", headers={"Authorization": "Bearer ${INSTANCE_KEY}"}
+    )
+    assert denied.status == 401
+    allowed = await _call_route(
+        app, "GET", "/status", headers={"Authorization": "Bearer resolved-for-this-instance"}
+    )
+    assert allowed.status == 200
+    login = await _call_route(
+        app, "POST", "/admin/login", data={"auth_key": "resolved-for-this-instance"}
+    )
+    cookies = {"hahobot_admin_session": login.cookies["hahobot_admin_session"].value}
+    page = await _call_route(app, "GET", "/admin/config", cookies=cookies)
+    assert page.status == 200
+    assert 'name="api_auth_key" value="${INSTANCE_KEY}"' in page.text
+    assert 'value="${EFFORT}" selected' in page.text
+    assert "resolved-for-this-instance" not in page.text
+    assert "from-process-only" not in page.text
+    assert 'class="card stack restart-card"' not in page.text
+
+    if mode == "raw":
+        raw["gateway"]["webui"] = {"title": "edited"}
+        form = {"mode": mode, "config_json": json.dumps(raw)}
+    else:
+        form = {"mode": mode, "gateway_webui_title": "edited"}
+    response = await _call_route(app, "POST", "/admin/config", cookies=cookies, data=form)
+    assert response.status == 302
+    assert len(reloaded) == 1
+    runtime = reloaded[0]
+    assert runtime.gateway.webui.title == "edited"
+    assert runtime.api.auth_key == "resolved-for-this-instance"
+    assert runtime.providers.openai.api_key == "from-process-only"
+    assert runtime.tools.mcp_servers["memorix"].headers == {
+        "Authorization": "Bearer resolved-for-this-instance"
+    }
+    saved_text = path.read_text()
+    assert "resolved-for-this-instance" not in saved_text
+    assert "from-process-only" not in saved_text
+    saved = json.loads(saved_text)
+    assert saved["providers"]["custom"]["apiKey"] == "${INSTANCE_KEY}"
+    assert saved["gateway"]["admin"]["authKey"] == "${INSTANCE_KEY}"
+    assert saved["tools"]["mcpServers"]["memorix"]["headers"] == {
+        "Authorization": "Bearer ${INSTANCE_KEY}"
+    }
+
+    # Rotating a restart-required field's effective value changes the startup comparison.
+    monkeypatch.setenv("INSTANCE_KEY", "rotated-instance-key")
+    login = await _call_route(
+        app, "POST", "/admin/login", data={"auth_key": "rotated-instance-key"}
+    )
+    cookies = {"hahobot_admin_session": login.cookies["hahobot_admin_session"].value}
+    page = await _call_route(app, "GET", "/admin/config", cookies=cookies)
+    assert "<code>api.authKey</code>" in page.text
+    assert 'class="card stack restart-card"' in page.text
+    assert "rotated-instance-key" not in page.text
+
+    previous = path.read_bytes()
+    monkeypatch.delenv("ABSENT_CONFIG_VALUE", raising=False)
+    form = {"mode": "visual", "api_auth_key": "${ABSENT_CONFIG_VALUE}"}
+    invalid = await _call_route(app, "POST", "/admin/config", cookies=cookies, data=form)
+    assert "ABSENT_CONFIG_VALUE" in invalid.text
+    assert path.read_bytes() == previous
+    assert len(reloaded) == 1
+
+
+async def test_gateway_config_raw_editor_for_required_settings_supplied_by_environment(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = tmp_path / "config.json"
+    raw = {
+        "gateway": {
+            "admin": {"enabled": True, "authKey": "test-key"},
+            "status": {"push": {"enabled": True, "officeUrl": "https://office.test"}},
+        }
+    }
+    monkeypatch.setenv("NANOBOT_GATEWAY__STATUS__PUSH__JOIN_KEY", "test-env-join-key")
+    path.write_text(json.dumps(raw))
+    app = create_http_app(config_path=path, workspace=tmp_path)
+    login = await _call_route(app, "POST", "/admin/login", data={"auth_key": "test-key"})
+    cookies = {"hahobot_admin_session": login.cookies["hahobot_admin_session"].value}
+    page = await _call_route(app, "GET", "/admin/config", cookies=cookies)
+    assert page.status == 200
+    assert 'name="mode" value="raw"' in page.text
+    assert 'name="mode" value="visual"' not in page.text
+    assert "test-env-join-key" not in page.text
+    raw["gateway"]["webui"] = {"title": "edited"}
+    saved = await _call_route(
+        app,
+        "POST",
+        "/admin/config",
+        cookies=cookies,
+        data={"mode": "raw", "config_json": json.dumps(raw)},
+    )
+    assert saved.status == 302
+    assert json.loads(path.read_text()) == raw
+    assert load_runtime_config(path).gateway.status.push.join_key == "test-env-join-key"
 
 
 @pytest.mark.asyncio

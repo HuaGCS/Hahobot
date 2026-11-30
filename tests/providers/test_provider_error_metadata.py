@@ -1,4 +1,8 @@
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
 
 from hahobot.providers.anthropic_provider import AnthropicProvider
 from hahobot.providers.openai_compat_provider import OpenAICompatProvider
@@ -79,3 +83,49 @@ def test_anthropic_handle_error_marks_connection_kind() -> None:
 
     assert response.finish_reason == "error"
     assert response.error_kind == "connection"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_anthropic_request_returns_structured_error(stream):
+    provider = AnthropicProvider(api_key="local")
+    err = Exception("rate limited")
+    err.body = {"error": {"type": "rate_limit_error", "code": "test_code"}}
+    err.response = _fake_response(
+        status_code=429, headers={"retry-after": "2", "x-should-retry": "false"}
+    )
+    messages = MagicMock()
+    messages.create = AsyncMock(side_effect=err)
+    messages.stream.side_effect = err
+    provider._client.messages = messages
+    method = provider.chat_stream if stream else provider.chat
+
+    result = await method([{"role": "user", "content": "test"}])
+
+    assert result.error_status_code == 429
+    assert result.error_type == "rate_limit_error" and result.error_code == "test_code"
+    assert result.error_should_retry is False
+    assert result.retry_after == result.error_retry_after_s == 2
+    await provider._client.close()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_codex_http_error_preserves_status_delay_and_quota_kind(monkeypatch, stream):
+    from hahobot.providers import openai_codex_provider as codex
+
+    def failure(request):
+        return httpx.Response(
+            429, headers={"Retry-After": "2"}, json={"error": {"code": "rate_limit_exceeded"}}
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(failure))
+    monkeypatch.setattr(codex.httpx, "AsyncClient", lambda **kw: client)
+    monkeypatch.setattr(
+        codex, "get_codex_token", lambda: SimpleNamespace(account_id="a", access="k")
+    )
+    provider = codex.OpenAICodexProvider()
+    method = provider.chat_stream if stream else provider.chat
+    result = await method([{"role": "user", "content": "hi"}])
+    assert result.error_status_code == 429
+    assert result.error_code == "rate_limit_exceeded"
+    assert result.retry_after == result.error_retry_after_s == 2
+    assert provider._is_transient_response(result)

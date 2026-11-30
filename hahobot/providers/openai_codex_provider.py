@@ -71,6 +71,16 @@ class OpenAICodexProvider(LLMProvider):
                 on_content_delta=on_content_delta,
             )
             return LLMResponse(content=content, tool_calls=tool_calls, finish_reason=finish_reason)
+        except _CodexHTTPError as e:
+            return LLMResponse(
+                content=str(e),
+                finish_reason="error",
+                error_status_code=e.status_code,
+                retry_after=e.retry_after,
+                error_retry_after_s=e.retry_after,
+                error_type=e.error_type,
+                error_code=e.error_code,
+            )
         except Exception as e:
             return self._error_response(e, prefix="Error calling Codex")
 
@@ -124,8 +134,10 @@ def _build_headers(account_id: str, token: str) -> dict[str, str]:
 
 
 class _CodexHTTPError(RuntimeError):
-    def __init__(self, message: str, retry_after: float | None = None):
-        super().__init__(message)
+    def __init__(self, status_code: int, body: str, retry_after: float | None):
+        super().__init__(f"HTTP {status_code}: {body}")
+        self.status_code = status_code
+        self.error_type, self.error_code = LLMProvider._extract_error_type_code(body)
         self.retry_after = retry_after
 
 
@@ -143,7 +155,8 @@ async def _request_codex(
                 text = await response.aread()
                 retry_after = LLMProvider._extract_retry_after_from_headers(response.headers)
                 raise _CodexHTTPError(
-                    _friendly_error(response.status_code, text.decode("utf-8", "ignore")),
+                    response.status_code,
+                    text.decode("utf-8", "replace"),
                     retry_after=retry_after,
                 )
             return await consume_sse(response, on_content_delta)
@@ -152,9 +165,3 @@ async def _request_codex(
 def _prompt_cache_key(messages: list[dict[str, Any]]) -> str:
     raw = json.dumps(messages, ensure_ascii=True, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def _friendly_error(status_code: int, raw: str) -> str:
-    if status_code == 429:
-        return "ChatGPT usage quota exceeded or rate limit triggered. Please try again later."
-    return f"HTTP {status_code}: {raw}"

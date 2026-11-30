@@ -1,5 +1,6 @@
 """Test Azure OpenAI provider (Responses API via OpenAI SDK)."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -484,3 +485,29 @@ def test_get_default_model():
         default_model="my-deploy",
     )
     assert provider.get_default_model() == "my-deploy"
+
+
+@pytest.mark.parametrize("effort", ["none", "NoNe"])
+def test_no_reasoning_request_allows_standard_temperature(effort):
+    provider = AzureOpenAIProvider(api_key="k", api_base="https://example.invalid")
+    body = provider._build_body([], None, "gpt-4o", 100, 0.4, effort, None)
+    assert body["temperature"] == 0.4
+    assert "reasoning" not in body and "include" not in body
+
+
+async def test_azure_stream_idle_timeout_closes_stream(monkeypatch):
+    monkeypatch.setenv("HAHOBOT_STREAM_IDLE_TIMEOUT_S", "0.01")
+    provider = AzureOpenAIProvider(api_key="k", api_base="https://example.invalid")
+
+    async def stalled_events():
+        await asyncio.Event().wait()
+        yield
+
+    stream = MagicMock()
+    stream.__aiter__.side_effect = stalled_events
+    provider._client.responses.create = AsyncMock(return_value=stream)
+
+    result = await asyncio.wait_for(provider.chat_stream([]), 1)
+    assert result.finish_reason == "error"
+    assert result.error_kind == "timeout"
+    stream.__aexit__.assert_awaited_once()

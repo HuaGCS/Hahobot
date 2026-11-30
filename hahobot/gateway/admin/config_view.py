@@ -11,10 +11,11 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from aiohttp import web
+from pydantic import ValidationError
 
 from hahobot.agent.memory import migrate_legacy_memory_workspace
-from hahobot.config.loader import _migrate_config, load_config
-from hahobot.config.schema import Config
+from hahobot.config.loader import _migrate_config, resolve_config_env_vars
+from hahobot.config.schema import Config, FileConfig
 from hahobot.gateway.admin.base import (
     _current_config_path,
     _load_current_config,
@@ -67,7 +68,7 @@ _AUTO_VALUE_EXCLUDED_FIELDS = (
 )
 
 
-def _auto_field_values(config: Config) -> dict[str, Any]:
+def _auto_field_values(config: FileConfig) -> dict[str, Any]:
     """Derive form values for simple scalar fields straight from the model.
 
     Walks each ``ConfigFieldSpec.path`` against the by-alias config dump so new
@@ -123,7 +124,7 @@ def _set_nested_value(data: dict[str, Any], path: tuple[str, ...], value: Any) -
     node[_resolve_nested_key(node, path[-1])] = value
 
 
-def _config_form_values(config: Config) -> dict[str, Any]:
+def _config_form_values(config: FileConfig) -> dict[str, Any]:
     memorix = config.tools.mcp_servers.get(_MEMORIX_MCP_SERVER_NAME)
     provider_pool = config.agents.defaults.provider_pool
     memorix_args = (
@@ -295,7 +296,7 @@ def validate_admin_config_specs() -> None:
 
     problems: list[str] = []
 
-    values = _config_form_values(Config())
+    values = _config_form_values(FileConfig())
     for field in _CONFIG_FIELDS:
         if field.name not in values:
             problems.append(f"field '{field.name}' has no value in _config_form_values")
@@ -306,9 +307,19 @@ def validate_admin_config_specs() -> None:
         required_keys.add(field.label_key.removesuffix("_label") + "_tooltip")
         if field.hint_key:
             required_keys.add(field.hint_key)
-    for title_key, desc_key, _names in _CONFIG_SECTIONS:
+    section_fields: set[str] = set()
+    known_fields = {field.name for field in _CONFIG_FIELDS}
+    for title_key, desc_key, names in _CONFIG_SECTIONS:
         required_keys.add(title_key)
         required_keys.add(desc_key)
+        for name in names:
+            if name not in known_fields:
+                problems.append(f"section '{title_key}' contains unknown field '{name}'")
+            if name in section_fields:
+                problems.append(f"field '{name}' is listed more than once in _CONFIG_SECTIONS")
+            section_fields.add(name)
+    for name in sorted(known_fields - section_fields):
+        problems.append(f"field '{name}' is missing from _CONFIG_SECTIONS")
 
     for lang in SUPPORTED_LANGUAGES:
         texts = _load_locale(lang).get("texts", {})
@@ -349,6 +360,8 @@ def _extract_visual_values(
         if field.kind == "provider_pool_targets":
             providers = [str(value) for value in form.getall(f"{field.name}_provider", [])]
             models = [str(value) for value in form.getall(f"{field.name}_model", [])]
+            if not providers and not models:
+                continue
             row_count = max(len(providers), len(models))
             values[field.name] = [
                 {
@@ -442,84 +455,43 @@ def _apply_visual_config_values(
     *,
     raw_data: dict[str, Any],
     visual_values: dict[str, Any],
+    baseline: dict[str, Any],
 ) -> dict[str, Any]:
     updated = json.loads(json.dumps(raw_data))
-    memorix_enabled = bool(visual_values["tools_mcp_memorix_enabled"])
-    tools_node = updated.setdefault("tools", {})
-    if not isinstance(tools_node, dict):
-        tools_node = {}
-        updated["tools"] = tools_node
-    servers_node = tools_node.get("mcpServers")
-    if not isinstance(servers_node, dict):
-        servers_node = {}
-        tools_node["mcpServers"] = servers_node
+    # An unedited absent field must stay absent: the process may supply it via BaseSettings.
+    changed = {name for name in visual_values if visual_values[name] != baseline.get(name)}
+    if changed & _MEMORIX_CONFIG_FIELD_NAMES:
+        if visual_values["tools_mcp_memorix_enabled"]:
+            for name in sorted(_MEMORIX_CONFIG_FIELD_NAMES - {"tools_mcp_memorix_enabled"}):
+                if baseline["tools_mcp_memorix_enabled"] and name not in changed:
+                    continue
+                field = _CONFIG_FIELD_MAP[name]
+                value = _parse_visual_value(request, field, visual_values[name])
+                _set_nested_value(updated, field.path, value)
+        else:
+            _, servers = _nested_config_value(updated, ("tools", "mcpServers"))
+            if isinstance(servers, dict):
+                servers.pop(_MEMORIX_MCP_SERVER_NAME, None)
+                if not servers:
+                    tools = updated["tools"]
+                    tools.pop(_resolve_nested_key(tools, "mcpServers"))
 
-    if memorix_enabled:
-        memorix_values = {
-            "type": _parse_visual_value(
-                request,
-                _CONFIG_FIELD_MAP["tools_mcp_memorix_type"],
-                visual_values["tools_mcp_memorix_type"],
-            ),
-            "command": _parse_visual_value(
-                request,
-                _CONFIG_FIELD_MAP["tools_mcp_memorix_command"],
-                visual_values["tools_mcp_memorix_command"],
-            ),
-            "args": _parse_visual_value(
-                request,
-                _CONFIG_FIELD_MAP["tools_mcp_memorix_args"],
-                visual_values["tools_mcp_memorix_args"],
-            ),
-            "url": _parse_visual_value(
-                request,
-                _CONFIG_FIELD_MAP["tools_mcp_memorix_url"],
-                visual_values["tools_mcp_memorix_url"],
-            ),
-            "toolTimeout": _parse_visual_value(
-                request,
-                _CONFIG_FIELD_MAP["tools_mcp_memorix_tool_timeout"],
-                visual_values["tools_mcp_memorix_tool_timeout"],
-            ),
-        }
-        servers_node[_MEMORIX_MCP_SERVER_NAME] = memorix_values
-    else:
-        servers_node.pop(_MEMORIX_MCP_SERVER_NAME, None)
-        if not servers_node:
-            tools_node.pop("mcpServers", None)
-
-    provider_pool_targets = _parse_visual_value(
-        request,
-        _CONFIG_FIELD_MAP["agents_defaults_provider_pool_targets"],
-        visual_values["agents_defaults_provider_pool_targets"],
-    )
-    agents_node = updated.setdefault("agents", {})
-    if not isinstance(agents_node, dict):
-        agents_node = {}
-        updated["agents"] = agents_node
-    defaults_node = agents_node.get("defaults")
-    if not isinstance(defaults_node, dict):
-        defaults_node = {}
-        agents_node["defaults"] = defaults_node
-
-    if provider_pool_targets:
-        provider_pool_strategy = _parse_visual_value(
-            request,
-            _CONFIG_FIELD_MAP["agents_defaults_provider_pool_strategy"],
-            visual_values["agents_defaults_provider_pool_strategy"],
-        )
-        _set_nested_value(
-            updated, ("agents", "defaults", "providerPool", "strategy"), provider_pool_strategy
-        )
-        _set_nested_value(
-            updated, ("agents", "defaults", "providerPool", "targets"), provider_pool_targets
-        )
-    else:
-        defaults_node.pop(_resolve_nested_key(defaults_node, "providerPool"), None)
+    if changed & _PROVIDER_POOL_CONFIG_FIELD_NAMES:
+        targets_field = _CONFIG_FIELD_MAP["agents_defaults_provider_pool_targets"]
+        targets = _parse_visual_value(request, targets_field, visual_values[targets_field.name])
+        if targets:
+            strategy_field = _CONFIG_FIELD_MAP["agents_defaults_provider_pool_strategy"]
+            _set_nested_value(updated, strategy_field.path, visual_values[strategy_field.name])
+            _set_nested_value(updated, targets_field.path, targets)
+        else:
+            _, defaults = _nested_config_value(updated, ("agents", "defaults"))
+            if isinstance(defaults, dict):
+                defaults.pop(_resolve_nested_key(defaults, "providerPool"), None)
 
     for field in _CONFIG_FIELDS:
         if (
-            field.name in _MEMORIX_CONFIG_FIELD_NAMES
+            field.name not in changed
+            or field.name in _MEMORIX_CONFIG_FIELD_NAMES
             or field.name in _PROVIDER_POOL_CONFIG_FIELD_NAMES
         ):
             continue
@@ -534,7 +506,13 @@ def _apply_visual_config_values(
 def _validate_config_data(request: web.Request, data: dict[str, Any]) -> Config:
     try:
         config = Config.model_validate(data).bind_config_path(_current_config_path(request))
-    except Exception as exc:
+        config = resolve_config_env_vars(config)
+    except ValidationError as exc:
+        # Pydantic includes input values in str(exc), which can contain expanded credentials.
+        errors = exc.errors(include_input=False, include_context=False, include_url=False)
+        details = ", ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in errors)
+        raise ValueError(_t(request, "admin_error_config_validation", error=details)) from exc
+    except ValueError as exc:
         raise ValueError(_t(request, "admin_error_config_validation", error=exc)) from exc
     if config.gateway.admin.enabled and not config.gateway.admin.auth_key.strip():
         raise ValueError(_t(request, "admin_error_admin_auth_required"))
@@ -1250,7 +1228,8 @@ def _render_config_field(request: web.Request, field: ConfigFieldSpec, value: An
 
     if field.kind == "select":
         options = []
-        for option in field.options:
+        choices = field.options if str(value) in field.options else (*field.options, str(value))
+        for option in choices:
             selected = " selected" if str(value) == option else ""
             text = _t(request, "admin_option_default") if option == "" else option
             options.append(f'<option value="{escape(option)}"{selected}>{escape(text)}</option>')
@@ -1322,7 +1301,7 @@ def _render_config_section(
 def _render_config_page(
     request: web.Request,
     *,
-    visual_values: dict[str, Any],
+    visual_values: dict[str, Any] | None,
     raw_text: str,
     flash: str | None = None,
     error: str | None = None,
@@ -1331,6 +1310,8 @@ def _render_config_page(
     sections_parts: list[str] = []
     jump_links: list[str] = []
     for index, (title_key, desc_key, field_names) in enumerate(_CONFIG_SECTIONS, start=1):
+        if visual_values is None:
+            break
         section_id = _config_section_id(title_key)
         sections_parts.append(
             _render_config_section(
@@ -1367,6 +1348,8 @@ def _render_config_page(
         hot_reload_label=_t(request, "admin_badge_hot_reload"),
         restart_required_label=_t(request, "admin_badge_restart_required"),
         sections_label=_t(request, "admin_label_sections"),
+        show_visual=visual_values is not None,
+        raw_only_notice=_t(request, "admin_config_raw_only"),
         sections_count=len(_CONFIG_SECTIONS),
         fields_label=_t(request, "admin_label_fields"),
         fields_count=len(_CONFIG_FIELDS),
@@ -1382,7 +1365,7 @@ def _render_config_page(
         raw_label=_t(request, "admin_config_raw_label"),
         raw_text=raw_text,
         save_raw_label=_t(request, "admin_config_save_raw"),
-        raw_open=active_mode == "raw",
+        raw_open=active_mode == "raw" or visual_values is None,
     )
 
 
@@ -1400,13 +1383,18 @@ def _render_memory_migrate_card(request: web.Request) -> str:
     )
 
 
+def _editable_config_values(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep the raw editor available when only the environment completes the file schema."""
+    try:
+        return _config_form_values(FileConfig.model_validate(raw))
+    except ValidationError:
+        return None
+
+
 async def _admin_config_page(request: web.Request) -> web.Response:
     _require_admin_auth(request)
-    config = _load_current_config(request)
-    try:
-        raw_data = _load_raw_config_data(request)
-    except Exception:
-        raw_data = config.model_dump(mode="json", by_alias=True)
+    raw_data = _load_raw_config_data(request)
+    visual_values = _editable_config_values(raw_data)
     flash = None
     if request.query.get("saved") == "1":
         flash = (
@@ -1436,7 +1424,7 @@ async def _admin_config_page(request: web.Request) -> web.Response:
         error = _t(request, "admin_memory_migration_failed")
     return _render_config_page(
         request,
-        visual_values=_config_form_values(config),
+        visual_values=visual_values,
         raw_text=_pretty_json(raw_data),
         flash=flash,
         error=error,
@@ -1481,12 +1469,8 @@ async def _admin_config_submit(request: web.Request) -> web.Response:
     _require_admin_auth(request)
     form = await request.post()
     mode = str(form.get("mode", "visual"))
-    current_config = _load_current_config(request)
-    baseline_values = _config_form_values(current_config)
-    try:
-        current_raw = _load_raw_config_data(request)
-    except Exception:
-        current_raw = current_config.model_dump(mode="json", by_alias=True)
+    current_raw = _load_raw_config_data(request)
+    baseline_values = _editable_config_values(current_raw)
 
     if mode == "raw":
         raw_text = str(form.get("config_json", ""))
@@ -1518,7 +1502,7 @@ async def _admin_config_submit(request: web.Request) -> web.Response:
         except ValueError as exc:
             return _render_config_page(
                 request,
-                visual_values=_config_form_values(current_config),
+                visual_values=baseline_values,
                 raw_text=raw_text,
                 error=str(exc),
                 active_mode="raw",
@@ -1531,20 +1515,23 @@ async def _admin_config_submit(request: web.Request) -> web.Response:
             except Exception as exc:
                 return _render_config_page(
                     request,
-                    visual_values=_config_form_values(load_config(_current_config_path(request))),
-                    raw_text=_pretty_json(_load_raw_config_data(request)),
+                    visual_values=_editable_config_values(data),
+                    raw_text=raw_text,
                     error=_t(request, "admin_error_runtime_reload_failed", error=exc),
                     active_mode="raw",
                 )
             raise _redirect(request, "/admin/config?saved=1&reloaded=1")
         raise _redirect(request, "/admin/config?saved=1")
 
+    if baseline_values is None:
+        return _render_config_page(request, visual_values=None, raw_text=_pretty_json(current_raw))
     visual_values = _extract_visual_values(form, baseline=baseline_values)
     try:
         updated = _apply_visual_config_values(
             request,
             raw_data=current_raw,
             visual_values=visual_values,
+            baseline=baseline_values,
         )
         _validate_config_data(request, updated)
     except ValueError as exc:
@@ -1563,8 +1550,8 @@ async def _admin_config_submit(request: web.Request) -> web.Response:
         except Exception as exc:
             return _render_config_page(
                 request,
-                visual_values=_config_form_values(load_config(_current_config_path(request))),
-                raw_text=_pretty_json(_load_raw_config_data(request)),
+                visual_values=visual_values,
+                raw_text=_pretty_json(updated),
                 error=_t(request, "admin_error_runtime_reload_failed", error=exc),
             )
         raise _redirect(request, "/admin/config?saved=1&reloaded=1")
@@ -1582,22 +1569,22 @@ async def _admin_restart_current(request: web.Request) -> web.Response:
 
     restart_runtime = _restart_runtime_callback(request)
     if restart_runtime is None:
-        config = _load_current_config(request)
+        raw = _load_raw_config_data(request)
         return _render_config_page(
             request,
-            visual_values=_config_form_values(config),
-            raw_text=_pretty_json(_load_raw_config_data(request)),
+            visual_values=_editable_config_values(raw),
+            raw_text=_pretty_json(raw),
             error=_t(request, "admin_error_restart_unavailable"),
         )
 
     try:
         await restart_runtime()
     except Exception as exc:
-        config = _load_current_config(request)
+        raw = _load_raw_config_data(request)
         return _render_config_page(
             request,
-            visual_values=_config_form_values(config),
-            raw_text=_pretty_json(_load_raw_config_data(request)),
+            visual_values=_editable_config_values(raw),
+            raw_text=_pretty_json(raw),
             error=_t(request, "admin_error_restart_failed", error=exc),
         )
 

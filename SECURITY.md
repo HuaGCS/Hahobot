@@ -220,7 +220,10 @@ File operations have path traversal protection, but:
 
 **WhatsApp Bridge:**
 - The bridge binds to `127.0.0.1:3001` (localhost only, not accessible from external network)
-- Set `bridgeToken` in config to enable shared-secret authentication between Python and Node.js
+- Set `bridgeToken` to authenticate Python and Node.js using a constant-time token comparison.
+- Group authorization uses the individual participant identified by the patched Baileys client.
+  The Python channel checks access before transcribing downloaded audio. Deploy the locked bridge
+  version when upgrading. [Baileys security advisory](https://github.com/WhiskeySockets/Baileys/security/advisories/GHSA-qvv5-jq5g-4cgg)
 - Keep authentication data in `~/.hahobot/whatsapp-auth` secure (mode 0700)
 
 ### 6. Dependency Security
