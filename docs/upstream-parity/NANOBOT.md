@@ -15,6 +15,7 @@ own architecture; file-for-file mirroring is not required.
 
 | Upstream commits | Local disposition |
 | --- | --- |
+| `2ad0da786`, `9650f4fd5` | Adapted session locking and idle expiry checks to Hahobot's JSONL manager. Direct and channel turns share the lock with idle archival and manual compaction. Tests cover both lock orderings, opposite-target `/compact` and writes during archival in `tests/agent/test_auto_compact.py`. Separate processes do not share this lock. |
 | `6dd3788e0`, `a3ead6158` | `CronService` preserves pending interval deadlines within one interval on startup, store rebinding and system-job registration. Completing an in-flight job merges history and releases its claim while honoring a schedule or deadline changed during that run. Regression coverage lives in `tests/cron/test_cron_service.py`. |
 | `f57eba2b0`, `cab3a360e` | A numbered line that exceeds the entire `read_file` output budget returns a bounded prefix and an explicit truncation notice. The next offset advances to the following line. Exactly fitting lines remain complete. |
 | `5a234e832`, `ae6801d3e`, `8052c3a46` | `write_file`, `edit_file` and Hahobot's `notebook_edit` check existing targets for regular-file type before opening them. `write_file` preserves supplied newline bytes on every platform. Recursive `list_dir` applies ignore names relative to the requested root. Covered by `tests/tools/test_filesystem_tools.py`. |
@@ -146,10 +147,6 @@ own architecture; file-for-file mirroring is not required.
   token storage/redaction, refresh/revocation, and authenticated admin initiation.
 - Private tool/MCP/hook diagnostics for temporary turns, once one task-local redaction contract can
   cover every log sink instead of partially copying `264025107` / `d37d7c07c`.
-- **Compaction and recovery:** upstream serializes compaction with turns and rechecks idle expiry
-  under the session lock (`2ad0da786`, `9650f4fd5`). Hahobot's `AutoCompact` excludes known active
-  sessions at scheduling time. Revisit mutual exclusion across background archival, CLI/direct
-  turns and manual compaction, and test both orderings before claiming parity.
 - **Channel fidelity:** Telegram's longer/tilde code fences (`7f64efbb9`, `3d2591251`) need coverage
   through both Hahobot's splitter and streaming overflow retry path. Feishu files embedded in rich
   posts (`82cc42aee`) need a download path that safely handles server- and user-supplied filenames.

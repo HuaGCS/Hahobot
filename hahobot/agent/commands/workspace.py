@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from hahobot.agent.i18n import text
 from hahobot.bus.events import InboundMessage, OutboundMessage
 from hahobot.cli.repo_inspector import (
     inspect_repo_diff,
@@ -13,7 +14,11 @@ from hahobot.cli.repo_inspector import (
     render_repo_status_text,
 )
 from hahobot.cli.review_runner import run_review
-from hahobot.cli.session_compactor import compact_session, render_session_compact_text
+from hahobot.cli.session_compactor import (
+    compact_session,
+    compact_session_locked,
+    render_session_compact_text,
+)
 from hahobot.cli.session_inspector import (
     export_session_artifact,
     list_session_summaries,
@@ -316,6 +321,9 @@ class WorkspaceCommandHandler:
             return self._response(msg, result.content, render_as="text")
         return self._response(msg, result.content)
 
+    def compact_target(self, msg: InboundMessage, current_key: str, args: str) -> str:
+        return self._resolve_lookup_session_key(self._origin_session_key(msg), current_key, args)
+
     async def compact(
         self,
         msg: InboundMessage,
@@ -323,8 +331,8 @@ class WorkspaceCommandHandler:
         args: str,
     ) -> OutboundMessage:
         """Handle `/compact [key]` commands."""
-        origin_key = self._origin_session_key(msg)
-        target = self._resolve_lookup_session_key(origin_key, session.key, args or None)
+        locked_target = self.loop._dispatch_runtime_manager().compact_target.get()
+        target = locked_target or self.compact_target(msg, session.key, args)
         if target != session.key and target not in self._existing_session_keys():
             return self._response(
                 msg,
@@ -334,5 +342,9 @@ class WorkspaceCommandHandler:
         target_session = (
             session if target == session.key else self.loop.sessions.get_or_create(target)
         )
-        report = await compact_session(target_session, self.loop)
+        compact = compact_session_locked if locked_target else compact_session
+        report = await compact(target_session, self.loop)
+        if report.status == "temporary":
+            language = self.loop._get_session_language(session)
+            return self._response(msg, text(language, "compact_temporary"), render_as="text")
         return self._response(msg, render_session_compact_text(report), render_as="text")

@@ -628,6 +628,99 @@ async def test_runner_empty_response_does_not_break_tool_chain():
     assert "read_file" in result.tools_used
 
 
+async def test_snipped_history_reaches_provider_and_preserves_transcript(monkeypatch):
+    from hahobot.agent.hook import AgentHook
+    from hahobot.agent.runner import AgentRunner, AgentRunSpec
+
+    messages = [
+        {"role": "system", "content": "instructions"},
+        {"role": "user", "content": "old question"},
+        {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": "current"},
+    ]
+    prepared = []
+    received = []
+
+    class Hook(AgentHook):
+        async def before_iteration(self, context):
+            context.messages = [
+                m for m in context.messages if m["content"] != "private instruction"
+            ]
+
+        def prepare_messages(self, context, tool_definitions):
+            prepared.extend(context.messages)
+            return [*context.messages, {"role": "system", "content": "hook instruction"}]
+
+    async def chat(*, messages, **kwargs):
+        received.extend(messages)
+        return LLMResponse(content="reply")
+
+    provider = MagicMock()
+    provider.chat_with_retry = chat
+    monkeypatch.setattr(
+        "hahobot.agent.runner.estimate_prompt_tokens_chain", lambda *args: (900, "test")
+    )
+    monkeypatch.setattr("hahobot.agent.runner.estimate_message_tokens", lambda msg: 128)
+    result = await AgentRunner(provider).run(
+        AgentRunSpec(
+            initial_messages=[{"role": "system", "content": "private instruction"}, *messages],
+            tools=ToolRegistry(),
+            model="test-model",
+            hook=Hook(),
+            max_iterations=1,
+            context_window_tokens=1024,
+            context_block_limit=250,
+        )
+    )
+    assert prepared == [messages[0], messages[-1]]
+    assert received == [*prepared, {"role": "system", "content": "hook instruction"}]
+    assert result.messages == [
+        {"role": "system", "content": "private instruction"},
+        *messages,
+        {"role": "assistant", "content": "reply"},
+    ]
+
+
+async def test_snip_keeps_current_user_and_complete_parallel_tool_batch(monkeypatch):
+    from hahobot.agent.runner import AgentRunner, AgentRunSpec
+
+    calls = [
+        {"id": f"c{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+        for i in range(5)
+    ]
+    messages = [
+        {"role": "system", "content": "instructions"},
+        {"role": "user", "content": "old question"},
+        {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": "current"},
+        {"role": "assistant", "content": "", "tool_calls": calls},
+        *[{"role": "tool", "tool_call_id": item["id"], "content": "result"} for item in calls],
+    ]
+    received = []
+
+    async def chat(*, messages, **kwargs):
+        received.extend(messages)
+        return LLMResponse(content="reply")
+
+    provider = MagicMock()
+    provider.chat_with_retry = chat
+    monkeypatch.setattr(
+        "hahobot.agent.runner.estimate_prompt_tokens_chain", lambda *args: (900, "test")
+    )
+    monkeypatch.setattr("hahobot.agent.runner.estimate_message_tokens", lambda msg: 128)
+    await AgentRunner(provider).run(
+        AgentRunSpec(
+            initial_messages=messages,
+            tools=ToolRegistry(),
+            model="test-model",
+            max_iterations=1,
+            context_window_tokens=1024,
+            context_block_limit=250,
+        )
+    )
+    assert received == [messages[0], *messages[3:]]
+
+
 def test_snip_history_drops_orphaned_tool_results_from_trimmed_slice(monkeypatch):
     from hahobot.agent.runner import AgentRunner, AgentRunSpec
 

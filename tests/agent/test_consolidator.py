@@ -77,3 +77,56 @@ class TestConsolidatorTokenBudget:
         consolidator.archive = AsyncMock(return_value=True)
         await consolidator.maybe_consolidate_by_tokens(session)
         consolidator.archive.assert_not_called()
+
+
+async def test_archive_retries_and_raw_fallback_belong_to_one_batch(
+    consolidator, mock_provider, store
+):
+    """A's exhausted batch must reach disk even when B succeeds between every attempt."""
+    import asyncio
+    import json
+
+    from hahobot.providers.base import LLMResponse, ToolCallRequest
+    from hahobot.session.manager import Session
+
+    failing = Session(key="cli:a")
+    failing.add_message("user", "unlucky batch")
+    successful = Session(key="cli:b")
+    successful.add_message("user", "successful batch")
+    attempts = asyncio.Queue()
+    resume = asyncio.Event()
+    failure_count = 0
+
+    async def chat(*, messages, **kwargs):
+        nonlocal failure_count
+        if "unlucky batch" in messages[-1]["content"]:
+            failure_count += 1
+            attempts.put_nowait(failure_count)
+            await resume.wait()
+            resume.clear()
+            return LLMResponse(content="no summary", tool_calls=[])
+        return LLMResponse(
+            content=None,
+            tool_calls=[
+                ToolCallRequest(
+                    id="ok", name="save_memory", arguments={"history_entry": "B summary"}
+                )
+            ],
+        )
+
+    mock_provider.chat_with_retry = AsyncMock(side_effect=chat)
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(consolidator.archive_messages(failing, failing.messages))
+        for attempt in (1, 2, 3):
+            assert await attempts.get() == attempt
+            assert await consolidator.archive_messages(successful, successful.messages)
+            resume.set()
+        assert await task
+
+    entries = store.read_unprocessed_history(since_cursor=0)
+    assert [e["content"] for e in entries[:-1]] == ["B summary"] * 3
+    assert "[RAW]" in entries[-1]["content"] and "unlucky batch" in entries[-1]["content"]
+    archive = consolidator._get_archive_store(failing)
+    records = [json.loads(row) for row in archive._index_path.read_text().splitlines()]
+    assert [r["sessionKey"] for r in records] == ["cli:b", "cli:b", "cli:b", "cli:a"]
+    assert records[-1]["rawArchive"] is True

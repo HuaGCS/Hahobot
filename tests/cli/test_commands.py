@@ -3,7 +3,6 @@ import json
 import re
 import shutil
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1593,17 +1592,16 @@ def test_gateway_registers_dream_job_from_config(monkeypatch, tmp_path: Path) ->
 
         def register_system_job(self, job: CronJob) -> None:
             seen["dream_job"] = job
+            seen["on_job"] = self.on_job
 
     class _FakeAgentLoop:
         def __init__(self, **kwargs) -> None:
             self.model = kwargs["model"]
             self.tools = {}
             self.subagents = None
-            self.dream = SimpleNamespace(
-                model=kwargs["model"],
-                max_batch_size=20,
-                max_iterations=10,
-            )
+            self.dream_config = kwargs["dream_config"]
+            self.run_scheduled_dreams = AsyncMock()
+            self.process_direct = AsyncMock(return_value=None)
             seen["agent"] = self
 
         async def reload_runtime_config(self, _config) -> None:
@@ -1666,6 +1664,7 @@ def test_gateway_registers_dream_job_from_config(monkeypatch, tmp_path: Path) ->
     monkeypatch.setattr("hahobot.channels.manager.ChannelManager", _FakeChannelManager)
     monkeypatch.setattr("hahobot.heartbeat.service.HeartbeatService", _FakeHeartbeatService)
     monkeypatch.setattr("hahobot.gateway.http.GatewayHttpServer", _FakeGatewayHttpServer)
+    run_async = asyncio.run
     monkeypatch.setattr("hahobot.cli.commands.asyncio.run", _stop_asyncio_run)
 
     result = runner.invoke(app, ["gateway", "--config", str(config_file)])
@@ -1679,10 +1678,17 @@ def test_gateway_registers_dream_job_from_config(monkeypatch, tmp_path: Path) ->
     assert job.schedule.every_ms == 4 * 3_600_000
     assert job.payload.kind == "system_event"
     agent = seen["agent"]
-    assert agent.dream.model == "openrouter/sonnet"
-    assert agent.dream.max_batch_size == 7
-    assert agent.dream.max_iterations == 11
+    assert agent.dream_config.model_override == "openrouter/sonnet"
+    assert agent.dream_config.max_batch_size == 7
+    assert agent.dream_config.max_iterations == 11
     assert "Dream: every 4h" in result.stdout
+
+    on_job = seen["on_job"]
+    run_async(on_job(job))
+    run_async(on_job(CronJob(id="user-task", name="dream", payload=CronPayload(message="hello"))))
+    agent.run_scheduled_dreams.assert_awaited_once()
+    agent.process_direct.assert_awaited_once()
+    assert agent.process_direct.await_args.kwargs["session_key"] == "cron:user-task"
 
 
 def test_serve_uses_api_config_defaults_and_workspace_override(monkeypatch, tmp_path: Path) -> None:

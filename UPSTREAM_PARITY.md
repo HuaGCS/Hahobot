@@ -51,8 +51,9 @@ commits. First-parent counts and regression evidence are in the [dated log](docs
 - **nanobot** (937 commits). Adapted Responses stream termination, optional tool arguments,
   provider retry hints, MCP tool-list pagination, file-tool pagination and write behavior,
   email body and attachment handling, and cron restart/reschedule semantics. Codex TLS
-  verification already held locally. Session compaction races, interrupted stream recovery and
-  channel rendering remain on the watchlist. [nanobot notes](docs/upstream-parity/NANOBOT.md)
+  verification already held locally. Idle archival and manual compaction now coordinate with
+  live turns in the instance. Interrupted stream recovery and channel rendering remain on the
+  watchlist. [nanobot notes](docs/upstream-parity/NANOBOT.md)
 - **GenericAgent** (94). The bundled memory skill now asks what future use justifies retaining a
   fact, updates existing facts and records where to recheck volatile values. Explicit requests
   to remember information retain priority. [GenericAgent notes](docs/upstream-parity/GENERICAGENT.md)
@@ -134,7 +135,7 @@ The detailed historical matrix remains searchable in
 
 | Upstream | Revisit when | Candidate |
 | --- | --- | --- |
-| nanobot | Session compaction or recovery work | Recheck idleness under the session lock immediately before archiving. Preserve already-delivered text and suppress ambiguous replay across runner/provider/MCP recovery. |
+| nanobot | Interrupted stream recovery | Preserve already-delivered text and suppress ambiguous replay across runner/provider/MCP recovery. |
 | nanobot | Channel identity or provider breadth is touched | DingTalk DM gating/sender labels; demand-driven provider/channel additions. |
 | nanobot | OpenRouter server tools or provider `extraBody` are exposed locally | Merge configured server tools without replacing Hahobot function tools. |
 | nanobot | Session retention is redesigned | Session-file retention/archiving and cross-session references adapted to Hahobot's incremental JSONL and session-authority model. |

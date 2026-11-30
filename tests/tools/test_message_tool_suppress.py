@@ -1,5 +1,6 @@
 """Test message tool suppress logic for final replies."""
 
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -133,15 +134,62 @@ class TestMessageToolSuppressLogic:
 
 
 class TestMessageToolTurnTracking:
-    def test_sent_in_turn_tracks_same_target(self) -> None:
-        tool = MessageTool()
+    async def test_start_turn_resets_delivery(self) -> None:
+        tool = MessageTool(send_callback=AsyncMock())
         tool.set_context("feishu", "chat1")
-        assert not tool._sent_in_turn
-        tool._sent_in_turn = True
-        assert tool._sent_in_turn
-
-    def test_start_turn_resets(self) -> None:
-        tool = MessageTool()
-        tool._sent_in_turn = True
+        await tool.execute(content="delivered")
+        assert tool.sent_in_turn
         tool.start_turn()
-        assert not tool._sent_in_turn
+        assert not tool.sent_in_turn
+
+    async def test_overlapping_turns_route_and_suppress_only_their_own_reply(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        loop = _make_loop(tmp_path)
+        message = loop.tools.get("message")
+        sent, recorded = AsyncMock(), AsyncMock()
+        message.set_send_callback(sent)
+        message.set_record_callback(recorded)
+        both_bound = asyncio.Barrier(2)
+        both_sent = asyncio.Barrier(2)
+
+        async def run_tools(messages, *, chat_id, **kwargs):
+            await both_bound.wait()
+            target = {"chat_id": "other"} if chat_id == "scheduled" else {}
+            # Parallel tools execute in child tasks. The caller must see only
+            # its own successful same-target send when deciding on a reply.
+            await asyncio.create_task(message.execute(content=chat_id, **target))
+            await both_sent.wait()
+            return (
+                "finished",
+                ["message"],
+                [*messages, {"role": "assistant", "content": "finished"}],
+                "done",
+            )
+
+        monkeypatch.setattr(loop, "_run_agent_loop", run_tools)
+        inbound = InboundMessage(
+            channel="feishu",
+            chat_id="room",
+            sender_id="user",
+            content="send",
+            metadata={"message_id": "reply-here"},
+        )
+        async with asyncio.timeout(10):
+            channel_reply, cron_reply = await asyncio.gather(
+                loop._process_message(inbound),
+                loop.process_direct(
+                    "send", channel="telegram", chat_id="scheduled", session_key="cron:1"
+                ),
+            )
+        assert channel_reply is None
+        assert cron_reply.content == "finished"
+        deliveries = {call.args[0].content: call.args[0] for call in sent.await_args_list}
+        assert (deliveries["room"].channel, deliveries["room"].chat_id) == ("feishu", "room")
+        assert deliveries["room"].metadata == {"message_id": "reply-here"}
+        assert (deliveries["scheduled"].channel, deliveries["scheduled"].chat_id) == (
+            "telegram",
+            "other",
+        )
+        assert deliveries["scheduled"].metadata == {}
+        recorded.assert_awaited_once_with(deliveries["scheduled"])

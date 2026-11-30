@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from hahobot.agent.hook import AgentHookContext
+from hahobot.agent.privacy import strip_private_content
 
 _TEXT_LIMIT = 220
 _STEP_LIMIT = 160
@@ -25,6 +26,7 @@ def _trim_text(value: str | None, *, limit: int) -> str:
 
 
 def _content_preview(value: Any, *, limit: int = _PREVIEW_LIMIT) -> str:
+    value = strip_private_content(value)
     if isinstance(value, str):
         return _trim_text(value, limit=limit)
     if value is None:

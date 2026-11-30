@@ -201,6 +201,7 @@ def test_get_history_preserves_reasoning_content():
             "role": "assistant",
             "content": "done",
             "reasoning_content": "hidden chain of thought",
+            "thinking_blocks": 42,  # Malformed legacy metadata is not replayable.
         }
     )
 

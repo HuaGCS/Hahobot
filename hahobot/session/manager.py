@@ -1,5 +1,6 @@
 """Session management for conversation history."""
 
+import asyncio
 import base64
 import json
 import os
@@ -101,6 +102,8 @@ class Session:
             for key in ("tool_calls", "tool_call_id", "name", "reasoning_content"):
                 if key in message:
                     entry[key] = message[key]
+            if message["role"] == "assistant" and isinstance(message.get("thinking_blocks"), list):
+                entry["thinking_blocks"] = message["thinking_blocks"]
             out.append(entry)
         return out
 
@@ -149,6 +152,7 @@ class SessionManager:
         self.workspace = workspace
         self.sessions_dir = ensure_dir(self.workspace / "sessions")
         self.legacy_sessions_dir = get_legacy_sessions_dir()
+        self._turn_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._cache: OrderedDict[str, Session] = OrderedDict()
         # Evicted sessions that active callers still hold stay discoverable by
         # identity, without keeping inactive sessions alive indefinitely.
@@ -157,6 +161,10 @@ class SessionManager:
         # Temporary WebUI chats are deliberately strong, process-local entries:
         # they survive page reloads but never acquire a backing JSONL file.
         self._temporary_sessions: OrderedDict[str, Session] = OrderedDict()
+
+    def get_turn_lock(self, key: str) -> asyncio.Lock:
+        """Share the live transcript boundary across turns and compaction."""
+        return self._turn_locks.setdefault(key, asyncio.Lock())
 
     def _remember_temporary(self, session: Session) -> None:
         self._temporary_sessions[session.key] = session
@@ -236,6 +244,41 @@ class SessionManager:
     def _get_session_path(self, key: str) -> Path:
         """Get the collision-resistant workspace path for a session."""
         return self.sessions_dir / f"{self._storage_key(key)}.jsonl"
+
+    def file_revision(self, key: str) -> tuple[int, int, int] | None:
+        """Identify the JSONL revision, including appends after its last metadata row."""
+        try:
+            stat = self._get_session_path(key).stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def refresh_clean_session(self, session: Session) -> bool:
+        """Refresh a settled transcript from JSONL without detaching existing references."""
+        fresh = self._load(session.key)
+        if fresh is None:
+            return False
+        dirty = (
+            session._requires_full_save
+            or session._persisted_message_count != len(session.messages)
+            or session._persisted_metadata_state != self._metadata_state(session)
+        )
+        # A repaired JSONL also needs a full save. Accept its recovered rows
+        # when they match disk, but never discard an unsaved live mutation.
+        if dirty and (
+            session.messages != fresh.messages
+            or session.metadata != fresh.metadata
+            or session.last_consolidated != fresh.last_consolidated
+        ):
+            return False
+        session.created_at = fresh.created_at
+        session.updated_at = fresh.updated_at
+        session.messages = fresh.messages
+        session.metadata = fresh.metadata
+        session.last_consolidated = fresh.last_consolidated
+        self._mark_persisted(session)
+        session._requires_full_save = fresh._requires_full_save
+        return True
 
     def _get_legacy_lossy_path(self, key: str) -> Path:
         """Previous workspace path using the lossy ':' -> '_' replacement scheme."""

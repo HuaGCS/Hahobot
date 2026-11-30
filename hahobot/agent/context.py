@@ -69,7 +69,7 @@ class ContextBuilder:
     @property
     def memory(self) -> MemoryStore:
         """Backward-compatible default-persona memory store."""
-        return self._memory_store(DEFAULT_PERSONA)
+        return self.memory_store(DEFAULT_PERSONA)
 
     def list_personas(self) -> list[str]:
         """Return the personas available for this workspace."""
@@ -108,11 +108,8 @@ class ContextBuilder:
         if insights:
             parts.append(f"# Collaboration Insights\n\n{insights}")
 
-        memory = (
-            self._memory_store(active_persona).get_memory_context()
-            if memory_context is None
-            else memory_context
-        )
+        store = self.memory_store(active_persona)
+        memory = store.get_memory_context() if memory_context is None else memory_context
         if memory:
             parts.append(f"# Memory\n\n{memory}")
 
@@ -130,9 +127,7 @@ class ContextBuilder:
         if skills_summary:
             parts.append(render_template("agent/skills_section.md", skills_summary=skills_summary))
 
-        entries = self.memory.read_unprocessed_history(
-            since_cursor=self.memory.get_last_dream_cursor()
-        )
+        entries = store.read_unprocessed_history(since_cursor=store.get_last_dream_cursor())
         if entries:
             capped = entries[-self._MAX_RECENT_HISTORY :]
             history_text = "\n".join(f"- [{e['timestamp']}] {e['content']}" for e in capped)
@@ -241,7 +236,7 @@ IMPORTANT: To send files (images, documents, audio, video) to the user, you MUST
 
         return _to_blocks(left) + _to_blocks(right)
 
-    def _memory_store(self, persona: str) -> MemoryStore:
+    def memory_store(self, persona: str) -> MemoryStore:
         """Return the memory store for the active persona (cached per persona)."""
         if persona not in self._memory_stores:
             self._memory_stores[persona] = MemoryStore(persona_workspace(self.workspace, persona))
@@ -282,6 +277,8 @@ IMPORTANT: To send files (images, documents, audio, video) to the user, you MUST
         session_summary: str | None = None,
         memory_context: str | None = None,
         query: str | None = None,
+        *,
+        current_content: str | list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Build the complete message list for an LLM call."""
         runtime_ctx = self._build_runtime_context(
@@ -290,7 +287,11 @@ IMPORTANT: To send files (images, documents, audio, video) to the user, you MUST
             self.timezone,
             session_summary=session_summary,
         )
-        user_content = self._build_user_content(current_message, media)
+        user_content = (
+            current_content
+            if current_content is not None
+            else self.build_user_content(current_message, media)
+        )
 
         # Merge runtime context and user content into a single user message
         # to avoid consecutive same-role messages that some providers reject.
@@ -320,7 +321,7 @@ IMPORTANT: To send files (images, documents, audio, video) to the user, you MUST
         messages.append({"role": current_role, "content": merged})
         return messages
 
-    def _build_user_content(self, text: str, media: list[str] | None) -> str | list[dict[str, Any]]:
+    def build_user_content(self, text: str, media: list[str] | None) -> str | list[dict[str, Any]]:
         """Build user message content with optional base64-encoded images."""
         if not media:
             return text

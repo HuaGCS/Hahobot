@@ -152,6 +152,8 @@ class TestPersonaCommands:
         session = loop.sessions.get_or_create("cli:direct")
         session.metadata["persona"] = "coder"
         loop.sessions.save(session)
+        loop.context.memory.append_history("default persona pending history")
+        loop.context.memory_store("coder").append_history("coder pending history")
 
         response = await loop._process_message(
             InboundMessage(channel="cli", sender_id="user", chat_id="direct", content="hello")
@@ -164,6 +166,8 @@ class TestPersonaCommands:
         assert "Current persona: coder" in messages[0]["content"]
         assert "coder soul" in messages[0]["content"]
         assert "coder memory" in messages[0]["content"]
+        assert "coder pending history" in messages[0]["content"]
+        assert "default persona pending history" not in messages[0]["content"]
         assert "root soul" not in messages[0]["content"]
 
     @pytest.mark.asyncio
@@ -336,3 +340,171 @@ class TestPersonaCommands:
 
         assert response is not None
         assert "No preset data found for persona coder." in response.content
+
+
+async def test_manual_and_scheduled_dream_share_per_persona_reservations(tmp_path, monkeypatch):
+    _make_persona(tmp_path, "coder", "coder")
+    _make_persona(tmp_path, "silent", "silent")
+    loop, provider = _make_loop(tmp_path)
+    coder = loop.context.memory_store("coder")
+    coder.append_history("only coder work")
+    default = loop.context.memory
+    default.append_history("only default work")
+    session = loop.sessions.get_or_create("telegram:room:thread")
+    session.metadata["persona"] = "coder"
+    loop.sessions.save(session)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def phase_one(*, messages, **kwargs):
+        prompt = messages[-1]["content"]
+        if "only coder work" in prompt:
+            assert "only default work" not in prompt
+            calls.append("coder")
+            started.set()
+            await release.wait()
+        else:
+            assert "only default work" in prompt
+            calls.append("default")
+        return SimpleNamespace(content="analysis")
+
+    provider.chat_with_retry = AsyncMock(side_effect=phase_one)
+    phase_two = AsyncMock(return_value=SimpleNamespace(stop_reason="completed", tool_events=[]))
+    monkeypatch.setattr("hahobot.agent.runner.AgentRunner.run", phase_two)
+    loop.bus.publish_outbound = AsyncMock()
+    first = await loop.process_direct("/dream", session_key=session.key)
+    assert first.content == "Dreaming..."
+    await asyncio.wait_for(started.wait(), timeout=2)
+    try:
+        await loop._dispatch(
+            InboundMessage(
+                channel="telegram",
+                chat_id="room",
+                sender_id="1",
+                content="/dream",
+                session_key_override=session.key,
+                metadata={"message_thread_id": 42},
+            )
+        )
+        duplicate = loop.bus.publish_outbound.await_args.args[0]
+        assert "already running" in duplicate.content
+        assert duplicate.metadata["message_thread_id"] == 42
+        await asyncio.wait_for(loop.run_scheduled_dreams(), timeout=2)
+        assert calls == ["coder", "default"]
+        assert coder.get_last_dream_cursor() == 0
+        assert default.get_last_dream_cursor() == 1
+    finally:
+        release.set()
+        await _drain_background(loop)
+    assert coder.get_last_dream_cursor() == 1
+    assert not loop.dream_running(coder)
+    await loop.run_scheduled_dreams()
+    assert calls == ["coder", "default"]
+    assert not (tmp_path / "personas/silent/memory").exists()
+
+
+async def test_dream_versions_and_restore_use_current_persona_and_reject_temporary_writes(tmp_path):
+    _make_persona(tmp_path, "coder", "coder")
+    loop, provider = _make_loop(tmp_path)
+    for persona in ("default", "coder"):
+        store = loop.context.memory_store(persona)
+        store.write_memory(f"{persona} before")
+        assert store.git.init()
+        store.write_memory(f"{persona} after")
+        sha = store.git.auto_commit(f"{persona} version")
+        assert sha
+        if persona == "coder":
+            coder_sha = sha
+        else:
+            default_sha = sha
+    session = loop.sessions.get_or_create("cli:direct")
+    session.metadata["persona"] = "coder"
+    loop.sessions.save(session)
+    for cmd in ("/dream log", "/dream-log", "/dream restore", "/dream-restore"):
+        reply = await loop.process_direct(cmd, session_key=session.key)
+        assert coder_sha in reply.content
+        assert default_sha not in reply.content
+
+    temp = loop.sessions.get_or_create("webui:__temporary__-1")
+    temp.metadata["persona"] = "coder"
+    for cmd in ("/dream", f"/dream restore {coder_sha}", f"/dream-restore {coder_sha}"):
+        reply = await loop.process_direct(cmd, session_key=temp.key)
+        assert "saved chat" in reply.content
+    assert not loop._background_tasks
+    assert loop.context.memory_store("coder").read_memory() == "coder after"
+    assert not provider.chat_with_retry.called
+
+    reply = await loop.process_direct(f"/dream restore {coder_sha}", session_key=session.key)
+    assert "Restored Dream" in reply.content
+    assert loop.context.memory.read_memory() == "default after"
+    assert loop.context.memory_store("coder").read_memory() == "coder before"
+
+
+def test_dream_runtime_config_follows_override_model_and_workspace(tmp_path):
+    from hahobot.config.schema import Config
+
+    loop, _ = _make_loop(tmp_path)
+    cfg = Config()
+    cfg.agents.defaults.workspace = str(tmp_path)
+    cfg.agents.defaults.model = "chat-new"
+    cfg.agents.defaults.dream.model_override = "dream-only"
+    cfg.agents.defaults.dream.max_batch_size = 2
+    cfg.agents.defaults.dream.max_iterations = 3
+    loop._apply_runtime_config(cfg)
+    assert (loop.dream.model, loop.dream.max_batch_size, loop.dream.max_iterations) == (
+        "dream-only",
+        2,
+        3,
+    )
+    _make_persona(tmp_path, "coder", "coder")
+    bound = loop.dream.for_store(loop.context.memory_store("coder"))
+    assert (bound.model, bound.max_batch_size, bound.max_iterations) == ("dream-only", 2, 3)
+    cfg.agents.defaults.workspace = str(tmp_path / "changed")
+    cfg.agents.defaults.model = "chat-rebound"
+    loop._apply_runtime_config(cfg)
+    assert loop.dream.model == "dream-only"
+    assert loop.dream.store.workspace == tmp_path / "changed"
+    cfg.agents.defaults.dream.model_override = None
+    loop._apply_runtime_config(cfg)
+    assert loop.dream.model == "chat-rebound"
+    assert bound.model == "dream-only"
+    assert bound.store.workspace == tmp_path / "personas/coder"
+
+
+async def test_archive_retry_and_sidecar_keep_original_persona(tmp_path, monkeypatch):
+    from hahobot.agent.memory import MemoryStore
+
+    _make_persona(tmp_path, "coder", "coder")
+    _make_persona(tmp_path, "writer", "writer")
+    loop, _ = _make_loop(tmp_path)
+    session = loop.sessions.get_or_create("cli:direct")
+    session.metadata["persona"] = "coder"
+    session.add_message("user", "coder-only discussion")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    attempts = []
+
+    async def consolidate(store, messages, provider, model, *, on_archive):
+        attempts.append(store.workspace)
+        if len(attempts) == 1:
+            entered.set()
+            await release.wait()
+            return False
+        store.append_history("coder-only summary")
+        on_archive({"history_entry": "coder-only summary"})
+        return True
+
+    monkeypatch.setattr(MemoryStore, "consolidate", consolidate)
+    job = asyncio.create_task(
+        loop.memory_consolidator.archive_messages(session, session.messages[:])
+    )
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    session.metadata["persona"] = "writer"
+    release.set()
+    assert await job
+    assert attempts == [tmp_path / "personas/coder"] * 2
+    archive = tmp_path / "personas/coder/memory/archive"
+    assert any("coder-only summary" in item.read_text() for item in archive.glob("*.jsonl"))
+    assert not (tmp_path / "personas/writer/memory/archive").exists()

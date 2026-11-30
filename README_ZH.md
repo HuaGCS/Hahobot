@@ -1313,6 +1313,10 @@ query 做 top-k 选择；如果新 skill 通过 `supersedes` 明确声明替代�
 可以通过 `agents.defaults.idleCompactAfterMinutes` 让 hahobot 在会话空闲一段时间后，
 后台归档较早的 live 消息，同时保留最近一段合法后缀。用户回来继续说话时，runtime
 context 会先注入一次恢复摘要，再继续正常对话。旧别名 `sessionTtlMinutes` 仍然兼容。
+
+同一实例内，直接调用、渠道消息和手动压缩按会话键协调执行。空闲归档替换旧消息前会重新核对
+已保存的会话，生成摘要期间其他会话仍能处理消息。
+
 - 把当前 hahobot workspace 作为 `projectRoot` 绑定给 Memorix
 
 这意味着项目历史、设计原因、排障经验等问题可以直接利用 Memorix，但不会替代当前文件记忆主链路。
@@ -1432,6 +1436,9 @@ HTTP 失败日志会记录异常类型，并在服务端提供时记录 request 
 不可见；保存前会移除标记外壳。原有 `<private>...</private>` 保持更严格的含义，其正文不会进入
 session、archive、本地长期记忆或任何 Mem0 命名空间，只应用于密码、验证码等不应被任何地方记住的
 内容。
+
+新写入的会话 JSONL 从首条用户消息到恢复检查点都会执行脱敏，也会移除以 `private:` 开头的行。
+本轮模型仍会收到原始输入。升级前已落盘的 JSONL 没有自动清洗。
 
 仅仅启用 Mem0 不会自动上传旧本地记忆。请先预览一次性 backfill：
 
@@ -1631,9 +1638,10 @@ allowlist、SSRF 检查、workspace 边界、超时或 sandbox；真正执行前
 如果你在 admin 页面里改了 `agents.defaults.workspace`，当前 gateway 实例会在保存后立即切换到
 新的 runtime workspace。只有表单里明确标注“需重启”的字段，才需要重启当前进程才能生效。
 `agents.defaults.providerPool` 也属于需重启项，因为它会改变 provider 路由策略。
-`agents.defaults.dream` 同样需要重启，因为它会改变 gateway 内置的 Dream 系统任务。
-Dream 配置放在 `agents.defaults.dream` 下，常规调度字段使用 `intervalH`；
-旧配置里的 `cron` 和 `model` 输入仍然兼容。
+Dream 的调度字段 `agents.defaults.dream.intervalH` 和兼容字段 `cron` 在 gateway 重启后生效。
+配置热重载后，新一轮 Dream 优先使用 `modelOverride`（兼容旧名 `model`），未设置时跟随聊天模型。
+`/dream`、`/dream log` 和 `/dream restore` 都使用当前会话的人格。定时任务逐个人格检查待处理历史，
+同一实例的同一人格一次只运行一个 Dream。临时会话可以查看版本，运行 Dream 或恢复版本需要持久会话。
 
 ### Star Office UI 状态接口
 

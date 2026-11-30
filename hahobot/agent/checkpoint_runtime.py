@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from hahobot.agent.hook import AgentHookContext
+from hahobot.agent.privacy import strip_private_message, strip_private_tool_calls
 from hahobot.agent.working_checkpoint import (
     build_checkpoint_from_context,
     build_checkpoint_from_runner_payload,
@@ -26,6 +27,15 @@ class CheckpointRuntimeManager:
 
     def set_runtime_checkpoint(self, session: Session, payload: dict[str, Any]) -> None:
         """Persist the latest in-flight turn state into session metadata."""
+        payload = dict(payload)
+        if isinstance(assistant := payload.get("assistant_message"), dict):
+            payload["assistant_message"] = strip_private_message(assistant)
+        if results := payload.get("completed_tool_results"):
+            payload["completed_tool_results"] = [
+                strip_private_message(result) for result in results
+            ]
+        if calls := payload.get("pending_tool_calls"):
+            payload["pending_tool_calls"] = strip_private_tool_calls(calls)
         session.metadata[self.loop._RUNTIME_CHECKPOINT_KEY] = payload
         working = build_checkpoint_from_runner_payload(session.messages, payload)
         if working is not None:
@@ -75,7 +85,7 @@ class CheckpointRuntimeManager:
     @staticmethod
     def _copy_with_timestamp(message: dict[str, Any]) -> dict[str, Any]:
         """Clone one restored message and ensure it has a timestamp."""
-        restored = dict(message)
+        restored = strip_private_message(message)
         restored.setdefault("timestamp", datetime.now().isoformat())
         return restored
 
@@ -123,10 +133,31 @@ class CheckpointRuntimeManager:
             ):
                 overlap = size
                 break
-        session.messages.extend(restored_messages[overlap:])
-        interrupted = build_interrupted_checkpoint(session.messages)
-        if interrupted is not None:
-            session.metadata[self.loop._WORKING_CHECKPOINT_KEY] = interrupted
+        # Older JSONL writers left the last runner payload behind even after the turn
+        # was committed. A run that hit the iteration limit can end one reply past it.
+        already_saved = (
+            checkpoint.get("phase") == "final_response" and len(restored_messages) == overlap == 1
+        )
+        working = session.metadata.get(self.loop._WORKING_CHECKPOINT_KEY)
+        if (
+            restored_messages
+            and isinstance(working, dict)
+            and working.get("status") in {"blocked", "error"}
+            and not session.metadata.get(self.loop._PENDING_USER_TURN_KEY)
+            and session.messages
+            and session.messages[-1].get("role") == "assistant"
+            and not session.messages[-1].get("tool_calls")
+        ):
+            existing = session.messages[-len(restored_messages) - 1 : -1]
+            already_saved = len(existing) == len(restored_messages) and all(
+                self.checkpoint_message_key(left) == self.checkpoint_message_key(right)
+                for left, right in zip(existing, restored_messages, strict=True)
+            )
+        if not already_saved:
+            session.messages.extend(restored_messages[overlap:])
+            interrupted = build_interrupted_checkpoint(session.messages)
+            if interrupted is not None:
+                session.metadata[self.loop._WORKING_CHECKPOINT_KEY] = interrupted
 
         self.clear_pending_user_turn(session)
         self.clear_runtime_checkpoint(session)

@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from hahobot.agent.privacy import strip_private_text
 from hahobot.agent.skills import SkillsLoader
 from hahobot.agent.tools.message import MessageTool
 from hahobot.bus.events import OutboundMessage
@@ -18,6 +19,7 @@ from hahobot.utils.runtime import EMPTY_FINAL_RESPONSE_MESSAGE
 if TYPE_CHECKING:
     from hahobot.agent.loop import AgentLoop, _PreparedTurnContext
     from hahobot.bus.events import InboundMessage
+    from hahobot.session.manager import Session
 
 
 class TurnRuntimeManager:
@@ -35,6 +37,7 @@ class TurnRuntimeManager:
         on_stream_end: Callable[..., Awaitable[None]] | None = None,
     ) -> OutboundMessage | None:
         """Process one inbound message and return the outbound payload."""
+        self._start_message_tool_turn()
         await self.loop._reload_runtime_config_if_needed()
         if msg.channel != "system":
             msg = self.loop._normalize_session_message(msg)
@@ -78,7 +81,7 @@ class TurnRuntimeManager:
     ) -> OutboundMessage | None:
         """Run one system turn while its prepared memory-router generation is leased."""
         current_role = "assistant" if msg.sender_id == "subagent" else "user"
-        messages = self.loop._build_turn_messages(
+        messages, inbound = self.loop._build_turn_messages(
             msg,
             turn,
             current_message=msg.content,
@@ -94,11 +97,12 @@ class TurnRuntimeManager:
             persona=turn.state.persona,
             sender_id=self.loop._exec_approval_sender_id(msg),
         )
-        persisted_messages = self.loop._save_turn(
-            turn.state.session, all_msgs, 1 + len(turn.history)
+        persisted_messages = self._save_turn_result(
+            turn.state.session, inbound, all_msgs, len(messages)
         )
         if not is_temporary_session_key(turn.state.key):
             self._record_turn_skill_usage(all_msgs, stop_reason)
+        self.loop._clear_runtime_checkpoint(turn.state.session)
         self.loop.sessions.save(turn.state.session)
         await self.loop._commit_memory_turn(
             scope=turn.memory_scope,
@@ -128,7 +132,8 @@ class TurnRuntimeManager:
         on_stream_end: Callable[..., Awaitable[None]] | None,
     ) -> OutboundMessage | None:
         """Process one normal inbound chat message."""
-        preview = msg.content[:80] + "..." if len(msg.content) > 80 else msg.content
+        public_content = strip_private_text(msg.content)
+        preview = public_content[:80] + "..." if len(public_content) > 80 else public_content
         logger.info("Processing message from {}:{}: {}", msg.channel, msg.sender_id, preview)
 
         turn_state = self.loop._load_session_turn_state(
@@ -143,7 +148,6 @@ class TurnRuntimeManager:
         if slash_response is not None:
             return slash_response
 
-        self._start_message_tool_turn()
         history = turn_state.session.get_history(max_messages=0, include_timestamps=True)
         user_persisted_early = self._persist_user_message_early(turn_state.session, msg)
         turn = await self.loop._prepare_turn_context(msg, turn_state, history=history)
@@ -170,7 +174,7 @@ class TurnRuntimeManager:
         on_stream_end: Callable[..., Awaitable[None]] | None,
     ) -> OutboundMessage | None:
         """Run one chat turn while its prepared memory-router generation is leased."""
-        initial_messages = self.loop._build_turn_messages(
+        initial_messages, inbound = self.loop._build_turn_messages(
             msg,
             turn,
             media=msg.media if msg.media else None,
@@ -190,14 +194,16 @@ class TurnRuntimeManager:
         )
 
         final_content = self._normalized_final_content(final_content)
-        persisted_messages = self.loop._save_turn(
+        persisted_messages = self._save_turn_result(
             turn.state.session,
+            None if user_persisted_early else inbound,
             all_msgs,
-            1 + len(turn.history) + (1 if user_persisted_early else 0),
+            len(initial_messages),
         )
         if not is_temporary_session_key(turn.state.key):
             self._record_turn_skill_usage(all_msgs, stop_reason)
         self.loop._clear_pending_user_turn(turn.state.session)
+        self.loop._clear_runtime_checkpoint(turn.state.session)
         self.loop.sessions.save(turn.state.session)
         await self.loop._commit_memory_turn(
             scope=turn.memory_scope,
@@ -221,6 +227,20 @@ class TurnRuntimeManager:
             persona=turn.state.persona,
         )
 
+    def _save_turn_result(
+        self,
+        session: Session,
+        inbound: dict[str, Any] | None,
+        messages: list[dict[str, Any]],
+        prompt_length: int,
+    ) -> list[dict[str, Any]]:
+        # The provider may see two user messages merged. Persist only this turn's
+        # inbound content and the runner's additions, without any prompt scaffolding.
+        additions = messages[prompt_length:]
+        if inbound is not None:
+            additions.insert(0, inbound)
+        return self.loop._save_turn(session, additions, 0)
+
     def _start_message_tool_turn(self) -> None:
         """Reset per-turn message-tool state when available."""
         if message_tool := self.loop.tools.get("message"):
@@ -230,7 +250,7 @@ class TurnRuntimeManager:
     def _message_tool_sent_in_turn(self) -> bool:
         """Return whether the message tool already delivered the final reply this turn."""
         if mt := self.loop.tools.get("message"):
-            return isinstance(mt, MessageTool) and mt._sent_in_turn
+            return isinstance(mt, MessageTool) and mt.sent_in_turn
         return False
 
     def _persist_user_message_early(self, session, msg: InboundMessage) -> bool:
@@ -238,15 +258,7 @@ class TurnRuntimeManager:
         if not isinstance(msg.content, str) or not msg.content.strip() or msg.media:
             return False
 
-        from datetime import datetime
-
-        session.messages.append(
-            {
-                "role": "user",
-                "content": msg.content,
-                "timestamp": datetime.now().isoformat(),
-            }
-        )
+        session.add_message("user", strip_private_text(msg.content))
         self.loop._mark_pending_user_turn(session)
         self.loop.sessions.save(session)
         return True
@@ -265,7 +277,7 @@ class TurnRuntimeManager:
 
         session.add_message(
             "assistant",
-            msg.content,
+            strip_private_text(msg.content),
             sender_id=msg.sender_id,
             injected_event=str(metadata.get("injected_event") or "subagent_result"),
             subagent_task_id=task_id,
@@ -380,7 +392,8 @@ class TurnRuntimeManager:
         persona: str | None,
     ) -> OutboundMessage | None:
         """Convert one completed chat turn into the final outbound payload."""
-        preview = final_content[:120] + "..." if len(final_content) > 120 else final_content
+        public_content = strip_private_text(final_content)
+        preview = public_content[:120] + "..." if len(public_content) > 120 else public_content
         logger.info("Response to {}:{}: {}", msg.channel, msg.sender_id, preview)
         outbound = await self.loop._maybe_attach_voice_reply(
             OutboundMessage(

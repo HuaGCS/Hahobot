@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from hahobot.agent.history_archive import HistoryArchiveStore
 from hahobot.agent.loop import AgentLoop
 from hahobot.agent.subagent import SubagentManager
 from hahobot.bus.queue import MessageBus
@@ -242,11 +245,65 @@ def test_set_tool_context_updates_message_history_and_image_tools(tmp_path) -> N
     assert message_tool.calls == [("telegram/main", "chat-1", "msg-1", "unified:default")]
     assert spawn_tool.calls == [("telegram/main", "chat-1", "unified:default")]
     assert cron_tool.calls == [("telegram/main", "chat-1")]
-    assert history_search_tool.calls == [("telegram/main", "chat-1", "alice")]
-    assert history_expand_tool.calls == [("telegram/main", "chat-1", "alice")]
-    assert history_timeline_tool.calls == [("telegram/main", "chat-1", "alice")]
+    assert history_search_tool.calls == [("telegram/main", "chat-1", "alice", "unified:default")]
+    assert history_expand_tool.calls == [("telegram/main", "chat-1", "alice", "unified:default")]
+    assert history_timeline_tool.calls == [("telegram/main", "chat-1", "alice", "unified:default")]
     assert self_tool.calls == [("telegram/main", "chat-1", "unified:default", "alice")]
     assert image_tool.personas == ["alice"]
+
+
+async def test_concurrent_tools_use_their_own_session_persona_and_image_reference(
+    tmp_path, monkeypatch
+) -> None:
+    loop = AgentLoop(
+        bus=MessageBus(),
+        provider=_provider(),
+        workspace=tmp_path,
+        image_gen_config=ImageGenConfig(enabled=True, api_key="test-key", model="gpt-image-1"),
+    )
+    archive_ids = {}
+    for persona in ("alice", "bob"):
+        persona_dir = tmp_path / "personas" / persona
+        (persona_dir / ".hahobot").mkdir(parents=True)
+        (persona_dir / ".hahobot" / "st_manifest.json").write_text(
+            '{"reference_image":"avatar.png"}'
+        )
+        (persona_dir / "avatar.png").write_bytes(persona.encode())
+        archive_ids[persona] = HistoryArchiveStore(tmp_path, persona).write_archive(
+            session_key=f"cli:thread:{persona}",
+            history_entry=f"roadmap for {persona}",
+            messages=[{"role": "user", "content": f"roadmap for {persona}"}],
+            source="test",
+        )
+
+    async def fake_edit(prompt, size, quality, style, refs):
+        return refs[0].data.decode()
+
+    monkeypatch.setattr(loop.tools.get("image_gen"), "_execute_openai_edit", fake_edit)
+    both_bound = asyncio.Barrier(2)
+
+    async def run(persona):
+        key = f"cli:thread:{persona}"
+        loop._set_tool_context("cli", persona, persona=persona, session_key=key)
+        await both_bound.wait()
+        execute = loop.tools.execute
+        search, timeline, expanded, inspected, image = await asyncio.gather(
+            execute("history_search", {"query": "roadmap"}),
+            execute("history_timeline", {"query": "roadmap"}),
+            execute("history_expand", {"id": archive_ids[persona]}),
+            execute("self_inspect", {}),
+            execute("image_gen", {"prompt": "avatar", "reference_image": "__default__"}),
+        )
+        assert archive_ids[persona] in search
+        assert archive_ids[persona] in timeline
+        assert f"USER: roadmap for {persona}" in expanded
+        snapshot = json.loads(inspected)
+        assert snapshot["session"]["key"] == snapshot["subagents"]["current_session_key"] == key
+        assert snapshot["session"]["chat_id"] == snapshot["session"]["persona"] == persona
+        assert image == persona
+
+    async with asyncio.timeout(10):
+        await asyncio.gather(run("alice"), run("bob"))
 
 
 @pytest.mark.asyncio

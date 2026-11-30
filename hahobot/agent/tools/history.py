@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -16,22 +17,24 @@ class _HistoryTool(Tool):
     def __init__(self, workspace: Path, index_backend: str = "jsonl"):
         self._workspace = workspace
         self._index_backend = index_backend
-        self._channel = ""
-        self._chat_id = ""
-        self._persona: str | None = None
+        self._context: ContextVar[tuple[str | None, str | None]] = ContextVar(
+            "history_context", default=(None, None)
+        )
 
     def update_workspace(self, workspace: Path) -> None:
         self._workspace = workspace
 
-    def set_context(self, channel: str, chat_id: str, persona: str | None = None) -> None:
-        self._channel = channel
-        self._chat_id = chat_id
-        self._persona = persona
+    def set_context(
+        self, channel: str, chat_id: str, persona: str | None = None, session_key: str | None = None
+    ) -> None:
+        if not session_key and channel and chat_id:
+            session_key = f"{channel}:{chat_id}"
+        self._context.set((persona, session_key))
 
     def _store(self) -> HistoryArchiveStore:
         return HistoryArchiveStore(
             self._workspace,
-            self._persona,
+            self._context.get()[0],
             index_backend=self._index_backend,
         )
 
@@ -39,9 +42,7 @@ class _HistoryTool(Tool):
         self._index_backend = index_backend if index_backend in {"jsonl", "sqlite"} else "jsonl"
 
     def _current_session_key(self) -> str | None:
-        if not self._channel or not self._chat_id:
-            return None
-        return f"{self._channel}:{self._chat_id}"
+        return self._context.get()[1]
 
 
 class HistorySearchTool(_HistoryTool):

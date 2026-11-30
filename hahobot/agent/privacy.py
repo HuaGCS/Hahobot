@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
 from typing import Any
 
@@ -18,6 +19,7 @@ _PERSONA_PRIVATE_UNCLOSED_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _REDACTION = "[private redacted]"
+_PRIVATE_MARKER = re.compile(r"<(?:persona-)?private\b|^\s*(?:<!--\s*)?private\s*:", re.I | re.M)
 
 
 def strip_private_text(text: str, *, replacement: str = _REDACTION) -> str:
@@ -85,11 +87,50 @@ def strip_private_content(value: Any) -> Any:
     return value
 
 
+def _clean_argument(value: Any) -> Any:
+    if isinstance(value, str):
+        return strip_private_text(value) if _PRIVATE_MARKER.search(value) else value
+    if isinstance(value, list):
+        return [_clean_argument(item) for item in value]
+    if isinstance(value, dict):
+        return {_clean_argument(key): _clean_argument(item) for key, item in value.items()}
+    return value
+
+
+def strip_private_tool_calls(calls: list[Any]) -> list[Any]:
+    """Filter copies of tool arguments without changing live execution or clean JSON encodings."""
+    calls = copy.deepcopy(calls)
+    for call in calls:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict) or "arguments" not in function:
+            continue
+        raw = function["arguments"]
+        if not isinstance(raw, str):
+            function["arguments"] = _clean_argument(raw)
+            continue
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            function["arguments"] = _clean_argument(raw)
+            continue
+        cleaned = _clean_argument(value)
+        if cleaned != value:
+            function["arguments"] = json.dumps(cleaned, ensure_ascii=False)
+    return calls
+
+
 def strip_private_message(message: dict[str, Any]) -> dict[str, Any]:
     """Return a deep-copied message safe for memory/session persistence."""
     copied = copy.deepcopy(message)
     if "content" in copied:
         copied["content"] = strip_private_content(copied.get("content"))
+    if isinstance(calls := copied.get("tool_calls"), list):
+        copied["tool_calls"] = strip_private_tool_calls(calls)
+    if isinstance(copied.get("reasoning_content"), str):
+        copied["reasoning_content"] = _clean_argument(copied["reasoning_content"])
+    if isinstance(blocks := copied.get("thinking_blocks"), list):
+        # Editing signed thinking invalidates its signature. Omit only marked blocks.
+        copied["thinking_blocks"] = [block for block in blocks if _clean_argument(block) == block]
     return copied
 
 

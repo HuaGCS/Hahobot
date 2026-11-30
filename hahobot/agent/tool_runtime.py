@@ -373,7 +373,7 @@ class ToolRuntimeManager:
                     if name == "message":
                         tool.set_context(channel, chat_id, message_id, session_key)
                     elif name in ("history_search", "history_expand", "history_timeline"):
-                        tool.set_context(channel, chat_id, persona)
+                        tool.set_context(channel, chat_id, persona, session_key)
                     elif name == "spawn":
                         if sender_id is None:
                             if session_key is None:

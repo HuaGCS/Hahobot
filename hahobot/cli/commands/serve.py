@@ -80,6 +80,7 @@ def serve(
         timezone=runtime_config.agents.defaults.timezone,
         unified_session=runtime_config.agents.defaults.unified_session,
         session_ttl_minutes=runtime_config.agents.defaults.session_ttl_minutes,
+        dream_config=runtime_config.agents.defaults.dream,
         disabled_skills=runtime_config.agents.defaults.disabled_skills,
     )
 
@@ -206,6 +207,7 @@ def gateway(
         hooks=[StarOfficeHook(star_office_tracker), GatewayStatusHook(runtime_status_tracker)],
         unified_session=config.agents.defaults.unified_session,
         session_ttl_minutes=config.agents.defaults.session_ttl_minutes,
+        dream_config=config.agents.defaults.dream,
         disabled_skills=config.agents.defaults.disabled_skills,
     )
     runtime_status_tracker.set_model(agent.model)
@@ -214,16 +216,15 @@ def gateway(
     async def on_cron_job(job: CronJob) -> str | None:
         """Execute a cron job through the agent."""
         # Dream is an internal job — run directly, not through the agent loop.
-        if job.name == "dream":
+        if job.id == "dream" and job.payload.kind == "system_event":
             try:
-                await agent.dream.run()
+                await agent.run_scheduled_dreams()
                 logger.info("Dream cron job completed")
             except Exception:
                 logger.exception("Dream cron job failed")
             return None
 
         from hahobot.agent.tools.cron import CronTool
-        from hahobot.agent.tools.message import MessageTool
         from hahobot.utils.evaluator import evaluate_response
 
         reminder_note = (
@@ -249,10 +250,6 @@ def gateway(
                 cron_tool.reset_cron_context(cron_token)
 
         response = resp.content if resp else ""
-
-        message_tool = agent.tools.get("message")
-        if isinstance(message_tool, MessageTool) and message_tool._sent_in_turn:
-            return response
 
         if job.payload.deliver and job.payload.to and response:
             should_notify = await evaluate_response(
@@ -415,10 +412,6 @@ def gateway(
 
     # Register Dream system job (always-on, idempotent on restart)
     dream_cfg = config.agents.defaults.dream
-    if dream_cfg.model_override:
-        agent.dream.model = dream_cfg.model_override
-    agent.dream.max_batch_size = dream_cfg.max_batch_size
-    agent.dream.max_iterations = dream_cfg.max_iterations
     from hahobot.cron.types import CronPayload
 
     cron.register_system_job(

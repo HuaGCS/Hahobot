@@ -272,7 +272,6 @@ class MemoryStore:
     """Pure file I/O for memory files: MEMORY.md, history.jsonl, SOUL.md, USER.md, PROFILE.md, INSIGHTS.md."""
 
     _DEFAULT_MAX_HISTORY = 1000
-    _MAX_FAILURES_BEFORE_RAW_ARCHIVE = 3
     _LEGACY_ENTRY_START_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}[^\]]*)\]\s*")
     _LEGACY_TIMESTAMP_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\]\s*")
     _LEGACY_RAW_MESSAGE_RE = re.compile(
@@ -292,7 +291,6 @@ class MemoryStore:
         self.insights_file = workspace / "INSIGHTS.md"
         self._cursor_file = self.memory_dir / ".cursor"
         self._dream_cursor_file = self.memory_dir / ".dream_cursor"
-        self._consecutive_failures = 0
         self._malformed_entry_logged = False  # rate-limit bad history shape warning
         self._git = GitStore(
             workspace,
@@ -781,26 +779,26 @@ Fragment format for `new_facts`:
                     len(response.content or ""),
                     (response.content or "")[:200],
                 )
-                return self._fail_or_raw_archive(messages, on_archive=on_archive)
+                return False
 
             args = _normalize_save_memory_args(response.tool_calls[0].arguments)
             if args is None:
                 logger.warning("Memory consolidation: unexpected save_memory arguments")
-                return self._fail_or_raw_archive(messages, on_archive=on_archive)
+                return False
 
             if "history_entry" not in args:
                 logger.warning("Memory consolidation: save_memory payload missing history_entry")
-                return self._fail_or_raw_archive(messages, on_archive=on_archive)
+                return False
 
             entry = args["history_entry"]
             if entry is None:
                 logger.warning("Memory consolidation: save_memory payload has null history_entry")
-                return self._fail_or_raw_archive(messages, on_archive=on_archive)
+                return False
 
             entry = _ensure_text(entry).strip()
             if not entry:
                 logger.warning("Memory consolidation: history_entry is empty after normalization")
-                return self._fail_or_raw_archive(messages, on_archive=on_archive)
+                return False
 
             self.append_history(entry, max_chars=_ARCHIVE_SUMMARY_MAX_CHARS)
             new_facts = _ensure_text(args.get("new_facts") or "").strip()
@@ -823,28 +821,13 @@ Fragment format for `new_facts`:
                 except Exception:
                     logger.exception("History archive callback failed after consolidation")
 
-            self._consecutive_failures = 0
             logger.info("Memory consolidation done for {} messages", len(messages))
             return True
         except Exception:
             logger.exception("Memory consolidation failed")
-            return self._fail_or_raw_archive(messages, on_archive=on_archive)
-
-    def _fail_or_raw_archive(
-        self,
-        messages: list[dict],
-        *,
-        on_archive: Callable[[dict[str, Any]], None] | None = None,
-    ) -> bool:
-        """Increment failure count; after threshold, raw-archive messages and return True."""
-        self._consecutive_failures += 1
-        if self._consecutive_failures < self._MAX_FAILURES_BEFORE_RAW_ARCHIVE:
             return False
-        self._raw_archive(messages, on_archive=on_archive)
-        self._consecutive_failures = 0
-        return True
 
-    def _raw_archive(
+    def raw_archive(
         self,
         messages: list[dict],
         *,
@@ -868,10 +851,6 @@ Fragment format for `new_facts`:
                 logger.exception("History archive callback failed after raw archive fallback")
         logger.warning("Memory consolidation degraded: raw-archived {} messages", len(messages))
 
-    def raw_archive(self, messages: list[dict]) -> None:
-        """Backward-compatible raw archive entry point."""
-        self._raw_archive(messages)
-
 
 # ---------------------------------------------------------------------------
 # Consolidator — lightweight token-budget triggered consolidation
@@ -882,6 +861,7 @@ class Consolidator:
     """Lightweight consolidation: summarizes evicted messages into history.jsonl."""
 
     _MAX_CONSOLIDATION_ROUNDS = 5
+    _MAX_ARCHIVE_ATTEMPTS = 3
 
     _SAFETY_BUFFER = 1024  # extra headroom for tokenizer estimation drift
 
@@ -907,8 +887,8 @@ class Consolidator:
         self._get_tool_definitions = get_tool_definitions
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._stores: dict[Path, MemoryStore] = {}
-        self._active_session: contextvars.ContextVar[Session | None] = contextvars.ContextVar(
-            "memory_consolidation_session",
+        self._active_store: contextvars.ContextVar[MemoryStore | None] = contextvars.ContextVar(
+            "memory_consolidation_store",
             default=None,
         )
         self._archive_callbacks: contextvars.ContextVar[Callable[[dict[str, Any]], None] | None] = (
@@ -959,8 +939,7 @@ class Consolidator:
 
     async def consolidate_messages(self, messages: list[dict[str, object]]) -> bool:
         """Archive a selected message chunk into persistent memory."""
-        session = self._active_session.get()
-        store = self._get_store(session) if session is not None else self._get_default_store()
+        store = self._active_store.get() or self._get_default_store()
         return await store.consolidate(
             messages,
             self.provider,
@@ -978,8 +957,10 @@ class Consolidator:
     ) -> Callable[[dict[str, Any]], None]:
         """Build the sidecar archive writer for one chunk."""
 
+        archive_store = self._get_archive_store(session)
+
         def _callback(payload: dict[str, Any]) -> None:
-            self._get_archive_store(session).write_archive(
+            archive_store.write_archive(
                 session_key=session.key,
                 messages=messages,
                 history_entry=str(payload.get("history_entry", "")).strip(),
@@ -1046,7 +1027,7 @@ class Consolidator:
         """Archive messages with guaranteed persistence (retries until raw-dump fallback)."""
         if not messages:
             return False
-        token = self._active_session.set(session)
+        token = self._active_store.set(self._get_store(session))
         cb_token = self._archive_callbacks.set(
             self._make_archive_callback(
                 session,
@@ -1059,25 +1040,18 @@ class Consolidator:
             return await self.archive(messages)
         finally:
             self._archive_callbacks.reset(cb_token)
-            self._active_session.reset(token)
+            self._active_store.reset(token)
 
     async def archive(self, messages: list[dict[str, object]]) -> bool:
         """Backward-compatible archive entry point used by older tests and commands."""
         if not messages:
             return False
 
-        session = self._active_session.get()
-        if session is None:
-            store = self._get_default_store()
-            for _ in range(store._MAX_FAILURES_BEFORE_RAW_ARCHIVE):
-                if await store.consolidate(messages, self.provider, self.model):
-                    return True
-            return True
-
-        store = self._get_store(session)
-        for _ in range(store._MAX_FAILURES_BEFORE_RAW_ARCHIVE):
+        store = self._active_store.get() or self._get_default_store()
+        for _ in range(self._MAX_ARCHIVE_ATTEMPTS):
             if await self.consolidate_messages(messages):
                 return True
+        store.raw_archive(messages, on_archive=self._archive_callbacks.get())
         return True
 
     async def archive_messages(
@@ -1170,7 +1144,8 @@ class Consolidator:
                     return
 
                 end_idx = boundary[0]
-                chunk = session.messages[session.last_consolidated : end_idx]
+                start_idx = session.last_consolidated
+                chunk = session.messages[start_idx:end_idx]
                 if not chunk:
                     return
 
@@ -1183,16 +1158,18 @@ class Consolidator:
                     source,
                     len(chunk),
                 )
-                token = self._active_session.set(session)
-                cb_token = self._archive_callbacks.set(
-                    self._make_archive_callback(session, chunk, source="token_consolidation")
-                )
-                try:
-                    if not await self.archive(chunk):
-                        return
-                finally:
-                    self._archive_callbacks.reset(cb_token)
-                    self._active_session.reset(token)
+                if not await self._archive_messages_locked(
+                    session, chunk, source="token_consolidation"
+                ):
+                    return
+                # A timeout leaves preflight running in the background. /new or a
+                # persona switch may replace its transcript before the LLM returns.
+                if (
+                    self.sessions.get_or_create(session.key) is not session
+                    or session.last_consolidated != start_idx
+                    or session.messages[start_idx:end_idx] != chunk
+                ):
+                    return
                 session.last_consolidated = end_idx
                 self.sessions.save(session)
 
@@ -1235,6 +1212,17 @@ class Dream:
         self.max_tool_result_chars = max_tool_result_chars
         self._runner = AgentRunner(provider)
         self._tools = self._build_tools()
+
+    def for_store(self, store: MemoryStore) -> Dream:
+        """Bind a run to its persona workspace and a snapshot of the current settings."""
+        return Dream(
+            store,
+            self.provider,
+            self.model,
+            self.max_batch_size,
+            self.max_iterations,
+            self.max_tool_result_chars,
+        )
 
     # -- tool registry -------------------------------------------------------
 

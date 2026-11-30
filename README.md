@@ -582,6 +582,11 @@ removed before persistence. `<private>...</private>` keeps its stricter existing
 is removed from sessions, archives, local long-term memory, and every Mem0 namespace. Use the latter
 only for credentials or other details that must not be remembered anywhere.
 
+Session JSONL applies this filter to the first saved user message and to recovery checkpoints.
+It also removes lines beginning with `private:`. The current model request still receives the
+original input. This filter covers new writes. Previously saved JSONL files may still contain
+the original text.
+
 Existing local memory is not uploaded merely by enabling Mem0. Preview the one-time backfill first:
 
 ```bash
@@ -708,6 +713,12 @@ The built-in Dream workflow reviews history and current memory files in two phas
 The archive cursor advances only after phase 2 completes (including a valid no-op run). A failed or
 max-iteration batch remains unprocessed and is retried on the next Dream run instead of being
 silently compacted away.
+
+`/dream`, `/dream log`, and `/dream restore` use the current chat's persona. The gateway checks
+each persona's pending history on schedule. Only one Dream run per persona can be active in
+the instance. Temporary chats can inspect versions. Running Dream or restoring a version
+requires a persistent chat. On config reload, future runs use `agents.defaults.dream.modelOverride`
+when set, otherwise the chat model. Schedule changes take effect on gateway restart.
 
 That design is closer to Hermes Agent's "persistent files as long-term state" philosophy than to a
 simple rolling transcript. In practice this means hahobot can gradually refine stable facts,
@@ -1150,6 +1161,10 @@ Set `agents.defaults.idleCompactAfterMinutes` to proactively archive stale live 
 the background while keeping a recent legal suffix ready for the next reply. When the user returns,
 hahobot injects a one-shot resume summary into runtime context before continuing the conversation.
 `sessionTtlMinutes` remains accepted as a legacy alias.
+
+Direct turns, channel turns, and manual compaction in the same instance coordinate by session
+key. Idle archival rechecks the saved transcript before replacing its archived prefix. Other
+sessions can continue while a summary is generated.
 
 ## External Hook Bridge
 

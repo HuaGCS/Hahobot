@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from hahobot.agent.memory import Dream
 from hahobot.agent.memory_backends.base import UserMemoryBackend
 from hahobot.agent.tools.policy import RuntimeToolPolicy
 
@@ -68,14 +67,7 @@ class RuntimeConfigManager:
         )
         self.loop.memory_consolidator.store = self.loop.context.memory
         self.loop.consolidator = self.loop.memory_consolidator
-        self.loop.dream = Dream(
-            store=self.loop.context.memory,
-            provider=self.loop.provider,
-            model=self.loop.model,
-            max_batch_size=self.loop.dream.max_batch_size,
-            max_iterations=self.loop.dream.max_iterations,
-            max_tool_result_chars=self.loop.dream.max_tool_result_chars,
-        )
+        self.loop.dream = self.loop.dream.for_store(self.loop.context.memory)
 
     def configure_memory_router(self) -> None:
         """Build the current memory router from runtime config."""
@@ -129,6 +121,9 @@ class RuntimeConfigManager:
         )
 
         self.loop.model = defaults.model
+        self.loop.dream.model = defaults.dream.model_override or self.loop.model
+        self.loop.dream.max_batch_size = defaults.dream.max_batch_size
+        self.loop.dream.max_iterations = defaults.dream.max_iterations
         self.loop.max_iterations = defaults.max_tool_iterations
         self.loop.context_window_tokens = defaults.context_window_tokens
         self.loop.context_block_limit = defaults.context_block_limit

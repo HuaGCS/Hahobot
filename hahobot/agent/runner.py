@@ -127,19 +127,6 @@ class AgentRunner:
         length_recovery_parts: list[str] = []
 
         for iteration in range(spec.max_iterations):
-            try:
-                messages = self._backfill_missing_tool_results(messages)
-                messages = self._microcompact(messages)
-                messages = self._apply_tool_result_budget(spec, messages)
-                messages_for_model = self._snip_history(spec, messages)
-            except Exception as exc:
-                logger.warning(
-                    "Context governance failed on turn {} for {}: {}; using raw messages",
-                    iteration,
-                    spec.session_key or "default",
-                    exc,
-                )
-                messages_for_model = messages
             context = AgentHookContext(
                 iteration=iteration,
                 messages=messages,
@@ -148,9 +135,23 @@ class AgentRunner:
                 model=spec.model,
                 persona=spec.persona,
             )
+            # Hooks may append instructions that must survive subsequent iterations.
             await hook.before_iteration(context)
+            try:
+                model_view = self._backfill_missing_tool_results(context.messages)
+                model_view = self._microcompact(model_view)
+                model_view = self._apply_tool_result_budget(spec, model_view)
+                context.messages = self._snip_history(spec, model_view)
+            except Exception as exc:
+                logger.warning(
+                    "Context governance failed on turn {} for {}: {}; using raw messages",
+                    iteration,
+                    spec.session_key or "default",
+                    exc,
+                )
             tool_definitions = spec.tools.get_definitions()
             request_messages = hook.prepare_messages(context, tool_definitions)
+            context.messages = messages
             context.request_messages = list(request_messages)
             response = await self._request_model(spec, request_messages, hook, context)
 
@@ -288,7 +289,7 @@ class AgentRunner:
                     else:
                         await hook.on_stream_end(context, resuming=False)
                         stream_closed = True
-                response = await self._request_finalization_retry(spec, messages_for_model)
+                response = await self._request_finalization_retry(spec, request_messages)
                 retry_usage = self._usage_dict(response.usage)
                 self._accumulate_usage(usage, retry_usage)
                 raw_usage = self._merge_usage(raw_usage, retry_usage)
@@ -887,11 +888,21 @@ class AgentRunner:
             start = find_legal_message_start(kept)
             if start:
                 kept = kept[start:]
-        if not kept:
-            kept = non_system[-min(len(non_system), 4) :]
-            start = find_legal_message_start(kept)
-            if start:
-                kept = kept[start:]
+        # A large final tool batch may exceed the budget by itself. Replaying orphan
+        # results (or just the system prompt) would lose the action the model just took.
+        if non_system[-1].get("role") == "tool" and not any(m.get("role") == "user" for m in kept):
+            user_idx = next(
+                (i for i in reversed(range(len(non_system))) if non_system[i]["role"] == "user"),
+                None,
+            )
+            batch_idx = len(non_system) - 1
+            while batch_idx and non_system[batch_idx]["role"] == "tool":
+                batch_idx -= 1
+            recent_batch = non_system[batch_idx:]
+            if recent_batch[0].get("tool_calls") and not find_legal_message_start(recent_batch):
+                kept = recent_batch
+            if user_idx is not None:
+                kept = [non_system[user_idx], *kept]
         return system_messages + kept
 
     def _partition_tool_batches(

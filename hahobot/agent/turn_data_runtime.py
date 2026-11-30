@@ -92,8 +92,9 @@ class TurnDataRuntimeManager:
         current_role: str = "user",
         media: list[str] | None = None,
         omit_current_message: bool = False,
-    ) -> list[dict[str, Any]]:
-        """Build the request messages for the current turn."""
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Return the model prompt and the standalone inbound message for history."""
+        inbound = None
         if omit_current_message:
             messages = [
                 {
@@ -109,11 +110,14 @@ class TurnDataRuntimeManager:
                 *turn.history,
             ]
         else:
+            text = current_message or msg.content
+            content = self.loop.context.build_user_content(text, media)
+            inbound = {"role": current_role, "content": content}
             messages = self.loop.context.build_messages(
                 history=turn.history,
-                current_message=current_message or msg.content,
+                current_message=text,
+                current_content=content,
                 skill_names=self.loop._runtime_skill_names(),
-                media=media,
                 channel=turn.state.channel,
                 chat_id=turn.state.chat_id,
                 persona=turn.state.persona,
@@ -134,7 +138,7 @@ class TurnDataRuntimeManager:
             "Workspace Memory (Memorix)",
             turn.memorix_context,
         )
-        return messages
+        return messages, inbound
 
     def sanitize_persisted_blocks(
         self,

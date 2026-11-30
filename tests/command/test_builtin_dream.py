@@ -51,8 +51,19 @@ def _make_ctx(
 ) -> CommandContext:
     msg = InboundMessage(channel="cli", sender_id="u1", chat_id="direct", content=raw)
     store = _FakeStore(git, last_dream_cursor=last_dream_cursor)
-    loop = SimpleNamespace(consolidator=SimpleNamespace(store=store))
-    return CommandContext(msg=msg, session=None, key=msg.session_key, raw=raw, args=args, loop=loop)
+    loop = SimpleNamespace(
+        _get_session_persona=lambda _session: "default",
+        context=SimpleNamespace(memory_store=lambda _persona: store),
+        dream_running=lambda _store: False,
+    )
+    return CommandContext(
+        msg=msg,
+        session=SimpleNamespace(metadata={}),
+        key=msg.session_key,
+        raw=raw,
+        args=args,
+        loop=loop,
+    )
 
 
 @pytest.mark.asyncio

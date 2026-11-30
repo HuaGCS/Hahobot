@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -7,7 +8,7 @@ import pytest
 
 from hahobot.agent.context import ContextBuilder
 from hahobot.agent.loop import AgentLoop
-from hahobot.bus.events import InboundMessage
+from hahobot.bus.events import InboundMessage, OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.providers.base import GenerationSettings, LLMResponse
 from hahobot.session.manager import Session
@@ -264,21 +265,165 @@ def test_restore_runtime_checkpoint_dedupes_overlapping_tail() -> None:
     assert session.messages[2]["tool_call_id"] == "call_pending"
 
 
+def test_legacy_committed_tool_checkpoint_preserves_iteration_limit_reply() -> None:
+    loop = _mk_loop()
+    assistant = {"role": "assistant", "tool_calls": [{"id": "call-1"}]}
+    result = {"role": "tool", "tool_call_id": "call-1", "content": "ok"}
+    session = Session(
+        key="cli:finished",
+        messages=[
+            {"role": "user", "content": "question"},
+            assistant,
+            result,
+            {"role": "assistant", "content": "Reached iteration limit"},
+        ],
+        metadata={
+            AgentLoop._WORKING_CHECKPOINT_KEY: {"status": "blocked"},
+            AgentLoop._RUNTIME_CHECKPOINT_KEY: {
+                "phase": "tools_completed",
+                "assistant_message": assistant,
+                "completed_tool_results": [result],
+            },
+        },
+    )
+    assert loop._restore_runtime_checkpoint(session)
+    assert session.metadata == {AgentLoop._WORKING_CHECKPOINT_KEY: {"status": "blocked"}}
+    assert len(session.messages) == 4
+
+
+def test_marked_tool_arguments_and_thinking_stay_out_of_checkpoint_and_history(tmp_path):
+    loop = _make_full_loop(tmp_path)
+    session = loop.sessions.get_or_create("cli:private-tools")
+    raw = json.dumps({"s": ["public\nprivate: argument-secret", "  keep spacing  "]})
+    call = {"id": "call-1", "function": {"name": "write_file", "arguments": raw}}
+    clean_block = {"type": "thinking", "thinking": " keep exact ", "signature": "sig"}
+    assistant = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [call],
+        "reasoning_content": "<private>reasoning-secret</private>",
+        "thinking_blocks": [
+            clean_block,
+            {
+                "type": "thinking",
+                "thinking": "<private>signed-secret</private>",
+                "signature": "sig2",
+            },
+        ],
+    }
+    payload = {
+        "phase": "awaiting_tools",
+        "assistant_message": assistant,
+        "pending_tool_calls": [call],
+        "completed_tool_results": [{"role": "tool", "content": "ok\nprivate: result-secret"}],
+    }
+    loop._set_runtime_checkpoint(session, payload)
+    loop._save_turn(session, [assistant], skip=0)
+    loop.sessions.save(session)
+    physical = loop.sessions._get_session_path(session.key).read_text()
+    assert "-secret" not in physical
+    persisted = session.messages[-1]
+    assert json.loads(persisted["tool_calls"][0]["function"]["arguments"])["s"] == [
+        "public",
+        "  keep spacing  ",
+    ]
+    assert persisted["thinking_blocks"] == [clean_block]
+    assert call["function"]["arguments"] == raw
+    assert len(assistant["thinking_blocks"]) == 2
+
+
+async def test_proactive_reply_records_only_public_text(tmp_path):
+    loop = _make_full_loop(tmp_path)
+    reply = OutboundMessage(
+        channel="webui", chat_id="saved", content="ok\nprivate: delivery-secret"
+    )
+    await loop._record_proactive_delivery(reply)
+    path = loop.sessions._get_session_path("webui:saved")
+    assert "delivery-secret" not in path.read_text()
+    assert loop.sessions.get_or_create("webui:saved").messages[-1]["content"] == "ok"
+
+
 @pytest.mark.asyncio
 async def test_process_message_persists_user_message_before_turn_completes(tmp_path: Path) -> None:
     loop = _make_full_loop(tmp_path)
     loop._run_agent_loop = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
 
-    msg = InboundMessage(channel="feishu", sender_id="u1", chat_id="c1", content="persist me")
+    msg = InboundMessage(
+        channel="feishu",
+        sender_id="u1",
+        chat_id="c1",
+        content="persist me <private>ephemeral</private>\nprivate: line-secret",
+    )
     with pytest.raises(RuntimeError, match="boom"):
         await loop._process_message(msg)
 
     loop.sessions.invalidate("feishu:c1")
     persisted = loop.sessions.get_or_create("feishu:c1")
     assert [message["role"] for message in persisted.messages] == ["user"]
-    assert persisted.messages[0]["content"] == "persist me"
+    assert persisted.messages[0]["content"] == "persist me [private redacted]"
+    raw = loop.sessions._get_session_path(msg.session_key).read_text()
+    assert "ephemeral" not in raw and "line-secret" not in raw
     assert persisted.metadata.get(AgentLoop._PENDING_USER_TURN_KEY) is True
     assert persisted.updated_at >= persisted.created_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("system_turn", [False, True])
+async def test_checkpoint_completion_survives_jsonl_reload(tmp_path: Path, system_turn: bool):
+    loop = _make_full_loop(tmp_path)
+    content = "task <private>user-secret</private>\nprivate: line-secret"
+    thinking = [{"type": "thinking", "thinking": "step", "signature": "original-signature"}]
+    response = LLMResponse(content="done <private>reply-secret</private>", thinking_blocks=thinking)
+    loop.provider.chat_with_retry.return_value = response
+    key = "feishu:completed"
+    if system_turn:
+        msg = InboundMessage(channel="system", chat_id=key, sender_id="cron", content=content)
+        await loop._process_message(msg)
+    else:
+        await loop.process_direct(content, session_key=key)
+
+    # The live model sees this turn's input. Every historical metadata line is retained on disk.
+    sent = loop.provider.chat_with_retry.await_args.kwargs["messages"]
+    assert any("user-secret" in str(m["content"]) for m in sent if m["role"] == "user")
+    path = loop.sessions._get_session_path(key)
+    raw = path.read_bytes()
+    assert all(secret not in raw for secret in (b"user-secret", b"line-secret", b"reply-secret"))
+    loop.sessions.invalidate(key)
+    state = loop._load_session_turn_state(key=key, channel="feishu", chat_id="completed")
+    assert state.session.metadata[AgentLoop._WORKING_CHECKPOINT_KEY]["status"] == "completed"
+    assert AgentLoop._RUNTIME_CHECKPOINT_KEY not in state.session.metadata
+    assert AgentLoop._PENDING_USER_TURN_KEY not in state.session.metadata
+    assert state.session.messages[-1]["content"] == "done [private redacted]"
+    assert path.read_bytes() == raw
+    await loop.process_direct("continue", session_key=key)
+    replay = loop.provider.chat_with_retry.await_args.kwargs["messages"]
+    previous = next(m for m in replay if m["role"] == "assistant")
+    assert previous["thinking_blocks"] == thinking
+
+
+def test_legacy_final_checkpoint_recovery_distinguishes_saved_and_unfinished_reply(tmp_path: Path):
+    loop = _make_full_loop(tmp_path)
+    key = "cli:legacy"
+    final = {"role": "assistant", "content": "answer"}
+    metadata = {
+        AgentLoop._RUNTIME_CHECKPOINT_KEY: {"phase": "final_response", "assistant_message": final},
+        AgentLoop._WORKING_CHECKPOINT_KEY: {"status": "completed", "goal": "question"},
+    }
+    records = [
+        {"_type": "metadata", "key": key, "metadata": metadata},
+        {"role": "user", "content": "question"},
+    ]
+    path = loop.sessions._get_session_path(key)
+    for saved in (False, True):
+        path.write_text(
+            "".join(json.dumps(row) + "\n" for row in records + ([final] if saved else []))
+        )
+        loop.sessions.invalidate(key)
+        state = loop._load_session_turn_state(key=key, channel="cli", chat_id="legacy")
+        assert [m["content"] for m in state.session.messages] == ["question", "answer"]
+        status = state.session.metadata[AgentLoop._WORKING_CHECKPOINT_KEY]["status"]
+        assert status == ("completed" if saved else "interrupted")
+        assert AgentLoop._RUNTIME_CHECKPOINT_KEY not in state.session.metadata
 
 
 @pytest.mark.asyncio
@@ -515,3 +660,42 @@ async def test_next_turn_after_crash_closes_pending_user_turn_before_new_input(
         {"role": "assistant", "content": "new answer"},
     ]
     assert AgentLoop._PENDING_USER_TURN_KEY not in session.metadata
+
+
+@pytest.mark.parametrize("source", ["media", "system"])
+async def test_merged_prompt_persists_only_the_current_user_input(tmp_path: Path, source: str):
+    loop = _make_full_loop(tmp_path)
+    key = "feishu:history-tail"
+    session = loop.sessions.get_or_create(key)
+    # A provider error (or legacy JSONL) can leave a user message at the tail.
+    session.add_message("user", "previous request")
+    loop.sessions.save(session)
+    content = "next request <private>fixture-secret</private>"
+    if source == "media":
+        image = tmp_path / "photo.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n")
+        msg = InboundMessage(
+            channel="feishu",
+            chat_id="history-tail",
+            sender_id="user",
+            content=content,
+            media=[str(image)],
+        )
+        expected = [
+            {"type": "text", "text": f"[image: {image}]"},
+            {"type": "text", "text": "next request [private redacted]"},
+        ]
+    else:
+        msg = InboundMessage(channel="system", chat_id=key, sender_id="cron", content=content)
+        expected = "next request [private redacted]"
+
+    await loop._process_message(msg)
+
+    prompt = loop.provider.chat_with_retry.await_args.kwargs["messages"]
+    user_inputs = [m["content"] for m in prompt if m["role"] == "user"]
+    assert len(user_inputs) == 1
+    assert "previous request" in str(user_inputs[0]) and "next request" in str(user_inputs[0])
+    loop.sessions.invalidate(key)
+    history = loop.sessions.get_or_create(key).messages
+    assert [m["role"] for m in history] == ["user", "user", "assistant"]
+    assert [m["content"] for m in history] == ["previous request", expected, "ok"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from math import gcd
 from pathlib import Path
@@ -163,7 +164,7 @@ class ImageGenTool(Tool):
         self.timeout = timeout
         self._default_reference = reference_image
         self.restrict_to_workspace = restrict_to_workspace
-        self._persona: str | None = None
+        self._persona: ContextVar[str | None] = ContextVar("image_gen_persona", default=None)
 
     def update_config(
         self,
@@ -189,7 +190,7 @@ class ImageGenTool(Tool):
 
     def set_persona(self, persona: str | None) -> None:
         """Bind the current session persona for __default__ reference resolution."""
-        self._persona = persona
+        self._persona.set(persona)
 
     @property
     def name(self) -> str:
@@ -257,7 +258,7 @@ class ImageGenTool(Tool):
         return ensure_dir(self._workspace / "out" / "image_gen")
 
     def _resolve_default_reference(self, scene: str | None = None) -> Path | None:
-        resolved = resolve_persona_reference_image(self._workspace, self._persona, scene)
+        resolved = resolve_persona_reference_image(self._workspace, self._persona.get(), scene)
         if resolved:
             return Path(resolved)
 

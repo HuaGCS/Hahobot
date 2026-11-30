@@ -7,6 +7,7 @@ import os
 import sys
 
 from hahobot import __version__
+from hahobot.agent.i18n import text
 from hahobot.agent.memory_metadata import (
     format_status_memory_layers,
     load_persona_memory_layer_status,
@@ -350,39 +351,46 @@ async def cmd_dream(ctx: CommandContext) -> OutboundMessage:
     )
 
 
+def _dream_store(ctx: CommandContext):
+    session = ctx.session or ctx.loop.sessions.get_or_create(ctx.key)
+    return ctx.loop.context.memory_store(ctx.loop._get_session_persona(session))
+
+
+def _dream_reply(ctx: CommandContext, message_key: str, **values) -> OutboundMessage:
+    session = ctx.session or ctx.loop.sessions.get_or_create(ctx.key)
+    return OutboundMessage(
+        channel=ctx.msg.channel,
+        chat_id=ctx.msg.chat_id,
+        content=text(ctx.loop._get_session_language(session), message_key, **values),
+        metadata={**dict(ctx.msg.metadata or {}), "render_as": "text"},
+    )
+
+
 async def _cmd_dream_run(ctx: CommandContext) -> OutboundMessage:
     """Manually trigger a Dream consolidation run."""
     import time
 
-    loop = ctx.loop
-    msg = ctx.msg
+    if is_temporary_session_key(ctx.key):
+        return _dream_reply(ctx, "dream_temporary")
+    task = ctx.loop.start_dream(_dream_store(ctx))
+    if task is None:
+        return _dream_reply(ctx, "dream_busy")
 
-    async def _run_dream():
+    async def report():
         t0 = time.monotonic()
         try:
-            did_work = await loop.dream.run()
-            elapsed = time.monotonic() - t0
-            if did_work:
-                content = f"Dream completed in {elapsed:.1f}s."
-            else:
-                content = "Dream: nothing to process."
-        except Exception as e:
-            elapsed = time.monotonic() - t0
-            content = f"Dream failed after {elapsed:.1f}s: {e}"
-        await loop.bus.publish_outbound(
-            OutboundMessage(
-                channel=msg.channel,
-                chat_id=msg.chat_id,
-                content=content,
+            did_work = await task
+            response = (
+                _dream_reply(ctx, "dream_completed", elapsed=time.monotonic() - t0)
+                if did_work
+                else _dream_reply(ctx, "dream_empty")
             )
-        )
+        except Exception as exc:
+            response = _dream_reply(ctx, "dream_failed", elapsed=time.monotonic() - t0, error=exc)
+        await ctx.loop.bus.publish_outbound(response)
 
-    asyncio.create_task(_run_dream())
-    return OutboundMessage(
-        channel=msg.channel,
-        chat_id=msg.chat_id,
-        content="Dreaming...",
-    )
+    ctx.loop._schedule_background(report())
+    return _dream_reply(ctx, "dream_started")
 
 
 def _extract_changed_files(diff: str) -> list[str]:
@@ -471,7 +479,7 @@ async def cmd_dream_log(ctx: CommandContext) -> OutboundMessage:
     Default: diff of the latest commit (HEAD~1 vs HEAD).
     With /dream-log <sha>: diff of that specific commit.
     """
-    store = ctx.loop.consolidator.store
+    store = _dream_store(ctx)
     git = store.git
 
     if not git.is_initialized():
@@ -526,7 +534,12 @@ async def cmd_dream_restore(ctx: CommandContext) -> OutboundMessage:
         /dream-restore          — list recent commits
         /dream-restore <sha>    — revert a specific commit
     """
-    store = ctx.loop.consolidator.store
+    args = ctx.args.strip()
+    if args and is_temporary_session_key(ctx.key):
+        return _dream_reply(ctx, "dream_temporary")
+    store = _dream_store(ctx)
+    if args and ctx.loop.dream_running(store):
+        return _dream_reply(ctx, "dream_busy")
     git = store.git
     if not git.is_initialized():
         return OutboundMessage(
@@ -535,7 +548,6 @@ async def cmd_dream_restore(ctx: CommandContext) -> OutboundMessage:
             content="Dream history is not available because memory versioning is not initialized.",
         )
 
-    args = ctx.args.strip()
     if not args:
         # Show recent commits for the user to pick
         commits = git.log(max_entries=10)

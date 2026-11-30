@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from hahobot.session.manager import Session
+from hahobot.session.temporary import is_temporary_session_key
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,7 @@ def _status_message(status: str) -> str:
         "within_budget": "Session is already within the automatic compaction budget.",
         "already_compacted": "No unconsolidated session messages remain.",
         "empty": "Session has no messages to compact.",
+        "temporary": "Temporary sessions stay in memory and skip compaction.",
         "disabled": "Compaction is unavailable because contextWindowTokens is disabled.",
         "no_safe_boundary": "Session is over budget, but no safe user-turn boundary was found.",
     }.get(status, status)
@@ -84,6 +86,12 @@ def render_session_compact_text(report: SessionCompactReport) -> str:
 
 async def compact_session(session: Session, loop: Any) -> SessionCompactReport:
     """Run the existing token-budget consolidator for one session and summarize the result."""
+    async with loop.sessions.get_turn_lock(session.key):
+        return await compact_session_locked(loop.sessions.get_or_create(session.key), loop)
+
+
+async def compact_session_locked(session: Session, loop: Any) -> SessionCompactReport:
+    """Report and compact the live session while its transcript lock is held."""
     consolidator = loop.memory_consolidator
     before_cursor = session.last_consolidated
     message_count = len(session.messages)
@@ -97,6 +105,22 @@ async def compact_session(session: Session, loop: Any) -> SessionCompactReport:
     budget_tokens = consolidator.context_window_tokens - consolidator.max_completion_tokens
     budget_tokens -= consolidator._SAFETY_BUFFER
     target_tokens = budget_tokens // 2 if budget_tokens > 0 else None
+    if is_temporary_session_key(session.key):
+        return SessionCompactReport(
+            key=session.key,
+            message_count=message_count,
+            live_message_count=live_before,
+            archived_message_count=0,
+            last_consolidated_before=before_cursor,
+            last_consolidated_after=before_cursor,
+            prompt_tokens_before=None,
+            prompt_tokens_after=None,
+            estimate_source_before=None,
+            estimate_source_after=None,
+            budget_tokens=None,
+            target_tokens=None,
+            status="temporary",
+        )
     if consolidator.context_window_tokens > 0:
         prompt_tokens_before, estimate_source_before = consolidator.estimate_session_prompt_tokens(
             session

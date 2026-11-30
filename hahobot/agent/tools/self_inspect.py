@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from hahobot import __version__
@@ -27,10 +28,9 @@ class SelfInspectTool(Tool):
 
     def __init__(self, loop: AgentLoop) -> None:
         self._loop = loop
-        self._channel = ""
-        self._chat_id = ""
-        self._session_key = ""
-        self._persona: str | None = None
+        self._context: ContextVar[tuple[str, str, str, str | None]] = ContextVar(
+            "self_inspect_context", default=("", "", "", None)
+        )
 
     def set_context(
         self,
@@ -40,10 +40,7 @@ class SelfInspectTool(Tool):
         persona: str | None = None,
     ) -> None:
         """Bind the current chat/session context for later inspection."""
-        self._channel = channel
-        self._chat_id = chat_id
-        self._session_key = session_key or f"{channel}:{chat_id}"
-        self._persona = persona
+        self._context.set((channel, chat_id, session_key or f"{channel}:{chat_id}", persona))
 
     @property
     def name(self) -> str:
@@ -79,20 +76,19 @@ class SelfInspectTool(Tool):
         }
 
     def _session_snapshot(self) -> dict[str, Any] | None:
-        if not self._session_key:
+        channel, chat_id, session_key, persona = self._context.get()
+        if not session_key:
             return None
 
-        session = self._loop.sessions.get_or_create(self._session_key)
+        session = self._loop.sessions.get_or_create(session_key)
         checkpoint = normalize_working_checkpoint(
             session.metadata.get(self._loop._WORKING_CHECKPOINT_KEY)
         )
         return {
             "key": session.key,
-            "channel": self._channel,
-            "chat_id": self._chat_id,
-            "persona": self._loop._get_session_persona(session)
-            if self._persona is None
-            else self._persona,
+            "channel": channel,
+            "chat_id": chat_id,
+            "persona": self._loop._get_session_persona(session) if persona is None else persona,
             "language": self._loop._get_session_language(session),
             "message_count": len(session.messages),
             "live_message_count": len(session.get_history(max_messages=0)),
@@ -110,7 +106,7 @@ class SelfInspectTool(Tool):
         }
 
     def _subagents_snapshot(self) -> dict[str, Any]:
-        current_session = self._session_key or None
+        current_session = self._context.get()[2] or None
         running = self._loop.subagents.running_tasks_snapshot()
         current_running = self._loop.subagents.running_tasks_snapshot(session_key=current_session)
         return {

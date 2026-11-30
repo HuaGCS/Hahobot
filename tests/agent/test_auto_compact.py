@@ -20,7 +20,10 @@ class _FakeConsolidator:
     def __init__(self) -> None:
         self.calls: list[tuple[str, list[str], str]] = []
 
-    async def archive_messages(
+    def get_lock(self, key):
+        return asyncio.Lock()
+
+    async def _archive_messages_locked(
         self,
         session,
         messages,
@@ -32,7 +35,7 @@ class _FakeConsolidator:
         if on_archive is not None:
             on_archive(
                 {
-                    "history_entry": "summary one",
+                    "history_entry": "summary one\nprivate: summary-secret",
                     "new_facts": "",
                     "raw_archive": False,
                 }
@@ -84,8 +87,9 @@ async def test_auto_compact_archives_idle_prefix_and_exposes_resume_summary(tmp_
     for idx in range(1, 7):
         session.add_message("user", f"u{idx}")
         session.add_message("assistant", f"a{idx}")
-    session.updated_at = datetime.now() - timedelta(minutes=20)
     manager.save(session)
+    stale_ts = (datetime.now() - timedelta(minutes=20)).timestamp()
+    os.utime(manager._get_session_path(session.key), (stale_ts, stale_ts))
 
     consolidator = _FakeConsolidator()
     auto = AutoCompact(manager, consolidator, session_ttl_minutes=15)
@@ -105,6 +109,7 @@ async def test_auto_compact_archives_idle_prefix_and_exposes_resume_summary(tmp_
         "a6",
     ]
     assert reloaded.last_consolidated == 0
+    assert "summary-secret" not in manager._get_session_path(session.key).read_text()
 
     prepared, summary = auto.prepare_session(reloaded, "cli:test")
     assert prepared is reloaded
@@ -192,3 +197,335 @@ def test_prepare_session_tolerates_malformed_persisted_summary(tmp_path, metadat
     assert prepared is session
     assert summary is not None
     assert "summary one" in summary
+
+
+def _idle_transcript(loop, key):
+    session = loop.sessions.get_or_create(key)
+    for idx in range(6):
+        session.add_message("user", f"u{idx}")
+        session.add_message("assistant", f"a{idx}")
+    loop.sessions.save(session)
+    _age_transcript(loop, key)
+    return session
+
+
+def _age_transcript(loop, key):
+    stale = (datetime.now() - timedelta(minutes=20)).timestamp()
+    os.utime(loop.sessions._get_session_path(key), (stale, stale))
+
+
+async def _started_task(coro):
+    """Wait until the operation has run up to its first suspension point."""
+    entered = asyncio.Event()
+
+    async def run():
+        entered.set()
+        return await coro
+
+    task = asyncio.create_task(run())
+    await entered.wait()
+    return task
+
+
+async def test_queued_idle_archive_rechecks_activity_after_direct_turn(tmp_path, monkeypatch):
+    loop = _make_loop(tmp_path)
+    key = "cli:race"
+    _idle_transcript(loop, key)
+    scheduled = []
+    loop.auto_compact.check_expired(scheduled.append)
+    assert len(scheduled) == 1
+
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def process(_msg, **kwargs):
+        started.set()
+        await release.wait()
+        session = loop.sessions.get_or_create(key)
+        session.add_message("user", "fresh")
+        loop.sessions.save(session)
+
+    monkeypatch.setattr(loop, "_process_message", process)
+    archive = AsyncMock(return_value=True)
+    monkeypatch.setattr(loop.consolidator, "_archive_messages_locked", archive)
+    async with asyncio.timeout(5):
+        direct = asyncio.create_task(loop.process_direct("fresh", session_key=key))
+        await started.wait()
+        idle = await _started_task(scheduled.pop())
+        archive.assert_not_awaited()
+        assert not idle.done()
+        release.set()
+        await asyncio.gather(direct, idle)
+        archive.assert_not_awaited()
+        _age_transcript(loop, key)
+        await loop.auto_compact._archive(key)
+    archive.assert_awaited_once()
+    assert loop.sessions.get_or_create(key).messages[-1]["content"] == "fresh"
+    await loop.close_mcp()
+
+
+@pytest.mark.parametrize("entry", ["direct", "thread", "unified", "system"])
+async def test_idle_archive_then_turn_keeps_new_history(tmp_path, monkeypatch, entry):
+    from hahobot.bus.events import InboundMessage
+
+    loop = _make_loop(tmp_path)
+    key = "matrix:room:thread:t"
+    msg = InboundMessage("matrix", "sender", "room", "during archive", session_key_override=key)
+    if entry == "unified":
+        msg.session_key_override = None
+        loop._command_runtime_manager()._unified_session = True
+        key = loop._normalize_session_message(msg).session_key
+    elif entry == "system":
+        msg = InboundMessage("system", "worker", "matrix:room", "during archive")
+        key = "matrix:room"
+    _idle_transcript(loop, key)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def archive(session, messages, *, on_archive, source):
+        started.set()
+        await release.wait()
+        on_archive({"history_entry": "confirmed summary"})
+        return True
+
+    monkeypatch.setattr(loop.consolidator, "_archive_messages_locked", archive)
+    async with asyncio.timeout(5):
+        idle = asyncio.create_task(loop.auto_compact._archive(key))
+        await started.wait()
+        operation = (
+            loop.process_direct("during archive", session_key=key)
+            if entry == "direct"
+            else loop._dispatch(msg)
+        )
+        queued = await _started_task(operation)
+        assert not queued.done()
+        assert len(loop.sessions.get_or_create(key).messages) == 12
+        release.set()
+        await asyncio.gather(idle, queued)
+        await loop.close_mcp()
+    stored = SessionManager(tmp_path).get_or_create(key)
+    assert stored.messages[0]["content"] == "u2"
+    assert stored.messages[-2]["role"] == "user"
+    assert "during archive" in stored.messages[-2]["content"]
+    assert stored.messages[-1]["content"] == "ok"
+    assert "_last_summary" not in stored.metadata
+
+
+@pytest.mark.parametrize("change", ["proactive delivery", "delete"])
+async def test_idle_archive_rechecks_unlocked_session_writes(tmp_path, monkeypatch, change):
+    loop = _make_loop(tmp_path)
+    key = "webui:changes"
+    session = _idle_transcript(loop, key)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def archive(session, messages, *, on_archive, source):
+        started.set()
+        await release.wait()
+        on_archive({"history_entry": "archived prefix"})
+        return True
+
+    monkeypatch.setattr(loop.consolidator, "_archive_messages_locked", archive)
+    async with asyncio.timeout(5):
+        idle = asyncio.create_task(loop.auto_compact._archive(key))
+        await started.wait()
+        if change == "delete":
+            assert loop.sessions.delete_session(key)
+        else:
+            session.add_message("assistant", change)
+            loop.sessions.save(session)
+        release.set()
+        await idle
+    fresh = SessionManager(tmp_path)
+    if change == "delete":
+        assert fresh.list_sessions() == []
+    else:
+        stored = fresh.get_or_create(key)
+        assert len(stored.messages) == 9
+        assert stored.messages[0]["content"] == "u2"
+        assert stored.messages[-1]["content"] == change
+        assert stored.metadata["_last_summary"]["text"] == "archived prefix"
+        _age_transcript(loop, key)
+        next_archive = AsyncMock(return_value=True)
+        monkeypatch.setattr(loop.consolidator, "_archive_messages_locked", next_archive)
+        await loop.auto_compact._archive(key)
+        # The original u0/u1 were already archived and cannot be submitted twice.
+        for call in next_archive.await_args_list:
+            assert "u0" not in [msg["content"] for msg in call.args[1]]
+    await loop.close_mcp()
+
+
+async def test_manual_compact_and_opposite_targets_share_ordered_turn_locks(tmp_path, monkeypatch):
+    from hahobot.cli.session_compactor import compact_session
+
+    loop = _make_loop(tmp_path)
+    first, second = "cli:first", "cli:second"
+    a = _idle_transcript(loop, first)
+    b = _idle_transcript(loop, second)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def consolidate(session):
+        calls.append(session.key)
+        if len(calls) == 1:
+            started.set()
+            await release.wait()
+
+    monkeypatch.setattr(loop.consolidator, "maybe_consolidate_by_tokens", consolidate)
+    async with asyncio.timeout(5):
+        # CLI-local manual compaction owns A. A→B and B→A both have to wait.
+        manual = asyncio.create_task(compact_session(a, loop))
+        await started.wait()
+        ab = await _started_task(loop.process_direct(f"/compact {second}", session_key=a.key))
+        ba = await _started_task(loop.process_direct(f"/compact {first}", session_key=b.key))
+        assert calls == [first]
+        release.set()
+        _, reply_ab, reply_ba = await asyncio.gather(manual, ab, ba)
+    assert f"Session: {second}" in reply_ab.content
+    assert f"Session: {first}" in reply_ba.content
+    assert calls == [first, second, first]
+    await loop.close_mcp()
+
+
+async def test_idle_and_manual_compact_skip_temporary_sessions(tmp_path, monkeypatch):
+    loop = _make_loop(tmp_path)
+    key = "webui:__temporary__-scratch"
+    session = loop.sessions.get_or_create(key)
+    session.add_message("user", "temporary input")
+    archive = AsyncMock()
+    consolidate = AsyncMock()
+    monkeypatch.setattr(loop.consolidator, "_archive_messages_locked", archive)
+    monkeypatch.setattr(loop.consolidator, "maybe_consolidate_by_tokens", consolidate)
+    await loop.auto_compact._archive(key)
+    result = await loop.process_direct("/compact", session_key=key)
+    assert "Temporary sessions" in result.content
+    assert len(session.messages) == 1
+    assert loop.sessions.list_sessions() == []
+    archive.assert_not_awaited()
+    consolidate.assert_not_awaited()
+    await loop.close_mcp()
+
+
+async def test_late_token_archive_cannot_restore_session_after_reset(tmp_path, monkeypatch):
+    loop = _make_loop(tmp_path)
+    key = "cli:reset"
+    session = _idle_transcript(loop, key)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    monkeypatch.setattr(
+        loop.consolidator, "estimate_session_prompt_tokens", lambda s: (9000, "test")
+    )
+
+    async def archive(session, chunk, *, source, **kwargs):
+        if source == "token_consolidation":
+            started.set()
+            await release.wait()
+        return True
+
+    monkeypatch.setattr(loop.consolidator, "_archive_messages_locked", archive)
+    async with asyncio.timeout(5):
+        token = asyncio.create_task(loop.consolidator.maybe_consolidate_by_tokens(session))
+        await started.wait()
+        await loop.process_direct("/new", session_key=key)
+        fresh = loop.sessions.get_or_create(key)
+        fresh.add_message("user", "new conversation")
+        loop.sessions.save(fresh)
+        release.set()
+        await token
+        await loop.close_mcp()
+    reloaded = SessionManager(tmp_path).get_or_create(key)
+    assert [m["content"] for m in reloaded.messages] == ["new conversation"]
+    assert reloaded.last_consolidated == 0
+
+
+async def test_idle_archive_refreshes_older_cached_transcript_from_jsonl(tmp_path, monkeypatch):
+    loop = _make_loop(tmp_path)
+    key = "cli:external"
+    cached = _idle_transcript(loop, key)
+    other = SessionManager(tmp_path)
+    external = other.get_or_create(key)
+    external.add_message("user", "external question")
+    external.add_message("assistant", "external answer")
+    other.save(external)
+    _age_transcript(loop, key)
+    archive = AsyncMock(return_value=True)
+    monkeypatch.setattr(loop.consolidator, "_archive_messages_locked", archive)
+
+    await loop.auto_compact._archive(key)
+    archive.assert_awaited_once()
+    assert [row["content"] for row in archive.await_args.args[1]] == [
+        "u0",
+        "a0",
+        "u1",
+        "a1",
+        "u2",
+        "a2",
+    ]
+    assert loop.sessions.get_or_create(key) is cached
+    assert [m["content"] for m in cached.messages[-2:]] == ["external question", "external answer"]
+    assert SessionManager(tmp_path).get_or_create(key).messages == cached.messages
+    await loop.close_mcp()
+
+
+async def test_direct_stop_interrupts_locked_channel_and_restores_checkpoint(tmp_path, monkeypatch):
+    from hahobot.bus.events import InboundMessage
+
+    loop = _make_loop(tmp_path)
+    msg = InboundMessage("matrix", "sender", "room", "question")
+    key = msg.session_key
+    started = asyncio.Event()
+
+    async def process(*args, **kwargs):
+        session = loop.sessions.get_or_create(key)
+        session.add_message("user", "question")
+        session.metadata[loop._RUNTIME_CHECKPOINT_KEY] = {
+            "assistant_message": {"role": "assistant", "content": "partial"}
+        }
+        loop.sessions.save(session)
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(loop, "_process_message", process)
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(loop._dispatch(msg))
+        loop._active_tasks.setdefault(key, []).append(task)
+        await started.wait()
+        await loop.process_direct("/stop", session_key=key)
+        assert task.cancelled()
+    session = SessionManager(tmp_path).get_or_create(key)
+    assert session.messages[-1]["content"] == "partial"
+    assert loop._RUNTIME_CHECKPOINT_KEY not in session.metadata
+    await loop.close_mcp()
+
+
+async def test_idle_archive_compacts_recovered_legacy_jsonl(tmp_path, monkeypatch):
+    loop = _make_loop(tmp_path)
+    key = "cli:repaired"
+    _idle_transcript(loop, key)
+    manager = loop.sessions
+    primary = manager._get_session_path(key)
+    legacy = manager._get_legacy_lossy_path(key)
+    primary.rename(legacy)
+    with legacy.open("a", encoding="utf-8") as stream:
+        stream.write('{"torn":\n')
+    stale = (datetime.now() - timedelta(minutes=20)).timestamp()
+    os.utime(legacy, (stale, stale))
+    manager.invalidate(key)
+    archive = AsyncMock(return_value=True)
+    monkeypatch.setattr(loop.consolidator, "_archive_messages_locked", archive)
+    await loop.auto_compact._archive(key)
+    assert not legacy.exists()
+    assert '{"torn":' not in primary.read_text()
+    assert [row["content"] for row in archive.await_args.args[1]] == ["u0", "a0", "u1", "a1"]
+    assert [row["content"] for row in SessionManager(tmp_path).get_or_create(key).messages] == [
+        "u2",
+        "a2",
+        "u3",
+        "a3",
+        "u4",
+        "a4",
+        "u5",
+        "a5",
+    ]
+    await loop.close_mcp()

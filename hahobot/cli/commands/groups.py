@@ -185,6 +185,7 @@ def sessions_compact(
         timezone=loaded.agents.defaults.timezone,
         unified_session=loaded.agents.defaults.unified_session,
         session_ttl_minutes=loaded.agents.defaults.session_ttl_minutes,
+        dream_config=loaded.agents.defaults.dream,
         disabled_skills=loaded.agents.defaults.disabled_skills,
     )
 

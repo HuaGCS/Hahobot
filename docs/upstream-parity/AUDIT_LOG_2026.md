@@ -72,6 +72,13 @@ This file therefore records both:
 
 ### 2026-11-30
 
+**Session compaction follow-up.** Adopted nanobot `2ad0da786` and `9650f4fd5` from the audited
+`main@7379c99f7` range. `SessionManager` supplies the in-process turn lock for direct requests,
+channels, manual compaction and `AutoCompact`. Idle archival rechecks expiry after locking and
+checks for a conflicting write before truncating the live JSONL. Event-controlled regressions in
+`tests/agent/test_auto_compact.py` cover a turn winning the lock, archival winning the lock,
+opposite-target manual requests, and temporary sessions.
+
 Fetched the five tracked branches without tags into isolated Git repositories and compared the
 recorded September boundaries to the fetched objects. Every previous head is an ancestor.
 Local Git comparisons use `nanobot-upstream/main`, `genericagent-upstream/main` and the existing

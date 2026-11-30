@@ -6,7 +6,9 @@ import asyncio
 import os
 import sys
 import time
-from contextlib import nullcontext
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -25,6 +27,40 @@ class DispatchRuntimeManager:
 
     def __init__(self, loop: AgentLoop) -> None:
         self.loop = loop
+        self.compact_target: ContextVar[str | None] = ContextVar("compact_target", default=None)
+
+    @asynccontextmanager
+    async def turn_guard(self, msg: InboundMessage, key: str) -> AsyncIterator[None]:
+        """Lock live transcripts in key order, including a slash command's explicit target."""
+        keys = {key}
+        command, _, args = msg.content.strip().partition(" ")
+        target = None
+        if msg.channel != "system" and command.lower() == "/compact":
+            target = self.loop._workspace_commands.compact_target(msg, key, args)
+            keys.add(target)
+        async with AsyncExitStack() as stack:
+            for session_key in sorted(keys):
+                await stack.enter_async_context(self.loop.sessions.get_turn_lock(session_key))
+            await stack.enter_async_context(self.loop._concurrency_gate or nullcontext())
+            token = self.compact_target.set(target)
+            try:
+                yield
+            except asyncio.CancelledError:
+                logger.info("Task cancelled for session {}", key)
+                session = self.loop.sessions.get_or_create(key)
+                restored = self.loop._restore_runtime_checkpoint(session)
+                restored = self.loop._restore_pending_user_turn(session) or restored
+                if restored:
+                    self.loop.sessions.save(session)
+                raise
+            finally:
+                self.compact_target.reset(token)
+
+    def turn_key(self, msg: InboundMessage, key: str) -> str:
+        if msg.channel == "system":
+            channel, chat_id = self.loop._turn_runtime._system_origin(msg.chat_id)
+            return f"{channel}:{chat_id}"
+        return key
 
     async def run(self) -> None:
         """Run the agent loop, dispatching messages as tasks to stay responsive to /stop."""
@@ -64,10 +100,9 @@ class DispatchRuntimeManager:
                 continue
 
             task = asyncio.create_task(self.loop._dispatch(msg))
-            self.loop._active_tasks.setdefault(msg.session_key, []).append(task)
-            task.add_done_callback(
-                lambda done, key=msg.session_key: self.discard_active_task(key, done)
-            )
+            key = self.turn_key(msg, msg.session_key)
+            self.loop._active_tasks.setdefault(key, []).append(task)
+            task.add_done_callback(lambda done, key=key: self.discard_active_task(key, done))
 
     async def handle_stop(self, msg: InboundMessage) -> None:
         """Cancel all active tasks and subagents for the session."""
@@ -144,16 +179,13 @@ class DispatchRuntimeManager:
     async def dispatch(self, msg: InboundMessage) -> None:
         """Process a message: per-session serial, cross-session concurrent."""
         msg = self.loop._normalize_session_message(msg)
-        lock = self.loop._session_locks.get(msg.session_key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self.loop._session_locks[msg.session_key] = lock
-        gate = self.loop._concurrency_gate or nullcontext()
-        async with lock, gate:
+        key = self.turn_key(msg, msg.session_key)
+        async with self.turn_guard(msg, key):
             try:
                 on_stream, on_stream_end = self._stream_callbacks(msg)
                 response = await self.loop._process_message(
                     msg,
+                    session_key=key,
                     on_stream=on_stream,
                     on_stream_end=on_stream_end,
                 )
@@ -168,14 +200,6 @@ class DispatchRuntimeManager:
                             metadata=msg.metadata or {},
                         )
                     )
-            except asyncio.CancelledError:
-                logger.info("Task cancelled for session {}", msg.session_key)
-                session = self.loop.sessions.get_or_create(msg.session_key)
-                restored = self.loop._restore_runtime_checkpoint(session)
-                restored = self.loop._restore_pending_user_turn(session) or restored
-                if restored:
-                    self.loop.sessions.save(session)
-                raise
             except ExternalHookBridgeBlocked as exc:
                 logger.info("External hook blocked session {}: {}", msg.session_key, exc)
                 await self.loop.bus.publish_outbound(

@@ -6,7 +6,6 @@ import asyncio
 import dataclasses
 import os
 import time
-import weakref
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -42,6 +41,8 @@ from hahobot.agent.memory_backends.sqlite_backend import SQLiteUserMemoryBackend
 from hahobot.agent.memory_models import MemoryScope
 from hahobot.agent.memory_router import MemoryRouter
 from hahobot.agent.memory_runtime import MemoryRuntimeManager
+from hahobot.agent.personas import persona_workspace
+from hahobot.agent.privacy import strip_private_text
 from hahobot.agent.response_runtime import ResponseRuntimeManager
 from hahobot.agent.run_runtime import RunRuntimeManager
 from hahobot.agent.runner import AgentRunner
@@ -63,8 +64,10 @@ from hahobot.session.manager import Session, SessionManager
 from hahobot.utils.helpers import estimate_message_tokens, estimate_prompt_tokens_chain
 
 if TYPE_CHECKING:
+    from hahobot.agent.memory import MemoryStore
     from hahobot.config.schema import (
         ChannelsConfig,
+        DreamConfig,
         ExecToolConfig,
         ImageGenConfig,
         MemoryConfig,
@@ -232,8 +235,10 @@ class AgentLoop:
         hooks: list[AgentHook] | None = None,
         unified_session: bool = False,
         disabled_skills: list[str] | None = None,
+        dream_config: DreamConfig | None = None,
     ):
         from hahobot.config.schema import (
+            DreamConfig,
             ExecToolConfig,
             ImageGenConfig,
             MemoryConfig,
@@ -408,9 +413,6 @@ class AgentLoop:
         self._active_tasks: dict[str, list[asyncio.Task]] = {}  # session_key -> tasks
         self._background_tasks: set[asyncio.Task] = set()
         self._token_consolidation_tasks: dict[str, asyncio.Task[None]] = {}
-        self._session_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
-            weakref.WeakValueDictionary()
-        )
         # NANOBOT_MAX_CONCURRENT_REQUESTS: <=0 means unlimited; default 3.
         _max = int(os.environ.get("NANOBOT_MAX_CONCURRENT_REQUESTS", "3"))
         self._concurrency_gate: asyncio.Semaphore | None = (
@@ -432,13 +434,53 @@ class AgentLoop:
             consolidator=self.memory_consolidator,
             session_ttl_minutes=session_ttl_minutes,
         )
+        dream_config = dream_config or DreamConfig()
         self.dream = Dream(
             store=self.context.memory,
             provider=provider,
-            model=self.model,
+            model=dream_config.model_override or self.model,
+            max_batch_size=dream_config.max_batch_size,
+            max_iterations=dream_config.max_iterations,
         )
+        self._dream_tasks: dict[Path, asyncio.Task[bool]] = {}
         self._configure_memory_router()
         self._register_default_tools()
+
+    def dream_running(self, store: MemoryStore) -> bool:
+        task = self._dream_tasks.get(store.workspace.resolve())
+        return task is not None and not task.done()
+
+    def start_dream(self, store: MemoryStore) -> asyncio.Task[bool] | None:
+        """Reserve this persona before yielding, shared by manual and scheduled runs."""
+        if self.dream_running(store):
+            return None
+        root = store.workspace.resolve()
+        task = self._schedule_background(self.dream.for_store(store).run())
+        self._dream_tasks[root] = task
+
+        def release(done: asyncio.Task) -> None:
+            if self._dream_tasks.get(root) is done:
+                del self._dream_tasks[root]
+
+        task.add_done_callback(release)
+        return task
+
+    async def run_scheduled_dreams(self) -> None:
+        """Check each existing persona history; Dream itself skips acknowledged entries."""
+        from loguru import logger
+
+        workspace = self.workspace
+        for persona in self.context.list_personas():
+            if self.workspace != workspace:
+                break
+            history = persona_workspace(workspace, persona) / "memory" / "history.jsonl"
+            if history.is_file():
+                try:
+                    task = self.start_dream(self.context.memory_store(persona))
+                    if task is not None:
+                        await task
+                except Exception:
+                    logger.exception("Dream cron job failed for persona {}", persona)
 
     def _get_session_persona(self, session: Session) -> str:
         """Return the active persona name for a session."""
@@ -699,7 +741,7 @@ class AgentLoop:
         session = self.sessions.get_or_create(f"{msg.channel}:{msg.chat_id}")
         session.add_message(
             "assistant",
-            msg.content,
+            strip_private_text(msg.content),
             delivered_event="proactive_message",
             media=list(msg.media or []),
         )
@@ -1093,8 +1135,8 @@ class AgentLoop:
         current_role: str = "user",
         media: list[str] | None = None,
         omit_current_message: bool = False,
-    ) -> list[dict[str, Any]]:
-        """Build the request messages for the current turn."""
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Build the model prompt and the standalone inbound history entry."""
         return self._turn_data_runtime_manager().build_turn_messages(
             msg,
             turn,

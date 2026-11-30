@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from hahobot.agent.privacy import strip_private_text
 from hahobot.session.manager import Session, SessionManager
+from hahobot.session.temporary import is_temporary_session_key
 
 if TYPE_CHECKING:
     from hahobot.agent.memory import Consolidator
@@ -29,7 +31,6 @@ class AutoCompact:
         self.consolidator = consolidator
         self._ttl = max(0, int(session_ttl_minutes))
         self._archiving: set[str] = set()
-        self._summaries: dict[str, tuple[str, datetime]] = {}
 
     def set_session_ttl_minutes(self, minutes: int) -> None:
         """Update the idle compact threshold for future checks."""
@@ -56,7 +57,7 @@ class AutoCompact:
 
     @staticmethod
     def _format_summary(text: str, last_active: datetime) -> str:
-        idle_min = max(0, int((datetime.now() - last_active).total_seconds() / 60))
+        idle_min = max(0, int((datetime.now().timestamp() - last_active.timestamp()) / 60))
         return f"Inactive for {idle_min} minutes.\nPrevious conversation summary: {text}"
 
     def _split_unconsolidated(
@@ -92,7 +93,7 @@ class AutoCompact:
         now = datetime.now()
         for info in self.sessions.list_sessions():
             key = str(info.get("key") or "")
-            if not key or key in self._archiving:
+            if not key or key in self._archiving or is_temporary_session_key(key):
                 continue
             if key in active_session_keys:
                 continue
@@ -108,68 +109,94 @@ class AutoCompact:
     async def _archive(self, key: str) -> None:
         """Archive the stale live prefix of one session and retain a fresh suffix."""
         try:
-            self.sessions.invalidate(key)
-            session = self.sessions.get_or_create(key)
-            archive_msgs, kept_msgs = self._split_unconsolidated(session)
-            if not archive_msgs and not kept_msgs:
-                logger.debug("Auto-compact: skipping {}, no unconsolidated messages", key)
-                session.updated_at = datetime.now()
-                self.sessions.save(session)
+            if is_temporary_session_key(key):
                 return
+            # Turns and manual compaction take the transcript lock first. Background
+            # token consolidation uses only the inner lock and can finish independently.
+            async with self.sessions.get_turn_lock(key), self.consolidator.get_lock(key):
+                session = self.sessions.get_or_create(key)
+                revision = self.sessions.file_revision(key)
+                if revision is None:
+                    return
+                last_active = datetime.fromtimestamp(revision[2] / 1e9)
+                if not self._is_expired(last_active) or not self.sessions.refresh_clean_session(
+                    session
+                ):
+                    return
 
-            last_active = session.updated_at
-            archived_payload: dict[str, Any] = {}
+                created_at = session.created_at
+                persona = session.metadata.get("persona")
+                cursor = session.last_consolidated
+                original = session.messages.copy()
+                archive_msgs, kept_msgs = self._split_unconsolidated(session)
+                if not cursor and not archive_msgs:
+                    return
 
-            def _capture(payload: dict[str, Any]) -> None:
-                archived_payload.update(payload)
-
-            if archive_msgs:
-                await self.consolidator.archive_messages(
+                archived_payload: dict[str, Any] = {}
+                if archive_msgs and not await self.consolidator._archive_messages_locked(
                     session,
                     archive_msgs,
                     source="idle_auto_compact",
-                    on_archive=_capture,
+                    on_archive=archived_payload.update,
+                ):
+                    return
+
+                # A proactive delivery can append without the turn lock. Keep its
+                # complete suffix and commit only the already archived prefix. A
+                # reset, deletion or incompatible replacement invalidates the cut.
+                current = self.sessions.file_revision(key)
+                if current is None or self.sessions.get_or_create(key) is not session:
+                    return
+                if current != revision and not self.sessions.refresh_clean_session(session):
+                    return
+                if (
+                    session.created_at != created_at
+                    or session.metadata.get("persona") != persona
+                    or session.last_consolidated != cursor
+                    or session.messages[: len(original)] != original
+                ):
+                    return
+                appended = session.messages[len(original) :]
+                if appended:
+                    if current == revision:
+                        return  # An in-memory append has not settled on disk yet.
+                elif current != revision or not self._is_expired(last_active):
+                    return
+
+                summary = strip_private_text(str(archived_payload.get("history_entry") or ""))
+                previous_metadata = session.metadata
+                previous_messages = session.messages
+                previous_updated = session.updated_at
+                if summary:
+                    session.metadata = {
+                        **previous_metadata,
+                        "_last_summary": {"text": summary, "last_active": last_active.isoformat()},
+                    }
+                session.messages = kept_msgs + appended
+                session.last_consolidated = 0
+                try:
+                    self.sessions.save(session)
+                except OSError:
+                    # The atomic rewrite left the old JSONL intact.
+                    session.metadata = previous_metadata
+                    session.messages = previous_messages
+                    session.last_consolidated = cursor
+                    session.updated_at = previous_updated
+                    raise
+                logger.info(
+                    "Auto-compact: archived {} (archived={}, kept={}, summary={})",
+                    key,
+                    len(archive_msgs),
+                    len(kept_msgs),
+                    bool(summary),
                 )
-
-            summary = str(archived_payload.get("history_entry") or "").strip()
-            if summary:
-                self._summaries[key] = (summary, last_active)
-                session.metadata["_last_summary"] = {
-                    "text": summary,
-                    "last_active": last_active.isoformat(),
-                }
-            else:
-                session.metadata.pop("_last_summary", None)
-
-            session.messages = kept_msgs
-            session.last_consolidated = 0
-            session.updated_at = datetime.now()
-            self.sessions.save(session)
-            logger.info(
-                "Auto-compact: archived {} (archived={}, kept={}, summary={})",
-                key,
-                len(archive_msgs),
-                len(kept_msgs),
-                bool(summary),
-            )
         except Exception:
             logger.exception("Auto-compact: failed for {}", key)
         finally:
             self._archiving.discard(key)
 
     def prepare_session(self, session: Session, key: str) -> tuple[Session, str | None]:
-        """Reload a session if needed and surface any pending one-shot resume summary."""
-        if key in self._archiving or self._is_expired(session.updated_at):
-            logger.info(
-                "Auto-compact: reloading session {} (archiving={})", key, key in self._archiving
-            )
-            session = self.sessions.get_or_create(key)
-
-        entry = self._summaries.pop(key, None)
-        if entry:
-            session.metadata.pop("_last_summary", None)
-            return session, self._format_summary(entry[0], entry[1])
-
+        """Consume the committed resume summary while the caller holds the turn lock."""
         if "_last_summary" in session.metadata:
             meta = session.metadata.pop("_last_summary")
             self.sessions.save(session)

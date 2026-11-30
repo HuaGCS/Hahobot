@@ -1,6 +1,8 @@
 """Message tool for sending messages to users."""
 
+from asyncio import Event
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 
 from loguru import logger
@@ -35,15 +37,19 @@ class MessageTool(Tool):
         default_session_key: str | None = None,
     ):
         self._send_callback = send_callback
-        self._default_channel = default_channel
-        self._default_chat_id = default_chat_id
-        self._default_message_id = default_message_id
         self._record_callback = record_callback
-        self._default_session_key = default_session_key or self._target_session_key(
-            default_channel,
-            default_chat_id,
+        self._context: ContextVar[tuple[str, str, str | None, str]] = ContextVar(
+            "message_context",
+            default=(
+                default_channel,
+                default_chat_id,
+                default_message_id,
+                default_session_key or self._target_session_key(default_channel, default_chat_id),
+            ),
         )
-        self._sent_in_turn: bool = False
+        # Child tasks inherit the receipt object, so a send in a tool batch is
+        # visible to the turn that awaits it. Each new turn gets a fresh receipt.
+        self._delivery: ContextVar[Event | None] = ContextVar("message_delivery", default=None)
 
     def set_context(
         self,
@@ -53,10 +59,16 @@ class MessageTool(Tool):
         session_key: str | None = None,
     ) -> None:
         """Set the current message context."""
-        self._default_channel = channel
-        self._default_chat_id = chat_id
-        self._default_message_id = message_id
-        self._default_session_key = session_key or self._target_session_key(channel, chat_id)
+        self._context.set(
+            (
+                channel,
+                chat_id,
+                message_id,
+                session_key or self._target_session_key(channel, chat_id),
+            )
+        )
+        if self._delivery.get() is None:
+            self.start_turn()
 
     def set_send_callback(self, callback: Callable[[OutboundMessage], Awaitable[None]]) -> None:
         """Set the callback for sending messages."""
@@ -70,15 +82,16 @@ class MessageTool(Tool):
     def _target_session_key(channel: str, chat_id: str) -> str:
         return f"{channel}:{chat_id}" if channel and chat_id else ""
 
-    def _should_record_delivery(self, channel: str, chat_id: str) -> bool:
-        target_key = self._target_session_key(channel, chat_id)
-        return bool(
-            target_key and self._default_session_key and target_key != self._default_session_key
-        )
-
-    def start_turn(self) -> None:
+    def start_turn(self) -> Event:
         """Reset per-turn send tracking."""
-        self._sent_in_turn = False
+        receipt = Event()
+        self._delivery.set(receipt)
+        return receipt
+
+    @property
+    def sent_in_turn(self) -> bool:
+        receipt = self._delivery.get()
+        return receipt is not None and receipt.is_set()
 
     @property
     def name(self) -> str:
@@ -128,15 +141,17 @@ class MessageTool(Tool):
 
         content = strip_think(content)
 
-        channel = channel or self._default_channel
-        chat_id = chat_id or self._default_chat_id
+        default_channel, default_chat_id, default_message_id, session_key = self._context.get()
+        channel = channel or default_channel
+        chat_id = chat_id or default_chat_id
+        same_target = channel == default_channel and chat_id == default_chat_id
         # Only inherit default message_id when targeting the same channel+chat.
         # Cross-chat sends must not carry the original message_id, because
         # some channels (e.g. Feishu) use it to determine the target
         # conversation via their Reply API, which would route the message
         # to the wrong chat entirely.
-        if channel == self._default_channel and chat_id == self._default_chat_id:
-            message_id = message_id or self._default_message_id
+        if same_target:
+            message_id = message_id or default_message_id
         else:
             message_id = None
 
@@ -158,15 +173,20 @@ class MessageTool(Tool):
             else {},
         )
 
+        receipt = self._delivery.get() or self.start_turn()
         try:
             await self._send_callback(msg)
-            if self._record_callback and self._should_record_delivery(channel, chat_id):
+            if same_target:
+                receipt.set()
+            if (
+                self._record_callback
+                and session_key
+                and self._target_session_key(channel, chat_id) != session_key
+            ):
                 try:
                     await self._record_callback(msg)
                 except Exception as exc:
                     logger.warning("Failed to record proactive message delivery: {}", exc)
-            if channel == self._default_channel and chat_id == self._default_chat_id:
-                self._sent_in_turn = True
             media_info = f" with {len(media)} attachments" if media else ""
             return f"Message sent to {channel}:{chat_id}{media_info}"
         except Exception as e:
