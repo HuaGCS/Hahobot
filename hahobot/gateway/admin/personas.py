@@ -8,7 +8,6 @@ import re
 import shutil
 from contextlib import ExitStack
 from dataclasses import dataclass
-from html import escape
 from importlib.resources import files as pkg_files
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,7 +39,6 @@ from hahobot.agent.tools.image_gen import ImageGenTool
 from hahobot.gateway.admin.base import (
     _admin_language,
     _load_current_config,
-    _markup,
     _page,
     _pretty_json,
     _read_json_text,
@@ -49,7 +47,6 @@ from hahobot.gateway.admin.base import (
     _require_admin_auth,
     _runtime_workspace,
     _t,
-    _th,
 )
 from hahobot.gateway.admin.constants import (
     _LEGACY_USER_INSIGHTS_SECTION_TITLES,
@@ -58,7 +55,6 @@ from hahobot.gateway.admin.constants import (
     _LEGACY_USER_RELATIONSHIP_SECTION_TITLES,
     _SCENE_NAME_RE,
 )
-from hahobot.gateway.admin.security import _csrf_field
 from hahobot.utils.helpers import _write_text_atomic, detect_image_mime
 
 
@@ -636,15 +632,16 @@ def _render_personas_page(
     error: str | None = None,
 ) -> web.Response:
     workspace = _runtime_workspace(request)
-    items = []
-    for persona in list_personas(workspace):
-        label = (
-            _t(request, "admin_default_persona_label") if persona == DEFAULT_PERSONA else persona
-        )
-        items.append(
-            f'<li><a href="/admin/personas/{escape(persona)}"><strong>{escape(label)}</strong>'
-            f'<span class="muted">{escape(str(persona_workspace(workspace, persona)))}</span></a></li>'
-        )
+    personas = [
+        {
+            "name": persona,
+            "label": _t(request, "admin_default_persona_label")
+            if persona == DEFAULT_PERSONA
+            else persona,
+            "path": persona_workspace(workspace, persona),
+        }
+        for persona in list_personas(workspace)
+    ]
 
     return _page(
         template_name="gateway/admin/personas.html",
@@ -653,16 +650,8 @@ def _render_personas_page(
         request=request,
         flash=flash,
         error=error,
-        personas_nav_label=_t(request, "admin_nav_personas"),
-        personas_desc_html=_markup(_th(request, "admin_card_personas_desc")),
-        workspace_label=_t(request, "admin_meta_workspace"),
-        workspace_path=str(workspace),
-        create_persona_title=_t(request, "admin_card_create_persona"),
-        create_persona_desc_html=_markup(_th(request, "admin_card_create_persona_desc")),
-        persona_name_label=_t(request, "admin_persona_name_label"),
-        create_persona_button=_t(request, "admin_button_create_persona"),
-        personas_title=_t(request, "admin_card_personas"),
-        persona_items_html=_markup("".join(items)),
+        personas=personas,
+        workspace_path=workspace,
     )
 
 
@@ -735,338 +724,10 @@ def _render_persona_detail_page(
         preview_form=preview_form,
     )
 
-    def _editor_card(title: str, desc_key: str, field_name: str, value: str) -> str:
-        return (
-            '<label class="card stack editor-card">'
-            f"<strong>{escape(title)}</strong>"
-            f'<div class="muted">{_th(request, desc_key)}</div>'
-            f'<textarea name="{escape(field_name)}" spellcheck="false">{escape(value)}</textarea>'
-            "</label>"
-        )
-
-    def _scene_input(label_key: str, hint_key: str, field_name: str, value: str) -> str:
-        return (
-            '<label class="stack">'
-            f"<strong>{escape(_t(request, label_key))}</strong>"
-            f'<div class="muted">{_th(request, hint_key)}</div>'
-            f'<input type="text" name="{escape(field_name)}" value="{escape(value)}" spellcheck="false">'
-            "</label>"
-        )
-
-    def _scene_textarea(
-        label_key: str,
-        hint_key: str,
-        field_name: str,
-        value: str,
-        *,
-        rows: int = 5,
-    ) -> str:
-        return (
-            '<label class="stack">'
-            f"<strong>{escape(_t(request, label_key))}</strong>"
-            f'<div class="muted">{_th(request, hint_key)}</div>'
-            f'<textarea name="{escape(field_name)}" rows="{rows}" spellcheck="false">{escape(value)}</textarea>'
-            "</label>"
-        )
-
-    def _scene_map_row(field_name: str, row: dict[str, str]) -> str:
-        return (
-            '<div class="scene-map-row" data-scene-map-row>'
-            f'<input type="text" name="{escape(field_name)}_key" value="{escape(row.get("key", ""))}" spellcheck="false">'
-            f'<input type="text" name="{escape(field_name)}_value" value="{escape(row.get("value", ""))}" spellcheck="false">'
-            '<div class="scene-map-row-actions">'
-            f'<button type="button" class="ghost" data-scene-map-move-up>{escape(_t(request, "admin_provider_pool_move_up"))}</button>'
-            f'<button type="button" class="ghost" data-scene-map-move-down>{escape(_t(request, "admin_provider_pool_move_down"))}</button>'
-            f'<button type="button" class="ghost" data-scene-map-remove>{escape(_t(request, "admin_provider_pool_remove"))}</button>'
-            "</div>"
-            "</div>"
-        )
-
-    def _scene_map_editor(
-        title_key: str,
-        hint_key: str,
-        field_name: str,
-        rows: list[dict[str, str]],
-    ) -> str:
-        rows_html = "".join(_scene_map_row(field_name, row) for row in rows)
-        template_row = _scene_map_row(field_name, {"key": "", "value": ""})
-        return f"""
-          <div class="stack">
-            <strong>{escape(_t(request, title_key))}</strong>
-            <div class="muted">{_th(request, hint_key)}</div>
-            <div class="scene-map-editor" data-scene-map-editor>
-              <div class="scene-map-head">
-                <span>{escape(_t(request, "admin_persona_scene_column_name"))}</span>
-                <span>{escape(_t(request, "admin_persona_scene_column_value"))}</span>
-                <span>{escape(_t(request, "admin_provider_pool_column_actions"))}</span>
-              </div>
-              <div class="scene-map-rows" data-scene-map-rows>
-                {rows_html}
-              </div>
-              <template data-scene-map-template>{template_row}</template>
-              <div class="actions provider-pool-actions">
-                <button type="button" class="ghost" data-scene-map-add>
-                  {escape(_t(request, "admin_persona_scene_add_row"))}
-                </button>
-              </div>
-            </div>
-          </div>
-        """
-
-    def _scene_editor_card() -> str:
-        return f"""
-          <section class="card stack editor-card">
-            <strong>{escape(_t(request, "admin_persona_scene_title"))}</strong>
-            <div class="muted">{_th(request, "admin_persona_scene_desc")}</div>
-            {
-            _scene_input(
-                "admin_persona_scene_reference_label",
-                "admin_persona_scene_reference_hint",
-                "manifest_reference_image",
-                scene_values["reference_image"],
-            )
-        }
-            {
-            _scene_map_editor(
-                "admin_persona_scene_references_label",
-                "admin_persona_scene_references_hint",
-                "manifest_reference_images",
-                scene_values["reference_images_rows"],
-            )
-        }
-            {
-            _scene_map_editor(
-                "admin_persona_scene_prompts_label",
-                "admin_persona_scene_prompts_hint",
-                "manifest_scene_prompts",
-                scene_values["scene_prompts_rows"],
-            )
-        }
-            {
-            _scene_map_editor(
-                "admin_persona_scene_captions_label",
-                "admin_persona_scene_captions_hint",
-                "manifest_scene_captions",
-                scene_values["scene_captions_rows"],
-            )
-        }
-            {
-            _scene_input(
-                "admin_persona_scene_tags_label",
-                "admin_persona_scene_tags_hint",
-                "manifest_response_filter_tags",
-                scene_values["response_filter_tags"],
-            )
-        }
-          </section>
-        """
-
-    def _scene_template_form_html() -> str:
-        return f"""
-          <form method="post" action="/admin/personas/{escape(persona)}/scene-template-save" class="stack">
-            {_csrf_field(request)}
-            <input type="hidden" name="preview_scene_name" value="{escape(preview_form.get("scene_name", ""))}">
-            <input type="hidden" name="preview_scene_brief" value="{escape(preview_form.get("scene_brief", ""))}">
-            <div class="field-grid">
-              <label class="field">
-                <span class="label">{escape(_t(request, "admin_persona_scene_template_name_label"))}</span>
-                <input type="text" name="scene_name" value="{escape(template_form.get("scene_name", ""))}" spellcheck="false">
-              </label>
-              <label class="field full">
-                <span class="label">{escape(_t(request, "admin_persona_scene_template_prompt_label"))}</span>
-                <textarea name="scene_prompt" rows="4" spellcheck="false">{escape(template_form.get("scene_prompt", ""))}</textarea>
-              </label>
-              <label class="field full">
-                <span class="label">{escape(_t(request, "admin_persona_scene_template_caption_label"))}</span>
-                <textarea name="scene_caption" rows="3" spellcheck="false">{escape(template_form.get("scene_caption", ""))}</textarea>
-              </label>
-            </div>
-            <div class="actions">
-              <button type="submit" class="ghost">{escape(_t(request, "admin_persona_scene_template_save"))}</button>
-            </div>
-          </form>
-        """
-
-    def _scene_preview_card() -> str:
-        available = available_scene_names(_runtime_workspace(request), persona)
-        selected_scene = preview_form.get("scene_name", "")
-        option_names = [*available, "generate"]
-        if selected_scene and selected_scene not in option_names:
-            option_names.append(selected_scene)
-        options_html = "".join(
-            f'<option value="{escape(name)}"{" selected" if name == selected_scene else ""}>{escape(name)}</option>'
-            for name in option_names
-        )
-        result_html = ""
-        if scene_preview_error:
-            result_html = f'<div class="notice error">{escape(scene_preview_error)}</div>'
-        elif scene_preview is not None:
-            image_html = (
-                f'<div class="qr-preview"><img src="{escape(scene_preview.image_data_url)}" alt="{escape(scene_preview.caption)}"></div>'
-                if scene_preview.image_data_url
-                else ""
-            )
-            template_notice = (
-                f'<div class="notice error">{escape(scene_template_error)}</div>'
-                if scene_template_error
-                else ""
-            )
-            template_form_html = _scene_template_form_html() if show_template_form else ""
-            result_html = f"""
-              <div class="stack">
-                <div class="muted"><strong>{escape(_t(request, "admin_persona_scene_preview_caption_label"))}</strong>: {escape(scene_preview.caption)}</div>
-                <div class="muted"><strong>{escape(_t(request, "admin_persona_scene_preview_path_label"))}</strong>: <code>{escape(str(scene_preview.image_path))}</code></div>
-                {image_html}
-                {template_notice}
-                {template_form_html}
-              </div>
-            """
-        elif show_template_form:
-            template_notice = (
-                f'<div class="notice error">{escape(scene_template_error)}</div>'
-                if scene_template_error
-                else ""
-            )
-            result_html = f"""
-              <div class="stack">
-                {template_notice}
-                {_scene_template_form_html()}
-              </div>
-            """
-        return f"""
-          <section class="card stack">
-            <div class="section-head">
-              <h2>{escape(_t(request, "admin_persona_scene_preview_title"))}</h2>
-              <div class="muted">{_th(request, "admin_persona_scene_preview_desc")}</div>
-            </div>
-            <form method="post" action="/admin/personas/{escape(persona)}/scene-preview" class="stack">
-              {_csrf_field(request)}
-              <div class="field-grid">
-                <label class="field">
-                  <span class="label">{escape(_t(request, "admin_persona_scene_preview_scene_label"))}</span>
-                  <select name="scene_name">{options_html}</select>
-                </label>
-                <label class="field full">
-                  <span class="label">{escape(_t(request, "admin_persona_scene_preview_brief_label"))}</span>
-                  <input type="text" name="scene_brief" value="{escape(preview_form.get("scene_brief", ""))}" spellcheck="false">
-                </label>
-              </div>
-              <div class="actions">
-                <button type="submit">{escape(_t(request, "admin_persona_scene_preview_generate"))}</button>
-              </div>
-            </form>
-            {result_html}
-          </section>
-        """
-
-    def _memory_metadata_card(title: str, value: str) -> str:
-        summary = summarize_memory_metadata(value)
-        empty_hint = (
-            f'<div class="muted">{_th(request, "admin_persona_memory_metadata_empty")}</div>'
-            if summary.tagged_bullets == 0 and summary.legacy_verify_markers == 0
-            else ""
-        )
-        return f"""
-          <section class="card stack">
-            <strong>{escape(title)}</strong>
-            <div class="stat-grid">
-              <div class="stat-card">
-                <span>{escape(_t(request, "admin_persona_memory_metadata_tagged"))}</span>
-                <strong>{summary.tagged_bullets}</strong>
-              </div>
-              <div class="stat-card">
-                <span>{escape(_t(request, "admin_persona_memory_metadata_last_verified"))}</span>
-                <strong>{summary.with_last_verified}</strong>
-              </div>
-              <div class="stat-card">
-                <span>{escape(_t(request, "admin_persona_memory_metadata_legacy_verify"))}</span>
-                <strong>{summary.legacy_verify_markers}</strong>
-              </div>
-              <div class="stat-card">
-                <span>{escape(_t(request, "admin_persona_memory_metadata_confidence_high"))}</span>
-                <strong>{summary.high_confidence}</strong>
-              </div>
-              <div class="stat-card">
-                <span>{escape(_t(request, "admin_persona_memory_metadata_confidence_medium"))}</span>
-                <strong>{summary.medium_confidence}</strong>
-              </div>
-              <div class="stat-card">
-                <span>{escape(_t(request, "admin_persona_memory_metadata_confidence_low"))}</span>
-                <strong>{summary.low_confidence}</strong>
-              </div>
-            </div>
-            {empty_hint}
-          </section>
-        """
-
-    preview_card = ""
-    if migration_preview:
-        result_title_keys = {
-            "USER.md": "admin_persona_migration_user_result_title",
-            "PROFILE.md": "admin_persona_migration_profile_result_title",
-            "INSIGHTS.md": "admin_persona_migration_insights_result_title",
-        }
-        result_sections = "".join(
-            f"""
-              <div class="stack">
-                <div><strong>{escape(_t(request, result_title_keys[result["name"]]))}</strong></div>
-                <pre class="code-block"><code>{escape(result["content"])}</code></pre>
-              </div>
-            """
-            for result in migration_preview["result_files"]
-        )
-        preview_card = f"""
-          <section class="card stack">
-            <div class="section-head">
-              <h2>{escape(_t(request, "admin_persona_migration_preview_title"))}</h2>
-              <div class="muted">{_th(request, "admin_persona_migration_preview_desc")}</div>
-            </div>
-            <div class="stat-grid">
-              <div class="stat-card">
-                <span>{escape(_t(request, "admin_persona_migration_profile_count_label"))}</span>
-                <strong>{migration_preview["profile_count"]}</strong>
-              </div>
-              <div class="stat-card">
-                <span>{escape(_t(request, "admin_persona_migration_insights_count_label"))}</span>
-                <strong>{migration_preview["insights_count"]}</strong>
-              </div>
-            </div>
-            <div class="stack">
-              <div><strong>{escape(_t(request, "admin_persona_migration_result_title"))}</strong></div>
-              {result_sections}
-            </div>
-            <div class="actions">
-              <form method="post" action="/admin/personas/{escape(persona)}/migrate-user" class="inline-form">
-                {_csrf_field(request)}
-                <button type="submit" class="ghost">{escape(_t(request, "admin_button_migrate_persona_user"))}</button>
-              </form>
-            </div>
-          </section>
-        """
-    else:
-        preview_card = f"""
-          <section class="card stack">
-            <div class="section-head">
-              <h2>{escape(_t(request, "admin_persona_migration_preview_title"))}</h2>
-              <div class="muted">{_th(request, "admin_persona_migration_none_desc")}</div>
-            </div>
-          </section>
-        """
-
-    metadata_card = f"""
-      <section class="card stack">
-        <div class="section-head">
-          <h2>{escape(_t(request, "admin_persona_memory_metadata_title"))}</h2>
-          <div class="muted">{_th(request, "admin_persona_memory_metadata_desc")}</div>
-        </div>
-        <div class="editor-grid">
-          {_memory_metadata_card(_t(request, "admin_persona_memory_metadata_profile_title"), values["PROFILE.md"])}
-          {_memory_metadata_card(_t(request, "admin_persona_memory_metadata_insights_title"), values["INSIGHTS.md"])}
-        </div>
-        <div class="muted">{_th(request, "admin_persona_memory_metadata_example_desc")}</div>
-        <pre class="code-block"><code>- Prefers short review loops. &lt;!-- hahobot-meta: confidence=high last_verified=2026-04-08 --&gt;</code></pre>
-      </section>
-    """
+    scene_options = [*available_scene_names(_runtime_workspace(request), persona), "generate"]
+    selected_scene = preview_form.get("scene_name")
+    if selected_scene and selected_scene not in scene_options:
+        scene_options.append(selected_scene)
 
     return _page(
         template_name="gateway/admin/persona_detail.html",
@@ -1075,52 +736,20 @@ def _render_persona_detail_page(
         request=request,
         flash=flash,
         error=error,
-        personas_nav_label=_t(request, "admin_nav_personas"),
         persona_name=persona,
-        persona_label=_t(request, "admin_persona_label"),
-        directory_label=_t(request, "admin_persona_directory_label"),
-        persona_root=str(persona_root),
-        save_persona_label=_t(request, "admin_button_save_persona"),
-        persona_intro_html=_markup(_th(request, "admin_persona_intro")),
-        optional_hint_html=_markup(_th(request, "admin_persona_optional_hint")),
-        migrate_desc_html=_markup(_th(request, "admin_persona_migrate_desc")),
-        preview_card_html=_markup(preview_card),
-        scene_preview_card_html=_markup(_scene_preview_card()),
-        metadata_card_html=_markup(metadata_card),
-        primary_editor_cards_html=_markup(
-            _editor_card("SOUL.md", "admin_persona_soul_desc", "soul_md", values["SOUL.md"])
-            + _editor_card("USER.md", "admin_persona_user_desc", "user_md", values["USER.md"])
-        ),
-        secondary_editor_cards_html=_markup(
-            _editor_card(
-                "PROFILE.md",
-                "admin_persona_profile_desc",
-                "profile_md",
-                values["PROFILE.md"],
-            )
-            + _editor_card(
-                "INSIGHTS.md",
-                "admin_persona_insights_desc",
-                "insights_md",
-                values["INSIGHTS.md"],
-            )
-            + _editor_card("STYLE.md", "admin_persona_style_desc", "style_md", values["STYLE.md"])
-        ),
-        tertiary_editor_cards_html=_markup(
-            _editor_card("LORE.md", "admin_persona_lore_desc", "lore_md", values["LORE.md"])
-            + _editor_card(
-                "VOICE.json", "admin_persona_voice_desc", "voice_json", values["VOICE.json"]
-            )
-            + _scene_editor_card()
-        ),
-        manifest_editor_cards_html=_markup(
-            _editor_card(
-                "st_manifest.json",
-                "admin_persona_manifest_desc",
-                "manifest_json",
-                values["st_manifest.json"],
-            )
-        ),
+        persona_root=persona_root,
+        values=values,
+        manifest=scene_values,
+        scene_options=scene_options,
+        preview_form=preview_form,
+        preview=scene_preview,
+        preview_error=scene_preview_error,
+        show_template_form=show_template_form,
+        template_form=template_form,
+        template_error=scene_template_error,
+        migration=migration_preview,
+        profile=summarize_memory_metadata(values["PROFILE.md"]),
+        insights=summarize_memory_metadata(values["INSIGHTS.md"]),
     )
 
 

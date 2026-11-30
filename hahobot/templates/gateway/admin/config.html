@@ -1,24 +1,26 @@
 {% extends "gateway/admin/base.html" %}
+{% from "gateway/admin/_config_fields.html" import config_field with context %}
+{% from "gateway/admin/_config_groups.html" import groups with context %}
 {% block page_body %}
 <div class="section-layout">
   <aside class="sticky-stack">
     <div class="card stack spotlight">
-      <span class="eyebrow">{{ config_nav_label }}</span>
-      <p class="muted">{{ config_intro_html }}</p>
-      <div class="muted">{{ config_reload_notice_html }}</div>
+      <span class="eyebrow">{{ t("admin_nav_config") }}</span>
+      <p class="muted">{{ th("admin_config_intro", config_path=config_path) }}</p>
+      <div class="muted">{{ th("admin_config_reload_notice") }}</div>
       <div class="badge-row">
-        <span class="pill hot">{{ hot_reload_label }}</span>
-        <span class="pill restart">{{ restart_required_label }}</span>
+        <span class="pill hot">{{ t("admin_badge_hot_reload") }}</span>
+        <span class="pill restart">{{ t("admin_badge_restart_required") }}</span>
       </div>
       {% if show_visual %}
       <div class="stat-grid">
         <div class="stat-card">
-          <span>{{ sections_label }}</span>
-          <strong>{{ sections_count }}</strong>
+          <span>{{ t("admin_label_sections") }}</span>
+          <strong>{{ sections|length }}</strong>
         </div>
         <div class="stat-card">
-          <span>{{ fields_label }}</span>
-          <strong>{{ fields_count }}</strong>
+          <span>{{ t("admin_label_fields") }}</span>
+          <strong>{{ fields|length }}</strong>
         </div>
       </div>
       {% endif %}
@@ -26,51 +28,84 @@
     {% if show_visual %}
     <nav class="card stack">
       <div class="section-head">
-        <h2>{{ jump_title }}</h2>
-        <div class="muted">{{ jump_desc }}</div>
+        <h2>{{ t("admin_config_jump_title") }}</h2>
+        <div class="muted">{{ t("admin_config_jump_desc") }}</div>
       </div>
       <div class="jump-list">
-        {{ jump_links_html }}
+        {% for title, desc, names in sections %}
+        <a class="jump-link" href="#{{ section_id(title) }}">
+          <div class="jump-link-top"><span class="jump-link-index">{{ "%02d"|format(loop.index) }}</span><strong>{{ t(title) }}</strong></div>
+          <div class="jump-link-meta">{{ names|length }} {{ t("admin_label_fields") }}</div>
+        </a>
+        {% endfor %}
       </div>
     </nav>
     {% endif %}
   </aside>
   <div class="stack">
-    {{ restart_card_html }}
+    {% include "gateway/admin/_config_restart.html" %}
     {% if show_visual %}
     <form method="post" action="/admin/config" class="stack">
       {{ csrf_field }}
       <input type="hidden" name="mode" value="visual">
-      {{ sections_html }}
+      {% for title, desc, names in sections %}
+      <section id="{{ section_id(title) }}" class="card stack section-card">
+        <div class="section-topline">
+          <div class="section-head"><h2>{{ t(title) }}</h2><div class="muted">{{ th(desc) }}</div></div>
+          <span class="section-index">{{ "%02d"|format(loop.index) }}</span>
+        </div>
+        <div class="field-grid">
+          {% if title == "admin_config_section_providers_title" %}
+          {{ groups("provider", provider_groups) }}
+          {% elif title == "admin_config_section_channels_title" %}
+          {{ groups("channel", channel_groups) }}
+          {% else %}
+          {% for name in names %}{{ config_field(name) }}{% endfor %}
+          {% endif %}
+          {% if title == "admin_config_section_shared_memory_title" and show_backfill %}
+          <div class="field full stack">
+            <strong>{{ t("admin_config_shared_memory_backfill_title") }}</strong>
+            <div class="muted">{{ th("admin_config_shared_memory_backfill_desc") }}</div>
+            <div class="actions"><a class="nav-link active" href="/admin/memory/shared">{{ t("admin_config_shared_memory_backfill_open") }}</a></div>
+          </div>
+          {% endif %}
+        </div>
+      </section>
+      {% endfor %}
       <div class="card actions">
-        <button type="submit">{{ save_visual_label }}</button>
+        <button type="submit">{{ t("admin_config_save_visual") }}</button>
       </div>
     </form>
     {% else %}
-    <div class="notice">{{ raw_only_notice }}</div>
+    <div class="notice">{{ t("admin_config_raw_only") }}</div>
     {% endif %}
-    {{ memory_migrate_card_html }}
+    <div class="card stack">
+      <h2>{{ t("admin_memory_migration_title") }}</h2>
+      <p class="muted">{{ th("admin_memory_migration_desc") }}</p>
+      <form method="post" action="/admin/memory/migrate-legacy" class="actions">
+        {{ csrf_field }}
+        <button type="submit" class="ghost">{{ t("admin_memory_migration_button") }}</button>
+      </form>
+    </div>
     <details class="card stack"{% if raw_open %} open{% endif %}>
-      <summary>{{ advanced_title }}</summary>
-      <p class="muted">{{ advanced_desc_html }}</p>
+      <summary>{{ t("admin_config_advanced_title") }}</summary>
+      <p class="muted">{{ th("admin_config_advanced_desc") }}</p>
       <form method="post" action="/admin/config" class="stack">
         {{ csrf_field }}
         <input type="hidden" name="mode" value="raw">
         <label class="field full">
-          <span class="label">{{ raw_label }}</span>
+          <span class="label">{{ t("admin_config_raw_label") }}</span>
           <textarea class="json-editor" name="config_json" spellcheck="false">{{ raw_text }}</textarea>
         </label>
         <div class="actions">
-          <button type="submit" class="ghost">{{ save_raw_label }}</button>
+          <button type="submit" class="ghost">{{ t("admin_config_save_raw") }}</button>
         </div>
       </form>
     </details>
   </div>
 </div>
-<script>
-{% include "gateway/admin/_provider_pool_editor.js" %}
-{% include "gateway/admin/_model_picker.js" %}
-{% include "gateway/admin/_config_tabs.js" %}
-{% include "gateway/admin/_config_provider_add.js" %}
-</script>
+<script src="/admin/assets/provider-pool-editor.js"></script>
+<script src="/admin/assets/model-picker.js"></script>
+<script src="/admin/assets/config-tabs.js"></script>
+<script src="/admin/assets/config-provider-add.js"></script>
 {% endblock %}

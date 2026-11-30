@@ -1,0 +1,38 @@
+<section class="card stack">
+  <div class="section-head">
+    <h2>{{ t("admin_persona_migration_preview_title") }}</h2>
+    <div class="muted">{{ th("admin_persona_migration_preview_desc" if migration else "admin_persona_migration_none_desc") }}</div>
+  </div>
+  {% if migration %}
+  <div class="stat-grid">
+    <div class="stat-card">
+      <span>{{ t("admin_persona_migration_profile_count_label") }}</span>
+      <strong>{{ migration.profile_count }}</strong>
+    </div>
+    <div class="stat-card">
+      <span>{{ t("admin_persona_migration_insights_count_label") }}</span>
+      <strong>{{ migration.insights_count }}</strong>
+    </div>
+  </div>
+  <div class="stack">
+    <div><strong>{{ t("admin_persona_migration_result_title") }}</strong></div>
+    {% set title_keys = {
+      "USER.md": "admin_persona_migration_user_result_title",
+      "PROFILE.md": "admin_persona_migration_profile_result_title",
+      "INSIGHTS.md": "admin_persona_migration_insights_result_title"
+    } %}
+    {% for result in migration.result_files %}
+    <div class="stack">
+      <div><strong>{{ t(title_keys[result.name]) }}</strong></div>
+      <pre class="code-block"><code>{{ result.content }}</code></pre>
+    </div>
+    {% endfor %}
+  </div>
+  <div class="actions">
+    <form method="post" action="/admin/personas/{{ persona_name }}/migrate-user" class="inline-form">
+      {{ csrf_field }}
+      <button type="submit" class="ghost">{{ t("admin_button_migrate_persona_user") }}</button>
+    </form>
+  </div>
+  {% endif %}
+</section>

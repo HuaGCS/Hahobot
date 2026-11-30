@@ -951,6 +951,7 @@ Notable gateway features:
   configuration
 - save the current `/scene` preview back into persona `scene_prompts` / `scene_captions` as a named
   template from the same editor
+- Reverse proxies serving Admin or WebUI must also forward `/admin/assets/`. The login page loads its stylesheet there, and browsers revalidate bundled CSS and JavaScript with ETags.
 - The Weixin QR login page displays the current state. Its poll action checks the QR code and saves a confirmed login.
 - workspace-scoped cron periodically reloads its store, so jobs added by another process can still
   be picked up even when the current scheduler was idle or waiting on a far-future task

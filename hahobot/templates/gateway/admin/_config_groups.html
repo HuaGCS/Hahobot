@@ -1,0 +1,56 @@
+{% from "gateway/admin/_config_fields.html" import config_field with context %}
+
+{% macro groups(kind, entries) -%}
+<div class="provider-groups">
+  {% for group in entries %}
+  <details class="provider-group" data-{{ kind }}-group="{{ group.key }}"{% if group.configured or group.multi %} open{% elif kind == "provider" %} hidden{% endif %}>
+    <summary>
+      <div class="provider-group-top">
+        <h3 class="provider-group-title">{{ t(group.title_key) }}</h3>
+        {% if kind == "provider" %}
+        <span class="pill{% if group.configured %} hot{% endif %}">{{ t("admin_provider_group_configured" if group.configured else "admin_provider_group_empty") }}</span>
+        {% else %}
+        <span class="pill{% if group.multi %} restart{% endif %}">{{ t("admin_channel_group_multi_instance" if group.multi else "admin_channel_group_single_instance") }}</span>
+        {% endif %}
+      </div>
+      <div class="provider-group-desc">{{ th(group.desc_key) }}</div>
+      {% if group.summary %}
+      <div class="provider-group-meta" data-{{ kind }}-group-meta="{{ group.key }}">
+        {% for chip in group.summary %}
+        {% if chip.title %}
+        <span class="provider-group-chip code" title="{{ chip.title }}"><code>{{ chip.text }}</code></span>
+        {% else %}
+        <span class="provider-group-chip">{{ chip.text }}</span>
+        {% endif %}
+        {% endfor %}
+      </div>
+      {% endif %}
+    </summary>
+    <div class="provider-group-body">
+      {% if group.multi %}
+      <div class="notice">{{ th("admin_channel_group_multi_instance_notice", path="channels." ~ group.key ~ ".instances") }}</div>
+      {% else %}
+      <div class="provider-group-fields">
+        {% for name in group.field_names %}{{ config_field(name) }}{% endfor %}
+      </div>
+      {% if kind == "channel" and group.key == "weixin" %}
+      <div class="actions"><a class="nav-link active" href="/admin/weixin">{{ t("admin_weixin_open_from_config") }}</a></div>
+      {% endif %}
+      {% endif %}
+    </div>
+  </details>
+  {% endfor %}
+  {% if kind == "provider" %}
+  {% set hidden = entries|rejectattr("configured")|list %}
+  {% if hidden %}
+  <div class="provider-add">
+    <label class="muted">{{ t("admin_provider_add_label") }}</label>
+    <select data-add-provider>
+      <option value="">{{ t("admin_provider_add_placeholder") }}</option>
+      {% for group in hidden %}<option value="{{ group.key }}">{{ t(group.title_key) }}</option>{% endfor %}
+    </select>
+  </div>
+  {% endif %}
+  {% endif %}
+</div>
+{%- endmacro %}

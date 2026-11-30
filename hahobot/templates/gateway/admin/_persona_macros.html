@@ -1,0 +1,69 @@
+{% macro file_editor(title, desc_key, field_name) %}
+<label class="card stack editor-card">
+  <strong>{{ title }}</strong>
+  <div class="muted">{{ th(desc_key) }}</div>
+  <textarea name="{{ field_name }}" spellcheck="false">{{ values[title] }}</textarea>
+</label>
+{% endmacro %}
+
+{% macro scene_input(label_key, hint_key, field_name, value) %}
+<label class="stack">
+  <strong>{{ t(label_key) }}</strong>
+  <div class="muted">{{ th(hint_key) }}</div>
+  <input type="text" name="{{ field_name }}" value="{{ value }}" spellcheck="false">
+</label>
+{% endmacro %}
+
+{% macro scene_map_row(field_name, row) %}
+<div class="scene-map-row" data-scene-map-row>
+  <input type="text" name="{{ field_name }}_key" value="{{ row.get('key', '') }}" spellcheck="false">
+  <input type="text" name="{{ field_name }}_value" value="{{ row.get('value', '') }}" spellcheck="false">
+  <div class="scene-map-row-actions">
+    <button type="button" class="ghost" data-scene-map-move-up>{{ t("admin_provider_pool_move_up") }}</button>
+    <button type="button" class="ghost" data-scene-map-move-down>{{ t("admin_provider_pool_move_down") }}</button>
+    <button type="button" class="ghost" data-scene-map-remove>{{ t("admin_provider_pool_remove") }}</button>
+  </div>
+</div>
+{% endmacro %}
+
+{% macro scene_map_editor(label_key, hint_key, field_name, rows) %}
+<div class="stack">
+  <strong>{{ t(label_key) }}</strong>
+  <div class="muted">{{ th(hint_key) }}</div>
+  <div class="scene-map-editor" data-scene-map-editor>
+    <div class="scene-map-head">
+      <span>{{ t("admin_persona_scene_column_name") }}</span>
+      <span>{{ t("admin_persona_scene_column_value") }}</span>
+      <span>{{ t("admin_provider_pool_column_actions") }}</span>
+    </div>
+    <div class="scene-map-rows" data-scene-map-rows>
+      {% for row in rows %}{{ scene_map_row(field_name, row) }}{% endfor %}
+    </div>
+    <template data-scene-map-template>{{ scene_map_row(field_name, {}) }}</template>
+    <div class="actions provider-pool-actions">
+      <button type="button" class="ghost" data-scene-map-add>{{ t("admin_persona_scene_add_row") }}</button>
+    </div>
+  </div>
+</div>
+{% endmacro %}
+
+{% macro memory_card(title_key, summary) %}
+<section class="card stack">
+  <strong>{{ t(title_key) }}</strong>
+  <div class="stat-grid">
+    {% for label, count in [
+      ("admin_persona_memory_metadata_tagged", summary.tagged_bullets),
+      ("admin_persona_memory_metadata_last_verified", summary.with_last_verified),
+      ("admin_persona_memory_metadata_legacy_verify", summary.legacy_verify_markers),
+      ("admin_persona_memory_metadata_confidence_high", summary.high_confidence),
+      ("admin_persona_memory_metadata_confidence_medium", summary.medium_confidence),
+      ("admin_persona_memory_metadata_confidence_low", summary.low_confidence)
+    ] %}
+    <div class="stat-card"><span>{{ t(label) }}</span><strong>{{ count }}</strong></div>
+    {% endfor %}
+  </div>
+  {% if summary.tagged_bullets == 0 and summary.legacy_verify_markers == 0 %}
+  <div class="muted">{{ th("admin_persona_memory_metadata_empty") }}</div>
+  {% endif %}
+</section>
+{% endmacro %}

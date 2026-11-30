@@ -1,44 +1,67 @@
 {% extends "gateway/admin/base.html" %}
+{% from "gateway/admin/_persona_macros.html" import file_editor, scene_input, scene_map_editor, memory_card with context %}
 {% block page_body %}
 <div class="hero-grid">
   <div class="card stack spotlight">
-    <span class="eyebrow">{{ personas_nav_label }}</span>
+    <span class="eyebrow">{{ t("admin_nav_personas") }}</span>
     <h2 class="panel-title"><code>{{ persona_name }}</code></h2>
-    <div class="muted">{{ persona_label }}: <code>{{ persona_name }}</code></div>
-    <div class="muted">{{ directory_label }}: <code>{{ persona_root }}</code></div>
+    <div class="muted">{{ t("admin_persona_label") }}: <code>{{ persona_name }}</code></div>
+    <div class="muted">{{ t("admin_persona_directory_label") }}: <code>{{ persona_root }}</code></div>
   </div>
   <div class="card stack">
-    <span class="eyebrow">{{ save_persona_label }}</span>
-    <div class="muted">{{ persona_intro_html }}</div>
-    <div class="muted">{{ optional_hint_html }}</div>
-    <div class="muted">{{ migrate_desc_html }}</div>
+    <span class="eyebrow">{{ t("admin_button_save_persona") }}</span>
+    <div class="muted">{{ th("admin_persona_intro") }}</div>
+    <div class="muted">{{ th("admin_persona_optional_hint") }}</div>
+    <div class="muted">{{ th("admin_persona_migrate_desc") }}</div>
   </div>
 </div>
-{{ preview_card_html }}
-{{ scene_preview_card_html }}
-{{ metadata_card_html }}
+{% include "gateway/admin/_persona_migration.html" %}
+{% include "gateway/admin/_persona_preview.html" %}
+<section class="card stack">
+  <div class="section-head">
+    <h2>{{ t("admin_persona_memory_metadata_title") }}</h2>
+    <div class="muted">{{ th("admin_persona_memory_metadata_desc") }}</div>
+  </div>
+  <div class="editor-grid">
+    {{ memory_card("admin_persona_memory_metadata_profile_title", profile) }}
+    {{ memory_card("admin_persona_memory_metadata_insights_title", insights) }}
+  </div>
+  <div class="muted">{{ th("admin_persona_memory_metadata_example_desc") }}</div>
+  <pre class="code-block"><code>- Prefers short review loops. &lt;!-- hahobot-meta: confidence=high last_verified=2026-04-08 --&gt;</code></pre>
+</section>
 <form method="post" action="/admin/personas/{{ persona_name }}" class="stack" id="persona-form">
   {{ csrf_field }}
   <div class="editor-grid">
-    {{ primary_editor_cards_html }}
+    {{ file_editor("SOUL.md", "admin_persona_soul_desc", "soul_md") }}
+    {{ file_editor("USER.md", "admin_persona_user_desc", "user_md") }}
   </div>
   <div class="editor-grid">
-    {{ secondary_editor_cards_html }}
+    {{ file_editor("PROFILE.md", "admin_persona_profile_desc", "profile_md") }}
+    {{ file_editor("INSIGHTS.md", "admin_persona_insights_desc", "insights_md") }}
+    {{ file_editor("STYLE.md", "admin_persona_style_desc", "style_md") }}
   </div>
   <div class="editor-grid">
-    {{ tertiary_editor_cards_html }}
+    {{ file_editor("LORE.md", "admin_persona_lore_desc", "lore_md") }}
+    {{ file_editor("VOICE.json", "admin_persona_voice_desc", "voice_json") }}
+    <section class="card stack editor-card">
+      <strong>{{ t("admin_persona_scene_title") }}</strong>
+      <div class="muted">{{ th("admin_persona_scene_desc") }}</div>
+      {{ scene_input("admin_persona_scene_reference_label", "admin_persona_scene_reference_hint", "manifest_reference_image", manifest.reference_image) }}
+      {{ scene_map_editor("admin_persona_scene_references_label", "admin_persona_scene_references_hint", "manifest_reference_images", manifest.reference_images_rows) }}
+      {{ scene_map_editor("admin_persona_scene_prompts_label", "admin_persona_scene_prompts_hint", "manifest_scene_prompts", manifest.scene_prompts_rows) }}
+      {{ scene_map_editor("admin_persona_scene_captions_label", "admin_persona_scene_captions_hint", "manifest_scene_captions", manifest.scene_captions_rows) }}
+      {{ scene_input("admin_persona_scene_tags_label", "admin_persona_scene_tags_hint", "manifest_response_filter_tags", manifest.response_filter_tags) }}
+    </section>
   </div>
   <div class="editor-grid">
-    {{ manifest_editor_cards_html }}
+    {{ file_editor("st_manifest.json", "admin_persona_manifest_desc", "manifest_json") }}
   </div>
   <div class="card stack">
-    <div class="muted">{{ optional_hint_html }}</div>
+    <div class="muted">{{ th("admin_persona_optional_hint") }}</div>
     <div class="actions">
-      <button type="submit">{{ save_persona_label }}</button>
+      <button type="submit">{{ t("admin_button_save_persona") }}</button>
     </div>
   </div>
 </form>
-<script>
-{% include "gateway/admin/_scene_map_editor.js" %}
-</script>
+<script src="/admin/assets/scene-map-editor.js"></script>
 {% endblock %}

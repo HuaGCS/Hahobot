@@ -1,0 +1,109 @@
+{% macro field_label(field) -%}
+<span class="label-row tooltip-anchor" tabindex="0">
+  <span class="label">{{ t(field.label_key) }}</span>
+  {%- if field.restart_required -%}
+  <span class="pill restart">{{ t("admin_badge_restart_required") }}</span>
+  {%- else -%}
+  <span class="pill hot">{{ t("admin_badge_hot_reload") }}</span>
+  {% endif %}
+  <span class="tooltip-trigger" aria-hidden="true">?</span>
+  <span class="tooltip-card">{{ th(field.label_key.removesuffix("_label") ~ "_tooltip") }}</span>
+</span>
+{%- endmacro %}
+
+{% macro hint(field) -%}
+{% if field.hint_key %}<div class="hint">{{ th(field.hint_key) }}</div>{% endif %}
+{%- endmacro %}
+
+{% macro provider_row(name, provider='', model='') -%}
+<div class="provider-pool-row" data-provider-pool-row>
+  <select name="{{ name }}_provider">
+    <option value="">{{ t("admin_option_select_provider") }}</option>
+    {% for option in provider_names %}
+    <option value="{{ option }}"{% if option == provider %} selected{% endif %}>{{ option }}</option>
+    {% endfor %}
+  </select>
+  <input type="text" name="{{ name }}_model" value="{{ model }}">
+  <div class="provider-pool-row-actions">
+    <button type="button" class="ghost provider-pool-move" data-provider-pool-move-up>{{ t("admin_provider_pool_move_up") }}</button>
+    <button type="button" class="ghost provider-pool-move" data-provider-pool-move-down>{{ t("admin_provider_pool_move_down") }}</button>
+    <button type="button" class="ghost provider-pool-remove" data-provider-pool-remove>{{ t("admin_provider_pool_remove") }}</button>
+  </div>
+</div>
+{%- endmacro %}
+
+{% macro provider_pool(field, value) -%}
+<div class="field full">
+  {{ field_label(field) }}
+  <div class="provider-pool-editor" data-provider-pool-editor>
+    <div class="provider-pool-head">
+      <span>{{ t("admin_provider_pool_column_provider") }}</span>
+      <span>{{ t("admin_provider_pool_column_model") }}</span>
+      <span>{{ t("admin_provider_pool_column_actions") }}</span>
+    </div>
+    <div class="provider-pool-rows" data-provider-pool-rows>
+      {% for row in pool_rows(value) %}{{ provider_row(field.name, row.provider, row.model) }}{% endfor %}
+    </div>
+    <template data-provider-pool-template>{{ provider_row(field.name) }}</template>
+    <div class="actions provider-pool-actions">
+      <button type="button" class="ghost" data-provider-pool-add>{{ t("admin_provider_pool_add") }}</button>
+    </div>
+  </div>
+  {{ hint(field) }}
+</div>
+{%- endmacro %}
+
+{% macro model_picker(field, value) -%}
+<div class="model-picker" data-model-field data-provider-field="agents_defaults_provider"
+     data-loading-text="{{ t('admin_config_model_fetching') }}"
+     data-count-text="{{ t('admin_config_model_count') }}"
+     data-error-text="{{ t('admin_config_model_error') }}">
+  <input type="text" name="{{ field.name }}" value="{{ value }}"
+         list="{{ field.name }}__models" autocomplete="off"{% if field.placeholder %} placeholder="{{ field.placeholder }}"{% endif %}>
+  <datalist id="{{ field.name }}__models"></datalist>
+  {% if model_providers %}
+  <select data-model-provider aria-label="provider">
+    {% for name in model_providers %}
+    <option value="{{ name }}"{% if name == selected_provider %} selected{% endif %}>{{ name }}</option>
+    {% endfor %}
+  </select>
+  {% endif %}
+  <button type="button" class="ghost" data-fetch-models>{{ t("admin_config_model_fetch") }}</button>
+  <span class="model-picker-status muted" data-model-status></span>
+</div>
+{%- endmacro %}
+
+{% macro config_field(name) -%}
+{% set field = fields[name] %}
+{% set value = values[name] %}
+{% if field.kind == "bool" %}
+<div class="field">
+  <input type="hidden" name="__bool_fields" value="{{ name }}">
+  <label class="toggle"><input type="checkbox" name="{{ name }}" value="1"{% if value %} checked{% endif %}>{{ field_label(field) }}</label>
+  {{ hint(field) }}
+</div>
+{% elif field.kind == "provider_pool_targets" %}
+{{ provider_pool(field, value) }}
+{% else %}
+<label class="field{% if field.kind in ('textarea', 'json') %} full{% endif %}">
+  {{ field_label(field) }}
+  {% if field.kind in ("textarea", "json") %}
+  <textarea name="{{ name }}" rows="{{ [3, field.rows]|max }}" spellcheck="false">{{ value }}</textarea>
+  {% elif field.kind == "model" %}
+  {{ model_picker(field, value) }}
+  {% elif field.kind == "select" %}
+  <select name="{{ name }}">
+    {% for option in field.options %}
+    <option value="{{ option }}"{% if option == value|string %} selected{% endif %}>{{ option or t("admin_option_default") }}</option>
+    {% endfor %}
+    {% if value|string not in field.options %}
+    <option value="{{ value }}" selected>{{ (value|string) or t("admin_option_default") }}</option>
+    {% endif %}
+  </select>
+  {% else %}
+  <input type="{{ 'number' if field.kind in ('int', 'float') else 'text' }}" name="{{ name }}" value="{{ value }}"{% if field.kind == "float" %} step="any"{% endif %}{% if field.placeholder %} placeholder="{{ field.placeholder }}"{% endif %}>
+  {% endif %}
+  {{ hint(field) }}
+</label>
+{% endif %}
+{%- endmacro %}

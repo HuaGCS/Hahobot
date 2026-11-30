@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-import hahobot.agent.memory as memory_module
+import hahobot.agent.consolidator as consolidator_module
 from hahobot.agent.loop import AgentLoop
 from hahobot.bus.queue import MessageBus
 from hahobot.providers.base import LLMResponse
@@ -55,7 +55,7 @@ async def test_prompt_above_threshold_triggers_consolidation(tmp_path, monkeypat
         {"role": "user", "content": "u2", "timestamp": "2026-01-01T00:00:02"},
     ]
     loop.sessions.save(session)
-    monkeypatch.setattr(memory_module, "estimate_message_tokens", lambda _message: 500)
+    monkeypatch.setattr(consolidator_module, "estimate_message_tokens", lambda _message: 500)
 
     await loop.process_direct("hello", session_key="cli:test")
 
@@ -81,7 +81,9 @@ async def test_prompt_above_threshold_archives_until_next_user_boundary(
 
     token_map = {"u1": 120, "a1": 120, "u2": 120, "a2": 120, "u3": 120}
     monkeypatch.setattr(
-        memory_module, "estimate_message_tokens", lambda message: token_map[message["content"]]
+        consolidator_module,
+        "estimate_message_tokens",
+        lambda message: token_map[message["content"]],
     )
 
     await loop.consolidator.maybe_consolidate_by_tokens(session)
@@ -120,7 +122,7 @@ async def test_consolidation_loops_until_target_met(tmp_path, monkeypatch) -> No
         return (80, "test")
 
     loop.consolidator.estimate_session_prompt_tokens = mock_estimate  # type: ignore[method-assign]
-    monkeypatch.setattr(memory_module, "estimate_message_tokens", lambda _m: 100)
+    monkeypatch.setattr(consolidator_module, "estimate_message_tokens", lambda _m: 100)
 
     await loop.consolidator.maybe_consolidate_by_tokens(session)
 
@@ -159,7 +161,7 @@ async def test_consolidation_continues_below_trigger_until_half_target(
         return (80, "test")
 
     loop.consolidator.estimate_session_prompt_tokens = mock_estimate  # type: ignore[method-assign]
-    monkeypatch.setattr(memory_module, "estimate_message_tokens", lambda _m: 100)
+    monkeypatch.setattr(consolidator_module, "estimate_message_tokens", lambda _m: 100)
 
     await loop.consolidator.maybe_consolidate_by_tokens(session)
 
@@ -194,7 +196,7 @@ async def test_preflight_consolidation_before_llm_call(tmp_path, monkeypatch) ->
         {"role": "user", "content": "u2", "timestamp": "2026-01-01T00:00:02"},
     ]
     loop.sessions.save(session)
-    monkeypatch.setattr(memory_module, "estimate_message_tokens", lambda _m: 500)
+    monkeypatch.setattr(consolidator_module, "estimate_message_tokens", lambda _m: 500)
 
     call_count = [0]
 

@@ -6,6 +6,7 @@ import hmac
 import json
 import secrets
 from datetime import datetime
+from functools import partial
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -107,6 +108,7 @@ def _t(request: web.Request, key: str, **kwargs: Any) -> str:
 
 
 def _th(request: web.Request, key: str, **kwargs: Any) -> str:
+    """Render bundled locale markup with escaped substitution values."""
     safe_kwargs = {name: escape(str(value)) for name, value in kwargs.items()}
     return _t(request, key, **safe_kwargs)
 
@@ -270,6 +272,8 @@ def _page(
     html = render_html_template(
         template_name,
         title=title,
+        t=partial(_t, request),
+        th=lambda key, **values: Markup(_th(request, key, **values)),
         brand=_t(request, "admin_brand"),
         csrf_field=_csrf_field(request),
         heading_text=heading_text,

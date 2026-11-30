@@ -530,9 +530,7 @@ async def test_gateway_admin_uses_default_chinese_theme_and_visual_config_save(
         'agents.defaults.provider</span><span class="pill restart">需重启</span>'
         in config_page.text
     )
-    assert "color-scheme: light dark" in config_page.text
-    # Admin shares the chat WebUI theme: dark by default with a light override.
-    assert "@media (prefers-color-scheme: light)" in config_page.text
+    assert 'href="/admin/assets/admin.css"' in config_page.text
 
     commands_page = await _call_route(
         app,
@@ -1936,6 +1934,45 @@ async def test_weixin_poll_discards_confirmation_after_session_ends(
     assert not (tmp_path / "weixin" / "account.json").exists()
 
 
+@pytest.mark.parametrize("language", ["zh", "en"])
+async def test_persona_editor_round_trips_text_and_scene_attributes(tmp_path, language):
+    from lxml import html
+
+    from hahobot.gateway.admin.security import _build_session_cookie
+
+    workspace = tmp_path / "workspace"
+    config_path = tmp_path / "config.json"
+    config = Config()
+    config.gateway.admin.enabled = True
+    config.gateway.admin.auth_key = "test-key"
+    save_config(config, config_path)
+    persona_root = workspace / "personas" / "Aria"
+    manifest = persona_root / ".hahobot" / "st_manifest.json"
+    manifest.parent.mkdir(parents=True)
+    value = 'Review <draft> with "Ada" & Nino'
+    (persona_root / "SOUL.md").write_text(value)
+    manifest.write_text(json.dumps({"scene_prompts": {"daily": value}}))
+
+    app = create_http_app(config_path=config_path, workspace=workspace)
+    response = await _call_route(
+        app,
+        "GET",
+        "/admin/personas/Aria",
+        cookies={
+            "hahobot_admin_session": _build_session_cookie("test-key"),
+            "hahobot_admin_lang": language,
+        },
+    )
+    assert response.status == 200
+    dom = html.fromstring(response.text)
+    assert dom.xpath('string(//textarea[@name="soul_md"])') == value
+    assert dom.xpath('//input[@name="manifest_scene_prompts_value"]/@value') == [value, ""]
+    assert not dom.xpath("//draft")
+    forms = dom.xpath('//form[@method="post"]')
+    assert forms
+    assert all(form.xpath('.//input[@name="csrf_token"]/@value') for form in forms)
+
+
 @pytest.mark.asyncio
 async def test_gateway_admin_persona_editor_updates_files(tmp_path: Path) -> None:
     config_path = tmp_path / "config.json"
@@ -2668,8 +2705,7 @@ async def test_admin_config_tabs_and_provider_add_by_type(tmp_path: Path) -> Non
     page = await _call_route(app, "GET", "/admin/config", cookies={"hahobot_admin_session": cookie})
     assert page.status == 200
     text = page.text
-    # Tabbed layout: the tab script is inlined and flips sections to single-visible.
-    assert "tabs-enabled" in text
+    assert 'src="/admin/assets/config-tabs.js"' in text
     assert 'class="jump-link"' in text
     # Provider "add by type": an add-select is present and unconfigured providers
     # render hidden while the configured one stays open.
@@ -2677,3 +2713,32 @@ async def test_admin_config_tabs_and_provider_add_by_type(tmp_path: Path) -> Non
     assert 'class="provider-add"' in text
     assert re.search(r'data-provider-group="openrouter"[^>]*\sopen', text)
     assert re.search(r'data-provider-group="openai"[^>]*\shidden', text)
+
+
+@pytest.mark.asyncio
+async def test_config_template_preserves_escaped_path_and_form_values(tmp_path):
+    from lxml import html
+
+    config_path = tmp_path / "instance & <local>.json"
+    model = 'team/<draft> "a&b"'
+    config = Config()
+    config.gateway.admin.enabled = True
+    config.gateway.admin.auth_key = "local-test"
+    config.agents.defaults.model = model
+    save_config(config, config_path)
+    app = create_http_app(config_path=config_path, workspace=tmp_path)
+    login = await _call_route(
+        app, "POST", "/admin/login", data={"auth_key": "local-test", "next": "/admin/config"}
+    )
+    page = await _call_route(
+        app,
+        "GET",
+        "/admin/config",
+        cookies={"hahobot_admin_session": login.cookies["hahobot_admin_session"].value},
+    )
+    assert page.status == 200
+    dom = html.fromstring(page.text)
+    assert str(config_path) in dom.xpath('//p[@class="muted"]/code/text()')
+    assert dom.xpath('//input[@name="agents_defaults_model"]/@value') == [model]
+    raw = dom.xpath('//textarea[@name="config_json"]/text()')[0]
+    assert json.loads(raw)["agents"]["defaults"]["model"] == model

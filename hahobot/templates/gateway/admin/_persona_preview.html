@@ -1,0 +1,62 @@
+<section class="card stack">
+  <div class="section-head">
+    <h2>{{ t("admin_persona_scene_preview_title") }}</h2>
+    <div class="muted">{{ th("admin_persona_scene_preview_desc") }}</div>
+  </div>
+  <form method="post" action="/admin/personas/{{ persona_name }}/scene-preview" class="stack">
+    {{ csrf_field }}
+    <div class="field-grid">
+      <label class="field">
+        <span class="label">{{ t("admin_persona_scene_preview_scene_label") }}</span>
+        <select name="scene_name">
+          {% for name in scene_options %}
+          <option value="{{ name }}"{% if name == preview_form.scene_name %} selected{% endif %}>{{ name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field full">
+        <span class="label">{{ t("admin_persona_scene_preview_brief_label") }}</span>
+        <input type="text" name="scene_brief" value="{{ preview_form.get('scene_brief', '') }}" spellcheck="false">
+      </label>
+    </div>
+    <div class="actions">
+      <button type="submit">{{ t("admin_persona_scene_preview_generate") }}</button>
+    </div>
+  </form>
+  {% if preview_error %}
+  <div class="notice error">{{ preview_error }}</div>
+  {% elif show_template_form %}
+  <div class="stack">
+    {% if preview %}
+    <div class="muted"><strong>{{ t("admin_persona_scene_preview_caption_label") }}</strong>: {{ preview.caption }}</div>
+    <div class="muted"><strong>{{ t("admin_persona_scene_preview_path_label") }}</strong>: <code>{{ preview.image_path }}</code></div>
+    {% if preview.image_data_url %}
+    <div class="qr-preview"><img src="{{ preview.image_data_url }}" alt="{{ preview.caption }}"></div>
+    {% endif %}
+    {% endif %}
+    {% if template_error %}<div class="notice error">{{ template_error }}</div>{% endif %}
+    <form method="post" action="/admin/personas/{{ persona_name }}/scene-template-save" class="stack">
+      {{ csrf_field }}
+      <input type="hidden" name="preview_scene_name" value="{{ preview_form.get('scene_name', '') }}">
+      <input type="hidden" name="preview_scene_brief" value="{{ preview_form.get('scene_brief', '') }}">
+      <div class="field-grid">
+        <label class="field">
+          <span class="label">{{ t("admin_persona_scene_template_name_label") }}</span>
+          <input type="text" name="scene_name" value="{{ template_form.get('scene_name', '') }}" spellcheck="false">
+        </label>
+        <label class="field full">
+          <span class="label">{{ t("admin_persona_scene_template_prompt_label") }}</span>
+          <textarea name="scene_prompt" rows="4" spellcheck="false">{{ template_form.get("scene_prompt", "") }}</textarea>
+        </label>
+        <label class="field full">
+          <span class="label">{{ t("admin_persona_scene_template_caption_label") }}</span>
+          <textarea name="scene_caption" rows="3" spellcheck="false">{{ template_form.get("scene_caption", "") }}</textarea>
+        </label>
+      </div>
+      <div class="actions">
+        <button type="submit" class="ghost">{{ t("admin_persona_scene_template_save") }}</button>
+      </div>
+    </form>
+  </div>
+  {% endif %}
+</section>

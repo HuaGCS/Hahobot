@@ -9,6 +9,7 @@ from aiohttp import web
 
 from hahobot.agent.tools.image_gen import ImageGenTool
 from hahobot.config.loader import load_runtime_config
+from hahobot.gateway.admin.assets import admin_asset
 from hahobot.gateway.admin.base import _admin_login_page, _admin_login_submit, _admin_logout
 from hahobot.gateway.admin.config_view import (
     _admin_config_models,
@@ -97,6 +98,7 @@ def register_admin_routes(
         app[_ADMIN_RESTART_RUNTIME_KEY] = restart_runtime
     if subagent_manager is not None:
         app[_ADMIN_SUBAGENT_MANAGER_KEY] = subagent_manager
+    app.router.add_get("/admin/assets/{name}", admin_asset)
     app.router.add_get("/admin", _admin_index)
     app.router.add_get("/admin/login", _admin_login_page)
     app.router.add_post("/admin/login", _admin_login_submit)

@@ -396,3 +396,17 @@ class TestLegacyHistoryMigration:
         assert entries[0]["timestamp"] == "2026-04-01 10:00"
         assert "Broken" in entries[0]["content"]
         assert "migration." in entries[0]["content"]
+
+
+def test_memory_facade_preserves_module_and_legacy_sdk_exports():
+    from nanobot.agent import memory as legacy
+
+    from hahobot.agent import consolidator, dream, memory, memory_store
+
+    assert legacy is memory
+    assert memory.MemoryStore is memory_store.MemoryStore
+    assert memory.Consolidator is memory.MemoryConsolidator is consolidator.Consolidator
+    assert memory.Dream is dream.Dream
+    assert memory.migrate_legacy_memory_file is memory_store.migrate_legacy_memory_file
+    assert memory.migrate_legacy_memory_workspace is memory_store.migrate_legacy_memory_workspace
+    assert memory._format_new_facts_as_fragments is memory_store._format_new_facts_as_fragments

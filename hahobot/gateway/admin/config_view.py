@@ -6,7 +6,7 @@ import json
 import re
 import shlex
 from collections.abc import Awaitable, Callable
-from html import escape
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -20,7 +20,6 @@ from hahobot.gateway.admin.base import (
     _current_config_path,
     _load_current_config,
     _load_raw_config_data,
-    _markup,
     _page,
     _pretty_json,
     _redirect,
@@ -28,7 +27,6 @@ from hahobot.gateway.admin.base import (
     _runtime_workspace,
     _save_raw_config_data,
     _t,
-    _th,
 )
 from hahobot.gateway.admin.constants import (
     _ADMIN_RELOAD_RUNTIME_KEY,
@@ -53,7 +51,6 @@ from hahobot.gateway.admin.field_specs import (
     _PROVIDER_POOL_CONFIG_FIELD_NAMES,
     ConfigFieldSpec,
 )
-from hahobot.gateway.admin.security import _csrf_field
 
 # Field kinds whose render value can be derived generically from the config
 # model by walking ``ConfigFieldSpec.path``. Everything else (provider pool
@@ -581,90 +578,9 @@ def _restart_command(request: web.Request, process: str) -> str:
     return f"hahobot {process} --config {config_path}"
 
 
-def _restart_field_list(request: web.Request, fields: tuple[ConfigFieldSpec, ...]) -> str:
-    return "".join(
-        "<li>"
-        f"<span>{escape(_t(request, field.label_key))}</span> "
-        f"<code>{escape('.'.join(field.path))}</code>"
-        "</li>"
-        for field in fields
-    )
-
-
-def _render_restart_card(request: web.Request) -> str:
-    pending = _pending_restart_fields(request)
-    if not pending:
-        return ""
-
-    gateway_fields = tuple(field for field in pending if _restart_scope(field) == "gateway")
-    serve_fields = tuple(field for field in pending if _restart_scope(field) == "serve")
-    parts = [
-        '<section class="card stack restart-card">',
-        f"<h2>{escape(_t(request, 'admin_config_restart_pending_title'))}</h2>",
-        f'<p class="muted">{_th(request, "admin_config_restart_pending_desc", count=len(pending))}</p>',
-    ]
-    if gateway_fields:
-        parts.extend(
-            [
-                f"<h3>{escape(_t(request, 'admin_config_restart_gateway_heading'))}</h3>",
-                f'<p class="muted">{_th(request, "admin_config_restart_gateway_desc")}</p>',
-                f'<ul class="detail-list restart-change-list">{_restart_field_list(request, gateway_fields)}</ul>',
-                '<div class="restart-command"><code>'
-                f"{escape(_restart_command(request, 'gateway'))}</code></div>",
-            ]
-        )
-        if _restart_runtime_callback(request) is not None:
-            parts.extend(
-                [
-                    '<form method="post" action="/admin/restart" class="actions">',
-                    _csrf_field(request),
-                    f'<button type="submit">{escape(_t(request, "admin_config_restart_gateway_button"))}</button>',
-                    "</form>",
-                ]
-            )
-        else:
-            parts.append(
-                f'<div class="notice error">{_th(request, "admin_config_restart_gateway_unavailable")}</div>'
-            )
-    if serve_fields:
-        parts.extend(
-            [
-                f"<h3>{escape(_t(request, 'admin_config_restart_serve_heading'))}</h3>",
-                f'<p class="muted">{_th(request, "admin_config_restart_serve_desc")}</p>',
-                f'<ul class="detail-list restart-change-list">{_restart_field_list(request, serve_fields)}</ul>',
-                '<div class="restart-command"><code>'
-                f"{escape(_restart_command(request, 'serve'))}</code></div>",
-            ]
-        )
-    parts.append("</section>")
-    return "".join(parts)
-
-
 def _config_section_id(title_key: str) -> str:
     slug = title_key.removeprefix("admin_config_section_").removesuffix("_title")
     return f"section-{slug}"
-
-
-def _render_field_chrome(request: web.Request, field: ConfigFieldSpec) -> tuple[str, str]:
-    label = escape(_t(request, field.label_key))
-    tooltip_key = field.label_key.removesuffix("_label") + "_tooltip"
-    badge_class = "restart" if field.restart_required else "hot"
-    badge_key = (
-        "admin_badge_restart_required" if field.restart_required else "admin_badge_hot_reload"
-    )
-    runtime_badge = f'<span class="pill {badge_class}">{escape(_t(request, badge_key))}</span>'
-    label_row = (
-        '<span class="label-row tooltip-anchor" tabindex="0">'
-        f'<span class="label">{label}</span>'
-        f"{runtime_badge}"
-        '<span class="tooltip-trigger" aria-hidden="true">?</span>'
-        f'<span class="tooltip-card">{_th(request, tooltip_key)}</span>'
-        "</span>"
-    )
-    hint = ""
-    if field.hint_key:
-        hint = f'<div class="hint">{_th(request, field.hint_key)}</div>'
-    return label_row, hint
 
 
 def _provider_pool_rows(value: Any) -> list[dict[str, str]]:
@@ -680,81 +596,6 @@ def _provider_pool_rows(value: Any) -> list[dict[str, str]]:
                 }
             )
     return rows or [{"provider": "", "model": ""}]
-
-
-def _provider_pool_options_html(request: web.Request, selected: str) -> str:
-    from hahobot.providers.registry import PROVIDERS
-
-    options = [f'<option value="">{escape(_t(request, "admin_option_select_provider"))}</option>']
-    for spec in PROVIDERS:
-        is_selected = " selected" if spec.name == selected else ""
-        options.append(
-            f'<option value="{escape(spec.name)}"{is_selected}>{escape(spec.name)}</option>'
-        )
-    return "".join(options)
-
-
-def _render_provider_pool_row(
-    request: web.Request,
-    *,
-    field_name: str,
-    row: dict[str, str],
-) -> str:
-    provider_options = _provider_pool_options_html(request, row.get("provider", ""))
-    model_value = escape(row.get("model", ""))
-    return (
-        '<div class="provider-pool-row" data-provider-pool-row>'
-        f'<select name="{escape(field_name)}_provider">{provider_options}</select>'
-        f'<input type="text" name="{escape(field_name)}_model" value="{model_value}">'
-        '<div class="provider-pool-row-actions">'
-        f'<button type="button" class="ghost provider-pool-move" data-provider-pool-move-up>'
-        f"{escape(_t(request, 'admin_provider_pool_move_up'))}</button>"
-        f'<button type="button" class="ghost provider-pool-move" data-provider-pool-move-down>'
-        f"{escape(_t(request, 'admin_provider_pool_move_down'))}</button>"
-        f'<button type="button" class="ghost provider-pool-remove" data-provider-pool-remove>'
-        f"{escape(_t(request, 'admin_provider_pool_remove'))}</button>"
-        "</div>"
-        "</div>"
-    )
-
-
-def _render_provider_pool_targets_field(
-    request: web.Request,
-    field: ConfigFieldSpec,
-    value: Any,
-) -> str:
-    label_row, hint = _render_field_chrome(request, field)
-    rows_html = "".join(
-        _render_provider_pool_row(request, field_name=field.name, row=row)
-        for row in _provider_pool_rows(value)
-    )
-    template_row = _render_provider_pool_row(
-        request,
-        field_name=field.name,
-        row={"provider": "", "model": ""},
-    )
-    return f"""
-        <div class="field full">
-          {label_row}
-          <div class="provider-pool-editor" data-provider-pool-editor>
-            <div class="provider-pool-head">
-              <span>{escape(_t(request, "admin_provider_pool_column_provider"))}</span>
-              <span>{escape(_t(request, "admin_provider_pool_column_model"))}</span>
-              <span>{escape(_t(request, "admin_provider_pool_column_actions"))}</span>
-            </div>
-            <div class="provider-pool-rows" data-provider-pool-rows>
-              {rows_html}
-            </div>
-            <template data-provider-pool-template>{template_row}</template>
-            <div class="actions provider-pool-actions">
-              <button type="button" class="ghost" data-provider-pool-add>
-                {escape(_t(request, "admin_provider_pool_add"))}
-              </button>
-            </div>
-          </div>
-          {hint}
-        </div>
-    """
 
 
 def _visual_value_present(value: Any) -> bool:
@@ -853,38 +694,42 @@ def _provider_header_count(raw_value: Any) -> int | None:
     return None
 
 
-def _render_provider_group_chip(
-    text: str,
-    *,
-    code: bool = False,
-    title: str | None = None,
-) -> str:
-    css_class = "provider-group-chip code" if code else "provider-group-chip"
-    title_attr = f' title="{escape(title)}"' if title else ""
-    content = f"<code>{escape(text)}</code>" if code else escape(text)
-    return f'<span class="{css_class}"{title_attr}>{content}</span>'
+@dataclass(frozen=True)
+class _SummaryChip:
+    text: str
+    title: str | None = None
 
 
-def _render_provider_group_summary(
+@dataclass(frozen=True)
+class _ConfigGroup:
+    key: str
+    title_key: str
+    desc_key: str
+    field_names: tuple[str, ...]
+    configured: bool
+    summary: list[_SummaryChip]
+    multi: bool = False
+
+
+def _provider_group_summary(
     request: web.Request,
     *,
     group_key: str,
     field_names: tuple[str, ...],
     values: dict[str, Any],
-) -> str:
-    items: list[str] = []
+) -> list[_SummaryChip]:
+    items: list[_SummaryChip] = []
     api_key_name = f"providers_{group_key}_api_key"
     api_base_name = f"providers_{group_key}_api_base"
 
     if api_key_name in field_names and _visual_value_present(values.get(api_key_name)):
-        items.append(_render_provider_group_chip(_t(request, "admin_provider_group_meta_api_key")))
+        items.append(_SummaryChip(_t(request, "admin_provider_group_meta_api_key")))
 
     api_base_value = str(values.get(api_base_name, "")).strip()
     if api_base_name in field_names and api_base_value:
         items.append(
-            _render_provider_group_chip(
+            _SummaryChip(
                 _compact_provider_url(api_base_value),
-                code=True,
                 title=api_base_value,
             )
         )
@@ -893,139 +738,34 @@ def _render_provider_group_summary(
         header_count = _provider_header_count(values.get("providers_custom_extra_headers", ""))
         if header_count:
             items.append(
-                _render_provider_group_chip(
-                    _t(request, "admin_provider_group_meta_headers", count=header_count)
-                )
+                _SummaryChip(_t(request, "admin_provider_group_meta_headers", count=header_count))
             )
         elif header_count is None and _visual_value_present(
             values.get("providers_custom_extra_headers")
         ):
-            items.append(
-                _render_provider_group_chip(
-                    _t(request, "admin_provider_group_meta_headers_present")
-                )
-            )
+            items.append(_SummaryChip(_t(request, "admin_provider_group_meta_headers_present")))
 
     if not items:
         configured_count = _provider_group_configured_count(values, field_names)
         if configured_count:
             items.append(
-                _render_provider_group_chip(
+                _SummaryChip(
                     _t(request, "admin_provider_group_meta_fields", count=configured_count)
                 )
             )
 
-    if not items:
-        return ""
-    return (
-        f'<div class="provider-group-meta" data-provider-group-meta="{escape(group_key)}">'
-        f"{''.join(items)}"
-        "</div>"
-    )
+    return items
 
 
-def _render_provider_group_details(
-    request: web.Request,
-    *,
-    group_key: str,
-    title_key: str,
-    desc_key: str,
-    field_names: tuple[str, ...],
-    values: dict[str, Any],
-    configured: bool,
-) -> str:
-    """Render one provider credential group. Unconfigured groups render hidden and
-    are surfaced on demand by the add-by-type select."""
-    open_attr = " open" if configured else ""
-    hidden_attr = "" if configured else " hidden"
-    status_key = "admin_provider_group_configured" if configured else "admin_provider_group_empty"
-    status_class = "pill hot" if configured else "pill"
-    fields = "".join(
-        _render_config_field(request, _CONFIG_FIELD_MAP[field_name], values[field_name])
-        for field_name in field_names
-    )
-    summary = _render_provider_group_summary(
-        request,
-        group_key=group_key,
-        field_names=field_names,
-        values=values,
-    )
-    return (
-        f'<details class="provider-group" data-provider-group="{escape(group_key)}"'
-        f"{open_attr}{hidden_attr}>"
-        "<summary>"
-        '<div class="provider-group-top">'
-        f'<h3 class="provider-group-title">{escape(_t(request, title_key))}</h3>'
-        f'<span class="{status_class}">{escape(_t(request, status_key))}</span>'
-        "</div>"
-        f'<div class="provider-group-desc">{_th(request, desc_key)}</div>'
-        f"{summary}"
-        "</summary>"
-        '<div class="provider-group-body">'
-        f'<div class="provider-group-fields">{fields}</div>'
-        "</div>"
-        "</details>"
-    )
-
-
-def _render_provider_add_select(request: web.Request, unconfigured: list[tuple[str, str]]) -> str:
-    """The 'add a provider by type' picker for not-yet-configured providers."""
-    if not unconfigured:
-        return ""
-    options = [f'<option value="">{escape(_t(request, "admin_provider_add_placeholder"))}</option>']
-    for group_key, title_key in unconfigured:
-        options.append(
-            f'<option value="{escape(group_key)}">{escape(_t(request, title_key))}</option>'
-        )
-    return (
-        '<div class="provider-add">'
-        f'<label class="muted">{escape(_t(request, "admin_provider_add_label"))}</label>'
-        f"<select data-add-provider>{''.join(options)}</select>"
-        "</div>"
-    )
-
-
-def _render_provider_groups_section(
-    request: web.Request,
-    *,
-    values: dict[str, Any],
-) -> str:
-    configured_groups: list[str] = []
-    hidden_groups: list[str] = []
-    unconfigured: list[tuple[str, str]] = []
-    for group_key, title_key, desc_key, field_names in _PROVIDER_CONFIG_GROUPS:
-        configured = _provider_group_is_configured(values, field_names)
-        details = _render_provider_group_details(
-            request,
-            group_key=group_key,
-            title_key=title_key,
-            desc_key=desc_key,
-            field_names=field_names,
-            values=values,
-            configured=configured,
-        )
-        if configured:
-            configured_groups.append(details)
-        else:
-            hidden_groups.append(details)
-            unconfigured.append((group_key, title_key))
-    add_select = _render_provider_add_select(request, unconfigured)
-    return (
-        '<div class="provider-groups">'
-        f"{''.join(configured_groups)}{''.join(hidden_groups)}{add_select}"
-        "</div>"
-    )
-
-
-def _render_channel_group_summary(
+def _channel_group_summary(
     request: web.Request,
     *,
     group_key: str,
     field_names: tuple[str, ...],
     values: dict[str, Any],
-) -> str:
+) -> list[_SummaryChip]:
     items = [
-        _render_provider_group_chip(
+        _SummaryChip(
             _t(
                 request,
                 "admin_channel_group_meta_enabled"
@@ -1036,7 +776,7 @@ def _render_channel_group_summary(
     ]
     if _channel_group_mode(values, group_key) == "multi":
         items.append(
-            _render_provider_group_chip(
+            _SummaryChip(
                 _t(
                     request,
                     "admin_channel_group_meta_instances",
@@ -1052,9 +792,8 @@ def _render_channel_group_summary(
             if not raw_value:
                 continue
             items.append(
-                _render_provider_group_chip(
+                _SummaryChip(
                     _compact_provider_url(raw_value),
-                    code=True,
                     title=raw_value,
                 )
             )
@@ -1067,79 +806,42 @@ def _render_channel_group_summary(
         )
         if configured_count:
             items.append(
-                _render_provider_group_chip(
-                    _t(request, "admin_channel_group_meta_fields", count=configured_count)
-                )
+                _SummaryChip(_t(request, "admin_channel_group_meta_fields", count=configured_count))
             )
-    return (
-        f'<div class="provider-group-meta" data-channel-group-meta="{escape(group_key)}">'
-        f"{''.join(items)}"
-        "</div>"
-    )
+    return items
 
 
-def _render_channel_groups_section(
-    request: web.Request,
-    *,
-    values: dict[str, Any],
-) -> str:
-    groups = []
-    for group_key, title_key, desc_key, field_names in _CHANNEL_CONFIG_GROUPS:
-        is_multi = _channel_group_mode(values, group_key) == "multi"
-        configured = _channel_group_is_configured(
-            values,
-            group_key=group_key,
-            field_names=field_names,
+def _config_groups(
+    request: web.Request, values: dict[str, Any]
+) -> tuple[list[_ConfigGroup], list[_ConfigGroup]]:
+    providers = [
+        _ConfigGroup(
+            key,
+            title,
+            desc,
+            names,
+            _provider_group_is_configured(values, names),
+            _provider_group_summary(request, group_key=key, field_names=names, values=values),
         )
-        open_attr = " open" if configured or is_multi else ""
-        status_key = (
-            "admin_channel_group_multi_instance"
-            if is_multi
-            else "admin_channel_group_single_instance"
+        for key, title, desc, names in _PROVIDER_CONFIG_GROUPS
+    ]
+    providers.sort(key=lambda group: not group.configured)
+    channels = [
+        _ConfigGroup(
+            key,
+            title,
+            desc,
+            names,
+            _channel_group_is_configured(values, group_key=key, field_names=names),
+            _channel_group_summary(request, group_key=key, field_names=names, values=values),
+            multi=_channel_group_mode(values, key) == "multi",
         )
-        status_class = "pill restart" if is_multi else "pill"
-        if is_multi:
-            fields = f'<div class="notice">{_th(request, "admin_channel_group_multi_instance_notice", path=f"channels.{group_key}.instances")}</div>'
-        else:
-            fields = (
-                '<div class="provider-group-fields">'
-                + "".join(
-                    _render_config_field(request, _CONFIG_FIELD_MAP[field_name], values[field_name])
-                    for field_name in field_names
-                )
-                + "</div>"
-            )
-            if group_key == "weixin":
-                fields += (
-                    '<div class="actions">'
-                    f'<a class="nav-link active" href="/admin/weixin">{escape(_t(request, "admin_weixin_open_from_config"))}</a>'
-                    "</div>"
-                )
-        summary = _render_channel_group_summary(
-            request,
-            group_key=group_key,
-            field_names=field_names,
-            values=values,
-        )
-        groups.append(
-            f'<details class="provider-group" data-channel-group="{escape(group_key)}"{open_attr}>'
-            "<summary>"
-            '<div class="provider-group-top">'
-            f'<h3 class="provider-group-title">{escape(_t(request, title_key))}</h3>'
-            f'<span class="{status_class}">{escape(_t(request, status_key))}</span>'
-            "</div>"
-            f'<div class="provider-group-desc">{_th(request, desc_key)}</div>'
-            f"{summary}"
-            "</summary>"
-            '<div class="provider-group-body">'
-            f"{fields}"
-            "</div>"
-            "</details>"
-        )
-    return f'<div class="provider-groups">{"".join(groups)}</div>'
+        for key, title, desc, names in _CHANNEL_CONFIG_GROUPS
+    ]
+    return providers, channels
 
 
-def _render_model_provider_select(request: web.Request) -> str:
+def _model_provider_choices(request: web.Request) -> tuple[list[str], str]:
     """Dropdown of configured providers to fetch a model list from.
 
     Independent of ``agents.defaults.provider`` so the operator can browse, e.g.,
@@ -1160,142 +862,7 @@ def _render_model_provider_select(request: web.Request) -> str:
         default = config.get_provider_name() or (names[0] if names else "")
     if default and default not in names:
         names = [default, *names]
-    if not names:
-        return ""
-    options = "".join(
-        f'<option value="{escape(name)}"{" selected" if name == default else ""}>'
-        f"{escape(name)}</option>"
-        for name in names
-    )
-    return f'<select data-model-provider aria-label="provider">{options}</select>'
-
-
-def _render_model_field(
-    request: web.Request,
-    field: ConfigFieldSpec,
-    value: Any,
-    label_row: str,
-    hint: str,
-) -> str:
-    """Free-text model input augmented with a fetch-from-provider datalist."""
-    placeholder = f' placeholder="{escape(field.placeholder)}"' if field.placeholder else ""
-    list_id = f"{field.name}__models"
-    provider_select = _render_model_provider_select(request)
-    control = (
-        '<div class="model-picker" data-model-field'
-        ' data-provider-field="agents_defaults_provider"'
-        f' data-loading-text="{escape(_t(request, "admin_config_model_fetching"))}"'
-        f' data-count-text="{escape(_t(request, "admin_config_model_count"))}"'
-        f' data-error-text="{escape(_t(request, "admin_config_model_error"))}">'
-        f'<input type="text" name="{escape(field.name)}" value="{escape(str(value))}"'
-        f' list="{list_id}" autocomplete="off"{placeholder}>'
-        f'<datalist id="{list_id}"></datalist>'
-        f"{provider_select}"
-        '<button type="button" class="ghost" data-fetch-models>'
-        f"{escape(_t(request, 'admin_config_model_fetch'))}</button>"
-        '<span class="model-picker-status muted" data-model-status></span>'
-        "</div>"
-    )
-    return f'<label class="field">{label_row}{control}{hint}</label>'
-
-
-def _render_config_field(request: web.Request, field: ConfigFieldSpec, value: Any) -> str:
-    label_row, hint = _render_field_chrome(request, field)
-
-    if field.kind == "bool":
-        checked = " checked" if bool(value) else ""
-        return (
-            '<div class="field">'
-            f'<input type="hidden" name="__bool_fields" value="{escape(field.name)}">'
-            f'<label class="toggle"><input type="checkbox" name="{escape(field.name)}" value="1"{checked}>'
-            f"{label_row}</label>{hint}</div>"
-        )
-
-    if field.kind == "provider_pool_targets":
-        return _render_provider_pool_targets_field(request, field, value)
-
-    if field.kind in {"textarea", "json"}:
-        rows = max(field.rows, 3)
-        css_class = "field full"
-        return (
-            f'<label class="{css_class}">{label_row}'
-            f'<textarea name="{escape(field.name)}" rows="{rows}" spellcheck="false">'
-            f"{escape(str(value))}</textarea>{hint}</label>"
-        )
-
-    if field.kind == "model":
-        return _render_model_field(request, field, value, label_row, hint)
-
-    if field.kind == "select":
-        options = []
-        choices = field.options if str(value) in field.options else (*field.options, str(value))
-        for option in choices:
-            selected = " selected" if str(value) == option else ""
-            text = _t(request, "admin_option_default") if option == "" else option
-            options.append(f'<option value="{escape(option)}"{selected}>{escape(text)}</option>')
-        control = f'<select name="{escape(field.name)}">{"".join(options)}</select>'
-    else:
-        input_type = "number" if field.kind in {"int", "float"} else "text"
-        step = ' step="any"' if field.kind == "float" else ""
-        placeholder = f' placeholder="{escape(field.placeholder)}"' if field.placeholder else ""
-        control = (
-            f'<input type="{input_type}" name="{escape(field.name)}" value="{escape(str(value))}"'
-            f"{step}{placeholder}>"
-        )
-
-    return f'<label class="field">{label_row}{control}{hint}</label>'
-
-
-def _render_config_section(
-    request: web.Request,
-    *,
-    index: int,
-    title_key: str,
-    desc_key: str,
-    field_names: tuple[str, ...],
-    values: dict[str, Any],
-) -> str:
-    section_id = _config_section_id(title_key)
-    if title_key == "admin_config_section_providers_title":
-        fields = _render_provider_groups_section(request, values=values)
-    elif title_key == "admin_config_section_channels_title":
-        fields = _render_channel_groups_section(request, values=values)
-    else:
-        fields = "".join(
-            _render_config_field(request, _CONFIG_FIELD_MAP[field_name], values[field_name])
-            for field_name in field_names
-        )
-    memory_backfill_entry = ""
-    if title_key == "admin_config_section_shared_memory_title":
-        ready = (
-            bool(values.get("memory_shared_enabled"))
-            and bool(values.get("memory_shared_write_enabled"))
-            and str(values.get("memory_shared_provider") or "") == "mem0"
-            and bool(str(values.get("memory_shared_base_url") or "").strip())
-            and bool(str(values.get("memory_shared_user_id") or "").strip())
-        )
-        if ready:
-            memory_backfill_entry = (
-                '<div class="field full stack">'
-                f"<strong>{escape(_t(request, 'admin_config_shared_memory_backfill_title'))}</strong>"
-                f'<div class="muted">{_th(request, "admin_config_shared_memory_backfill_desc")}</div>'
-                '<div class="actions">'
-                '<a class="nav-link active" href="/admin/memory/shared">'
-                f"{escape(_t(request, 'admin_config_shared_memory_backfill_open'))}</a>"
-                "</div></div>"
-            )
-    return (
-        f'<section id="{section_id}" class="card stack section-card">'
-        '<div class="section-topline">'
-        '<div class="section-head">'
-        f"<h2>{escape(_t(request, title_key))}</h2>"
-        f'<div class="muted">{_th(request, desc_key)}</div>'
-        "</div>"
-        f'<span class="section-index">{index:02d}</span>'
-        "</div>"
-        f'<div class="field-grid">{fields}{memory_backfill_entry}</div>'
-        "</section>"
-    )
+    return names, default
 
 
 def _render_config_page(
@@ -1307,32 +874,16 @@ def _render_config_page(
     error: str | None = None,
     active_mode: str = "visual",
 ) -> web.Response:
-    sections_parts: list[str] = []
-    jump_links: list[str] = []
-    for index, (title_key, desc_key, field_names) in enumerate(_CONFIG_SECTIONS, start=1):
-        if visual_values is None:
-            break
-        section_id = _config_section_id(title_key)
-        sections_parts.append(
-            _render_config_section(
-                request,
-                index=index,
-                title_key=title_key,
-                desc_key=desc_key,
-                field_names=field_names,
-                values=visual_values,
-            )
-        )
-        jump_links.append(
-            f'<a class="jump-link" href="#{section_id}">'
-            '<div class="jump-link-top">'
-            f'<span class="jump-link-index">{index:02d}</span>'
-            f"<strong>{escape(_t(request, title_key))}</strong>"
-            "</div>"
-            f'<div class="jump-link-meta">{len(field_names)} {escape(_t(request, "admin_label_fields"))}</div>'
-            "</a>"
-        )
-    sections = "".join(sections_parts)
+    from hahobot.providers.registry import PROVIDERS
+
+    pending = _pending_restart_fields(request)
+    model_providers, selected_provider = (
+        _model_provider_choices(request) if visual_values is not None else ([], "")
+    )
+    values = visual_values or {}
+    provider_groups, channel_groups = (
+        _config_groups(request, values) if visual_values is not None else ([], [])
+    )
     return _page(
         template_name="gateway/admin/config.html",
         title=_t(request, "admin_config_title"),
@@ -1340,46 +891,32 @@ def _render_config_page(
         request=request,
         flash=flash,
         error=error,
-        config_nav_label=_t(request, "admin_nav_config"),
-        config_intro_html=_markup(
-            _th(request, "admin_config_intro", config_path=_current_config_path(request))
-        ),
-        config_reload_notice_html=_markup(_th(request, "admin_config_reload_notice")),
-        hot_reload_label=_t(request, "admin_badge_hot_reload"),
-        restart_required_label=_t(request, "admin_badge_restart_required"),
-        sections_label=_t(request, "admin_label_sections"),
         show_visual=visual_values is not None,
-        raw_only_notice=_t(request, "admin_config_raw_only"),
-        sections_count=len(_CONFIG_SECTIONS),
-        fields_label=_t(request, "admin_label_fields"),
-        fields_count=len(_CONFIG_FIELDS),
-        jump_title=_t(request, "admin_config_jump_title"),
-        jump_desc=_t(request, "admin_config_jump_desc"),
-        jump_links_html=_markup("".join(jump_links)),
-        restart_card_html=_markup(_render_restart_card(request)),
-        sections_html=_markup(sections),
-        save_visual_label=_t(request, "admin_config_save_visual"),
-        memory_migrate_card_html=_markup(_render_memory_migrate_card(request)),
-        advanced_title=_t(request, "admin_config_advanced_title"),
-        advanced_desc_html=_markup(_th(request, "admin_config_advanced_desc")),
-        raw_label=_t(request, "admin_config_raw_label"),
+        sections=_CONFIG_SECTIONS,
+        section_id=_config_section_id,
+        fields=_CONFIG_FIELD_MAP,
+        values=values,
+        pool_rows=_provider_pool_rows,
+        provider_names=[spec.name for spec in PROVIDERS],
+        model_providers=model_providers,
+        selected_provider=selected_provider,
+        provider_groups=provider_groups,
+        channel_groups=channel_groups,
+        show_backfill=(
+            values.get("memory_shared_enabled")
+            and values.get("memory_shared_write_enabled")
+            and values.get("memory_shared_provider") == "mem0"
+            and str(values.get("memory_shared_base_url") or "").strip()
+            and str(values.get("memory_shared_user_id") or "").strip()
+        ),
+        pending=pending,
+        gateway_fields=[field for field in pending if _restart_scope(field) == "gateway"],
+        serve_fields=[field for field in pending if _restart_scope(field) == "serve"],
+        gateway_command=_restart_command(request, "gateway"),
+        serve_command=_restart_command(request, "serve"),
+        can_restart=_restart_runtime_callback(request) is not None,
         raw_text=raw_text,
-        save_raw_label=_t(request, "admin_config_save_raw"),
         raw_open=active_mode == "raw" or visual_values is None,
-    )
-
-
-def _render_memory_migrate_card(request: web.Request) -> str:
-    """Render the standalone form that triggers the MEMORY.md legacy migration."""
-    return (
-        '<div class="card stack">'
-        f"<h2>{escape(_t(request, 'admin_memory_migration_title'))}</h2>"
-        f'<p class="muted">{_th(request, "admin_memory_migration_desc")}</p>'
-        '<form method="post" action="/admin/memory/migrate-legacy" class="actions">'
-        f"{_csrf_field(request)}"
-        f'<button type="submit" class="ghost">{escape(_t(request, "admin_memory_migration_button"))}</button>'
-        "</form>"
-        "</div>"
     )
 
 
@@ -1593,7 +1130,6 @@ async def _admin_restart_current(request: web.Request) -> web.Response:
         title=_t(request, "admin_restart_title"),
         heading=_t(request, "admin_restart_heading"),
         request=request,
-        restart_body_html=_markup(_th(request, "admin_restart_body")),
         restart_command=_restart_command(request, "gateway"),
         restart_return_label=_t(request, "admin_restart_return"),
     )

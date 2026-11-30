@@ -364,20 +364,24 @@ async def test_webui_authenticated_renders_shell(tmp_path: Path, client_factory)
     resp = await client.get("/app", cookies=_auth_cookies())
     assert resp.status == 200
     body = await resp.text()
+    assert 'href="/admin/assets/webui.css"' in body
+    stylesheet = await client.get("/admin/assets/webui.css")
+    assert stylesheet.status == 200
+    css = await stylesheet.text()
     assert 'data-session="webui:default"' in body
     assert "/app/ws" in body
     assert "Send" in body  # composer send label (en locale)
     assert 'class="lang-menu"' in body
     assert 'class="lang-popover"' in body
     assert 'role="menuitemradio"' in body
-    assert "--motion-press: 120ms" in body
-    assert "--accent: #0a84ff" in body
-    assert ".msg.live" in body
+    assert "--motion-press: 120ms" in css
+    assert "--accent: #0a84ff" in css
+    assert ".msg.live" in css
     assert 'wrap.className = "msg " + role + " live"' in body
-    assert "@view-transition" not in body
+    assert "@view-transition" not in css
     assert 'href="/status"' in body
-    assert "@media (prefers-reduced-motion: reduce)" in body
-    assert "@media (hover: hover) and (pointer: fine)" in body
+    assert "@media (prefers-reduced-motion: reduce)" in css
+    assert "@media (hover: hover) and (pointer: fine)" in css
 
 
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
@@ -961,14 +965,18 @@ async def test_admin_shows_webui_topbar_when_enabled(tmp_path: Path, client_fact
     resp = await client.get("/admin", cookies=_auth_cookies())
     assert resp.status == 200
     body = await resp.text()
+    assert 'href="/admin/assets/admin.css"' in body
+    stylesheet = await client.get("/admin/assets/admin.css")
+    assert stylesheet.status == 200
+    css = await stylesheet.text()
     assert '<div class="webui-topbar">' in body
     assert 'href="/app"' in body
     assert 'href="/app/settings"' in body
-    assert "--ease-out: cubic-bezier(0.23, 1, 0.32, 1)" in body
-    assert "--accent: #0a84ff" in body
-    assert "backdrop-filter: blur(28px)" in body
+    assert "--ease-out: cubic-bezier(0.23, 1, 0.32, 1)" in css
+    assert "--accent: #0a84ff" in css
+    assert "backdrop-filter: blur(28px)" in css
     assert 'href="/status"' in body
-    assert "@media (prefers-reduced-transparency: reduce)" in body
+    assert "@media (prefers-reduced-transparency: reduce)" in css
 
 
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
@@ -1456,3 +1464,26 @@ async def test_webui_shell_renders_delete_and_processing_indicator(
     assert 'class="typing"' in body
     # tojson unicode-escapes the ellipsis, so match the ASCII prefix.
     assert "Processing" in body
+
+
+async def test_public_login_assets_are_allowlisted_and_revalidated(tmp_path, client_factory):
+    app = _make_app(tmp_path, webui_enabled=False)
+    client = await client_factory(app)
+    login = await client.get("/admin/login")
+    assert 'href="/admin/assets/admin.css"' in await login.text()
+    url = "/admin/assets/model-picker.js"
+    js = await client.get(url)
+    assert js.status == 200 and "javascript" in js.content_type
+    assert "data-fetch-models" in await js.text()
+    css = await (await client.get("/admin/assets/admin.css")).text()
+    assert "color-scheme: light dark" in css
+    assert "@media (prefers-color-scheme: light)" in css
+    tabs = await (await client.get("/admin/assets/config-tabs.js")).text()
+    assert 'classList.add("tabs-enabled")' in tabs
+    assert js.headers["X-Content-Type-Options"] == "nosniff"
+    assert "must-revalidate" in js.headers["Cache-Control"]
+    cached = await client.get(url, headers={"If-None-Match": js.headers["ETag"]})
+    assert cached.status == 304 and not await cached.read()
+    assert (await client.get("/admin/assets/config.html")).status == 404
+    disabled = await client_factory(_make_app(tmp_path, webui_enabled=False, admin_enabled=False))
+    assert (await disabled.get(url)).status == 404

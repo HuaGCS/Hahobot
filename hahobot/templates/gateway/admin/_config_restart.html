@@ -1,0 +1,26 @@
+{% if pending %}
+<section class="card stack restart-card">
+  <h2>{{ t("admin_config_restart_pending_title") }}</h2>
+  <p class="muted">{{ th("admin_config_restart_pending_desc", count=pending|length) }}</p>
+  {% for process, changed, command in (("gateway", gateway_fields, gateway_command), ("serve", serve_fields, serve_command)) if changed %}
+  <h3>{{ t("admin_config_restart_" ~ process ~ "_heading") }}</h3>
+  <p class="muted">{{ th("admin_config_restart_" ~ process ~ "_desc") }}</p>
+  <ul class="detail-list restart-change-list">
+    {% for field in changed %}
+    <li><span>{{ t(field.label_key) }}</span> <code>{{ field.path|join(".") }}</code></li>
+    {% endfor %}
+  </ul>
+  <div class="restart-command"><code>{{ command }}</code></div>
+  {% if process == "gateway" %}
+  {% if can_restart %}
+  <form method="post" action="/admin/restart" class="actions">
+    {{ csrf_field }}
+    <button type="submit">{{ t("admin_config_restart_gateway_button") }}</button>
+  </form>
+  {% else %}
+  <div class="notice error">{{ th("admin_config_restart_gateway_unavailable") }}</div>
+  {% endif %}
+  {% endif %}
+  {% endfor %}
+</section>
+{% endif %}

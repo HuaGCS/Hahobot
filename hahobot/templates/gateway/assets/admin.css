@@ -1,5 +1,5 @@
     /* Admin surface shares the chat WebUI design language (see
-       gateway/webui/_styles.css): same dark palette, sans-serif type, rounded
+       gateway/assets/webui.css): same dark palette, sans-serif type, rounded
        corners and orange accent, so /admin and /app read as one application. */
     :root {
       color-scheme: light dark;
