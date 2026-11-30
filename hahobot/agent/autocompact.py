@@ -23,6 +23,9 @@ class AutoCompact:
 
     _RECENT_SUFFIX_MESSAGES = 8
     _SCAN_INTERVAL_SECONDS = 60
+    _TURN_MARKERS = frozenset(
+        {"pending_user_turn", "runtime_checkpoint", "_pending_user_turn", "_runtime_checkpoint"}
+    )
 
     def __init__(
         self,
@@ -34,6 +37,7 @@ class AutoCompact:
         self.consolidator = consolidator
         self._ttl = max(0, int(session_ttl_minutes))
         self._archiving: set[str] = set()
+        self._skipped_revisions: dict[str, tuple[int, int, int]] = {}
         self._next_scan = 0.0
         self._scan_pending = False
 
@@ -101,9 +105,11 @@ class AutoCompact:
         async def scan() -> None:
             try:
                 directory = self.sessions.sessions_dir
-                infos = await asyncio.to_thread(self.sessions.list_sessions)
+                revisions = await asyncio.to_thread(
+                    self.sessions.list_session_revisions, self._skipped_revisions.copy()
+                )
                 if directory == self.sessions.sessions_dir:
-                    self._schedule_expired(infos, schedule_background, active_session_keys())
+                    self._schedule_expired(revisions, schedule_background, active_session_keys())
             except Exception:
                 logger.exception("Auto-compact: idle session scan failed")
             finally:
@@ -120,23 +126,27 @@ class AutoCompact:
         if self._ttl <= 0:
             return
         self._schedule_expired(
-            self.sessions.list_sessions(), schedule_background, active_session_keys
+            self.sessions.list_session_revisions(self._skipped_revisions),
+            schedule_background,
+            active_session_keys,
         )
 
     def _schedule_expired(
         self,
-        infos: list[dict[str, Any]],
+        revisions: dict[str, tuple[int, int, int]],
         schedule_background: Callable[[Coroutine[Any, Any, Any]], Any],
         active_session_keys: Collection[str],
     ) -> None:
         now = datetime.now()
-        for info in infos:
-            key = str(info.get("key") or "")
+        self._skipped_revisions = {
+            key: rev for key, rev in self._skipped_revisions.items() if revisions.get(key) == rev
+        }
+        for key, revision in revisions.items():
             if not key or key in self._archiving or is_temporary_session_key(key):
                 continue
-            if key in active_session_keys:
+            if key in active_session_keys or key in self._skipped_revisions:
                 continue
-            if self._is_expired(info.get("updated_at"), now):
+            if self._is_expired(datetime.fromtimestamp(revision[2] / 1e9), now):
                 self._archiving.add(key)
                 logger.debug(
                     "Auto-compact: scheduling archival for {} (idle > {} min)",
@@ -162,6 +172,8 @@ class AutoCompact:
                     session
                 ):
                     return
+                if not self._TURN_MARKERS.isdisjoint(session.metadata):
+                    return
 
                 created_at = session.created_at
                 persona = session.metadata.get("persona")
@@ -169,6 +181,7 @@ class AutoCompact:
                 original = session.messages.copy()
                 archive_msgs, kept_msgs = self._split_unconsolidated(session)
                 if not cursor and not archive_msgs:
+                    self._skipped_revisions[key] = revision
                     return
 
                 archived_payload: dict[str, Any] = {}
@@ -191,14 +204,17 @@ class AutoCompact:
                 if (
                     session.created_at != created_at
                     or session.metadata.get("persona") != persona
+                    or not self._TURN_MARKERS.isdisjoint(session.metadata)
                     or session.last_consolidated != cursor
                     or session.messages[: len(original)] != original
                 ):
                     return
                 appended = session.messages[len(original) :]
                 if appended:
-                    if current == revision:
-                        return  # An in-memory append has not settled on disk yet.
+                    if current == revision or any(
+                        row.get("delivered_event") != "proactive_message" for row in appended
+                    ):
+                        return
                 elif current != revision or not self._is_expired(last_active):
                     return
 

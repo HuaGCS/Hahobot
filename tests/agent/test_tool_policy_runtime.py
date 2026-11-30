@@ -10,6 +10,7 @@ import pytest
 from hahobot.agent.history_archive import HistoryArchiveStore
 from hahobot.agent.loop import AgentLoop
 from hahobot.agent.subagent import SubagentManager
+from hahobot.bus.events import InboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.config.schema import ExecToolConfig, ImageGenConfig, WebToolsConfig
 
@@ -304,6 +305,85 @@ async def test_concurrent_tools_use_their_own_session_persona_and_image_referenc
 
     async with asyncio.timeout(10):
         await asyncio.gather(run("alice"), run("bob"))
+
+
+@pytest.mark.parametrize("inner_exit", ["return", "error", "cancel", "scene"])
+async def test_nested_turn_restores_tool_routing_persona_and_delivery_receipt(
+    tmp_path, monkeypatch, inner_exit
+):
+    loop = AgentLoop(
+        bus=MessageBus(),
+        provider=_provider(),
+        workspace=tmp_path,
+        image_gen_config=ImageGenConfig(enabled=True, api_key="test-key", model="gpt-image-1"),
+    )
+    message = loop.tools.get("message")
+    image = loop.tools.get("image_gen")
+    sent = AsyncMock()
+    message.set_send_callback(sent)
+    for name in ("outer", "inner"):
+        (tmp_path / "personas" / name).mkdir(parents=True)
+        session = loop.sessions.get_or_create(f"cli:{name}")
+        session.metadata["persona"] = name
+        loop.sessions.save(session)
+
+    def assert_origin(chat, persona, receipt):
+        assert message._context.get() == ("cli", chat, None, f"cli:{chat}")
+        assert message._delivery.get() is receipt
+        assert image._persona.get() == persona
+        assert loop.tools.get("self_inspect")._context.get() == (
+            "cli",
+            chat,
+            f"cli:{chat}",
+            persona,
+        )
+        for tool_name in ("history_search", "history_timeline", "history_expand"):
+            assert loop.tools.get(tool_name)._context.get() == (persona, f"cli:{chat}")
+
+    async def generate_image(**kwargs):
+        assert image._persona.get() == "inner"
+        raise OSError("scene interrupted")
+
+    async def run_tools(messages, *, chat_id, **kwargs):
+        receipt = message._delivery.get()
+        assert_origin(chat_id, chat_id, receipt)
+        assert not message.sent_in_turn
+        if chat_id == "outer":
+            if inner_exit == "scene":
+                # Call the slash handler directly, in the outer task and scope.
+                msg = InboundMessage("cli", "user", "inner", "/scene daily")
+                response = await loop._scene_commands.generate(
+                    msg, loop.sessions.get_or_create("cli:inner"), subcommand="daily"
+                )
+                assert "scene interrupted" in response.content
+            else:
+                inner = loop.process_direct("inner", session_key="cli:inner", chat_id="inner")
+                if inner_exit == "return":
+                    assert await inner is None  # Its message tool delivered the reply.
+                else:
+                    error = RuntimeError if inner_exit == "error" else asyncio.CancelledError
+                    with pytest.raises(error):
+                        await inner
+            assert_origin("outer", "outer", receipt)
+            assert not message.sent_in_turn
+        await message.execute(content=chat_id)
+        if chat_id == "inner" and inner_exit == "error":
+            raise RuntimeError("inner turn failed")
+        if chat_id == "inner" and inner_exit == "cancel":
+            raise asyncio.CancelledError()
+        return "finished", ["message"], messages, "completed"
+
+    loop._set_tool_context("cli", "caller", persona="caller")
+    original = message._delivery.get()
+    monkeypatch.setattr(image, "execute", generate_image)
+    monkeypatch.setattr(loop, "_run_agent_loop", run_tools)
+    async with asyncio.timeout(5):
+        assert await loop.process_direct("outer", session_key="cli:outer", chat_id="outer") is None
+    assert_origin("caller", "caller", original)
+    assert not message.sent_in_turn
+    recipients = [call.args[0].chat_id for call in sent.await_args_list]
+    assert recipients == (["outer"] if inner_exit == "scene" else ["inner", "outer"])
+    await loop.close_mcp()
 
 
 @pytest.mark.asyncio

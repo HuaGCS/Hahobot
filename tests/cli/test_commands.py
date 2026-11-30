@@ -1561,7 +1561,10 @@ def test_gateway_constructs_http_server_without_public_file_options(
     assert "public_files_enabled" not in seen["agent_kwargs"]
 
 
-def test_admin_restart_drains_gateway_before_replacing_process(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize("cleanup_failures", [False, True])
+def test_admin_restart_drains_gateway_before_replacing_process(
+    monkeypatch, tmp_path: Path, cleanup_failures: bool
+):
     config_file = _write_instance_config(tmp_path)
     config = Config()
     config.agents.defaults.workspace = str(tmp_path / "workspace")
@@ -1589,11 +1592,32 @@ def test_admin_restart_drains_gateway_before_replacing_process(monkeypatch, tmp_
     channels = services["ChannelManager"][0]
     services["CronService"][0].status.return_value = {"jobs": 0}
 
+    release = asyncio.Event()
+    stalled = set()
+
     async def wait_forever():
-        await asyncio.Event().wait()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if cleanup_failures:
+                stalled.add("worker")
+                await asyncio.wait_for(release.wait(), 2)
+            raise
 
     agent.run = AsyncMock(side_effect=wait_forever)
     channels.start_all = AsyncMock(side_effect=wait_forever)
+    if cleanup_failures:
+        monkeypatch.setattr("hahobot.cli.commands.serve._GATEWAY_CLOSE_TIMEOUT_S", 0.03)
+
+        async def slow_close():
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                stalled.add("http")
+                await asyncio.wait_for(release.wait(), 2)
+
+        http.stop.side_effect = slow_close
+        agent.close_mcp.side_effect = RuntimeError("MCP cleanup failed")
 
     async def request_restart():
         from hahobot.gateway.http import GatewayHttpServer
@@ -1605,6 +1629,7 @@ def test_admin_restart_drains_gateway_before_replacing_process(monkeypatch, tmp_
     http.start.side_effect = request_restart
 
     def fake_exec(_executable, argv):
+        release.set()
         assert argv[1:3] == ["-m", "hahobot"]
         agent.stop.assert_called_once()
         for service, method in services.values():
@@ -1619,6 +1644,8 @@ def test_admin_restart_drains_gateway_before_replacing_process(monkeypatch, tmp_
     result = runner.invoke(app, ["gateway", "--config", str(config_file)])
     assert result.exit_code == 0, result.exception
     execv.assert_called_once()
+    if cleanup_failures:
+        assert stalled == {"worker", "http"}
 
 
 def test_gateway_registers_dream_job_from_config(monkeypatch, tmp_path: Path) -> None:

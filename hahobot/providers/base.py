@@ -7,6 +7,7 @@ import os
 import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -226,6 +227,9 @@ class LLMProvider(ABC):
         self.api_base = api_base
         self.generation: GenerationSettings = GenerationSettings()
         self._usage_observers: list[Callable[[dict[str, int]], None]] = []
+        self._pool_retry_mode: ContextVar[Callable[[], str] | None] = ContextVar(
+            "pool_retry_mode", default=None
+        )
 
     def add_usage_observer(self, observer: Callable[[dict[str, int]], None]) -> None:
         """Register a best-effort observer for every completed retry-layer request."""
@@ -908,8 +912,11 @@ class LLMProvider(ABC):
         on_retry_wait: Callable[[str], Awaitable[None]] | None,
     ) -> LLMResponse:
         attempt = 0
-        delays = () if retry_mode == "single_attempt" else self._CHAT_RETRY_DELAYS
-        persistent = retry_mode == "persistent"
+        select_mode = self._pool_retry_mode.get() if retry_mode == "single_attempt" else None
+        if select_mode is not None:
+            # The pool resets its token on exit. Consume it here so nested transport calls
+            # and concurrent work spawned below cannot claim this invocation's budget.
+            self._pool_retry_mode.set(None)
         last_response: LLMResponse | None = None
         last_error_key: str | None = None
         identical_error_count = 0
@@ -922,6 +929,12 @@ class LLMProvider(ABC):
             self._notify_usage_observers(response.usage)
             if delivery is not None and delivery.started:
                 return response
+            if attempt == 1 and select_mode is not None:
+                # Availability may have changed during transport. Select the mode once,
+                # retaining the first attempt's response, usage and retry counters.
+                retry_mode = select_mode()
+            delays = () if retry_mode == "single_attempt" else self._CHAT_RETRY_DELAYS
+            persistent = retry_mode == "persistent"
             if response.finish_reason != "error":
                 if self._is_blank_retryable_response(response) and attempt <= len(delays):
                     last_response = response

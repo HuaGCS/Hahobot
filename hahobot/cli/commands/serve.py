@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from pathlib import Path
 
@@ -16,6 +17,26 @@ from hahobot.cli.commands import runtime
 from hahobot.cli.commands._app import app
 from hahobot.cli.commands.interactive import console
 from hahobot.config.paths import is_default_workspace
+
+_GATEWAY_CLOSE_TIMEOUT_S = 5.0
+
+
+async def _close_gateway_step(name: str, close: Callable[[], Awaitable[object]]) -> None:
+    """Give each owner its own deadline, including owners slow to acknowledge cancellation."""
+    future = None
+    try:
+        future = asyncio.ensure_future(close())
+        done, _ = await asyncio.wait((future,), timeout=_GATEWAY_CLOSE_TIMEOUT_S)
+        if done:
+            future.result()
+        else:
+            logger.warning("Gateway shutdown timed out closing {}", name)
+    except (Exception, asyncio.CancelledError) as exc:
+        logger.warning("Gateway shutdown failed closing {}: {}", name, type(exc).__name__)
+    finally:
+        if future is not None and not future.done():
+            future.cancel()
+            future.add_done_callback(lambda f: None if f.cancelled() else f.exception())
 
 
 @app.command()
@@ -385,16 +406,18 @@ def gateway(
     )
     console.print(f"[green]✓[/green] Dream: {dream_cfg.describe_schedule()}")
 
-    async def run() -> None:
+    async def run_services() -> None:
         async with AsyncExitStack() as shutdown:
             # Registered in reverse shutdown order so every owner gets a chance
             # to close even if another cleanup raises.
-            shutdown.push_async_callback(star_office_tracker.aclose)
-            shutdown.push_async_callback(agent.close_mcp)
-            shutdown.push_async_callback(channels.stop_all)
-            shutdown.push_async_callback(http_server.stop)
+            shutdown.push_async_callback(
+                _close_gateway_step, "status push", star_office_tracker.aclose
+            )
+            shutdown.push_async_callback(_close_gateway_step, "MCP", agent.close_mcp)
+            shutdown.push_async_callback(_close_gateway_step, "channels", channels.stop_all)
+            shutdown.push_async_callback(_close_gateway_step, "HTTP server", http_server.stop)
             if webui_broadcaster is not None:
-                shutdown.push_async_callback(webui_broadcaster.close)
+                shutdown.push_async_callback(_close_gateway_step, "WebUI", webui_broadcaster.close)
             shutdown.callback(agent.stop)
             shutdown.callback(cron.stop)
             shutdown.callback(heartbeat.stop)
@@ -415,14 +438,23 @@ def gateway(
                 restart.cancel()
                 agent_task.cancel()
                 channel_task.cancel()
-                await asyncio.gather(
-                    restart, workers, agent_task, channel_task, return_exceptions=True
+                await _close_gateway_step(
+                    "workers",
+                    lambda: asyncio.gather(
+                        restart, workers, agent_task, channel_task, return_exceptions=True
+                    ),
                 )
+
+    async def run() -> None:
+        try:
+            await run_services()
+        finally:
+            # asyncio.run's final cancellation sweep can itself wait indefinitely.
+            if restart_requested.is_set():
+                os.execv(sys.executable, [sys.executable, "-m", "hahobot", *sys.argv[1:]])
 
     try:
         asyncio.run(run())
     except KeyboardInterrupt:
         console.print("\nShutting down...")
         return
-    if restart_requested.is_set():
-        os.execv(sys.executable, [sys.executable, "-m", "hahobot", *sys.argv[1:]])

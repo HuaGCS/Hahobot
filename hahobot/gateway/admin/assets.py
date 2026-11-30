@@ -7,18 +7,16 @@ from aiohttp import web
 from hahobot.gateway.admin.base import _require_admin_enabled
 
 _ASSETS = Path(__file__).resolve().parents[2] / "templates" / "gateway" / "assets"
-_PUBLIC_FILES = frozenset(
-    {
-        "admin.css",
-        "webui.css",
-        "command-browser.js",
-        "config-provider-add.js",
-        "config-tabs.js",
-        "model-picker.js",
-        "provider-pool-editor.js",
-        "scene-map-editor.js",
-    }
-)
+_PUBLIC_FILES = {
+    "admin.css": "text/css; charset=utf-8",
+    "webui.css": "text/css; charset=utf-8",
+    "command-browser.js": "text/javascript; charset=utf-8",
+    "config-provider-add.js": "text/javascript; charset=utf-8",
+    "config-tabs.js": "text/javascript; charset=utf-8",
+    "model-picker.js": "text/javascript; charset=utf-8",
+    "provider-pool-editor.js": "text/javascript; charset=utf-8",
+    "scene-map-editor.js": "text/javascript; charset=utf-8",
+}
 
 
 async def admin_asset(request: web.Request) -> web.FileResponse:
@@ -30,5 +28,9 @@ async def admin_asset(request: web.Request) -> web.FileResponse:
     # FileResponse handles ETag, Last-Modified, HEAD and conditional GET.
     return web.FileResponse(
         _ASSETS / name,
-        headers={"Cache-Control": "public, max-age=0, must-revalidate"},
+        headers={
+            "Content-Type": _PUBLIC_FILES[name],
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "public, max-age=0, must-revalidate",
+        },
     )

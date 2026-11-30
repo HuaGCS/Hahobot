@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -209,3 +210,33 @@ async def test_hook_timeout_reaps_child(tmp_path):
     )
     with pytest.raises(ExternalHookBridgeError, match="timed out"):
         await asyncio.wait_for(hook.before_iteration(_context(tmp_path)), timeout=5)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process group cleanup is POSIX-specific")
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_hook_group_kill_denied_and_inherited_pipe_is_bounded(tmp_path, monkeypatch, cancel):
+    proc = MagicMock(returncode=None)
+    reading = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def inherited_pipe(_input):
+        reading.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    proc.communicate = inherited_pipe
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr(os, "killpg", MagicMock(side_effect=PermissionError))
+    monkeypatch.setattr("hahobot.agent.hook_bridge._HOOK_DRAIN_TIMEOUT_S", 0.01)
+    hook = ExternalHookBridge(["test-hook"], timeout_s=30 if cancel else 0.02, fail_open=False)
+    task = asyncio.create_task(hook.before_iteration(_context(tmp_path)))
+    await asyncio.wait_for(reading.wait(), 1)
+    if cancel:
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if cancel else ExternalHookBridgeError):
+        await asyncio.wait_for(task, 1)
+    proc.kill.assert_called_once_with()
+    proc._transport.close.assert_called_once_with()
+    await asyncio.wait_for(closed.wait(), 1)

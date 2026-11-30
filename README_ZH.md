@@ -254,6 +254,8 @@ provider 的嵌套消息还会在 JSON 编码前清理异常 UTF-16 surrogate。
 服务端给出的重试等待也有统一安全边界：不超过 60 秒的提示会被遵守；标准有限重试遇到更大值
 或正无穷时会直接返回当前瞬时错误，让 provider pool 及时切换，而不是长时间挂起。显式
 `persistent` 重试仍会持续恢复，但单次等待最多 60 秒。`1m30s` 这类等待提示按 90 秒计算。
+如果备选目标在首个请求执行期间进入冷却，最后可用的目标仍可使用本次重试预算。全部目标冷却时，
+`persistent` 会等到最早的冷却期限，再重新选择目标。
 429 明确报告余额不足时，当前目标结束限流重试。Responses API 保留工具参数的可选性，只有工具显式启用
 `strict` 才使用严格模式。流收到完成或未完成事件即结束，即使服务端仍保持连接。服务商触发内容过滤后，本轮结束并保留已送达的文字；
 被过滤的片段没有正文时，会按会话语言说明原因。
@@ -557,7 +559,9 @@ Telegram 的 `/start` 和 `/help` 也使用同一名单。
 例如 `["/srv/bot/workspace/out"]`，然后重启 Bridge。小艺 WSS 端点需要可信且匹配所配域名或 IP 的证书。
 微信上传附件需要安装 `pycryptodome` 或 `cryptography`。
 
-每个已启用的渠道实例有独立的出站队列，按入队顺序发送。某个实例退避重试期间，其他实例可继续发送。Telegram、Discord、飞书和 Matrix 分别保存同一聊天中不同流式回复的状态。临时发送故障由渠道管理器按 `channels.sendMaxRetries` 重试。
+发布出站消息时按渠道实例分配队列容量。实例按入队顺序发送，传输忙时会合并等待队列中相邻且上下文一致的文本增量。
+Telegram、Discord、飞书和 Matrix 每个实例最多保留 256 个未完成的流缓冲，下次访问时清理已空闲 30 分钟的条目。
+使用公共外部附件下载器的渠道限制下载大小为 32 MiB，包括重定向在内的总限时为 30 秒。临时发送故障由渠道管理器按 `channels.sendMaxRetries` 重试。
 
 ### Telegram
 
@@ -1594,7 +1598,7 @@ allowlist、SSRF 检查、workspace 边界、超时或 sandbox；真正执行前
   切换时通过 WS 发送 `/persona set <name>`（复用既有命令路由）
 - 带实时工作检查点面板（读取会话 `working_checkpoint`），以及语音输入（麦克风 → `/app/transcribe`，
   复用已配置的转写 provider：`channels.transcriptionProvider` + `providers.openai`/`groq` 的 key）。
-  转写需要登录，每次上传的 multipart 字段内容合计上限为 25 MiB
+  转写需要登录，每次上传最多 16 个 multipart 分段，字段内容合计上限为 25 MiB，整个请求体另留 64 KiB 给分隔符和标头
 - 支持会话分叉（`/app/session/fork` 复制当前会话为新分支）、回到最新按钮与移动端自适应布局
 - 支持断线恢复：按会话把输入草稿保存在浏览器 session storage 中，离线/重连期间禁用发送，使用有界
   指数退避重连，并通过 request-id 回执重新附着到仍在执行的 turn，避免重复提交同一条消息
@@ -1638,7 +1642,8 @@ allowlist、SSRF 检查、workspace 边界、超时或 sandbox；真正执行前
 - 每个可视化配置项都会直接标注“可热重载”或“需重启”
 - 保存后，admin 会把“需重启”字段与当前进程启动时的配置基线比较，列出真正发生变化的字段路径；
   gateway / agent / provider / channel 类变更可直接点击“重启当前 gateway”，而 `api.*` / `a2a.*`
-  会单独显示 `hahobot serve --config ...` 命令，避免误重启错误的进程；将字段改回启动值后提示会自动消失
+  会单独显示 `hahobot serve --config ...` 命令，避免误重启错误的进程；将字段改回启动值后提示会自动消失。
+  网关重启时每个异步关闭步骤各有 5 秒，超时或失败会记日志并继续后续清理，最后替换进程。
 - 热重载会展开字符串配置中的环境变量引用。Admin 的表单与原始 JSON 编辑都保留磁盘上的 `${VAR}`，只由环境提供的凭据不会进入表单和保存文件。
 - 主配置、Admin 和插件初始化都通过临时文件、fsync 和原子替换保存 `config.json`。POSIX 文件权限上限为 `0600`，保留已有的更严所有者权限
 - 编辑当前 runtime workspace 下 persona 的 `SOUL.md`、`USER.md`、可选 `PROFILE.md`、可选 `INSIGHTS.md`、`STYLE.md`、`LORE.md`

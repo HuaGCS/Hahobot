@@ -195,7 +195,9 @@ class DingTalkChannel(BaseChannel):
         """Start the DingTalk bot with Stream Mode."""
         try:
             if not DINGTALK_AVAILABLE:
-                logger.error("DingTalk Stream SDK not installed. Run: pip install dingtalk-stream")
+                logger.error(
+                    "DingTalk Stream SDK not installed. Run: pip install 'hahobot-ai[dingtalk]'"
+                )
                 return
 
             if not self.config.client_id or not self.config.client_secret:

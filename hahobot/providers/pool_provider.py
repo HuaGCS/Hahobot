@@ -135,13 +135,20 @@ class ProviderPoolProvider(LLMProvider):
         on_content_delta: Callable[[str], Awaitable[None]] | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        ordered, retry_after = await self._ordered_entries()
-        if not ordered:
-            return LLMResponse(
-                content="All provider pool targets are cooling down.",
-                finish_reason="error",
-                error_status_code=503,
-                retry_after=retry_after,
+        requested_mode = kwargs.get("retry_mode", "standard")
+        while True:
+            ordered, retry_after = await self._ordered_entries()
+            if ordered:
+                break
+            if not use_retry or requested_mode != "persistent":
+                return LLMResponse(
+                    content="All provider pool targets are cooling down.",
+                    finish_reason="error",
+                    error_status_code=503,
+                    retry_after=retry_after,
+                )
+            await self._sleep_with_heartbeat(
+                retry_after, attempt=1, persistent=True, on_retry_wait=kwargs.get("on_retry_wait")
             )
         delivery = StreamDelivery.track(on_content_delta)
         if streaming:
@@ -149,6 +156,16 @@ class ProviderPoolProvider(LLMProvider):
         method_name = "chat_stream" if streaming else "chat"
         if use_retry:
             method_name += "_with_retry"
+
+        budget_claimed = False
+
+        def select_retry_mode() -> str:
+            nonlocal budget_claimed
+            now = monotonic()
+            if any(self._cooldown_until.get(id(target), 0) <= now for target in remaining):
+                return "single_attempt"
+            budget_claimed = True
+            return requested_mode
 
         for index, entry in enumerate(ordered, start=1):
             # Another request can trip a fallback while our primary is in flight.
@@ -158,12 +175,18 @@ class ProviderPoolProvider(LLMProvider):
             call_kwargs = {**kwargs, "model": resolved_model}
             # Let healthy alternatives run immediately. Only the final target
             # spends the caller's retry budget; each attempt still reports usage.
-            if use_retry and index < len(ordered):
+            remaining = ordered[index:]
+            token = None
+            if use_retry and remaining:
                 call_kwargs["retry_mode"] = "single_attempt"
+                token = entry.provider._pool_retry_mode.set(select_retry_mode)
             try:
                 response = await getattr(entry.provider, method_name)(**call_kwargs)
             except Exception as exc:
                 response = self._error_response(exc)
+            finally:
+                if token is not None:
+                    entry.provider._pool_retry_mode.reset(token)
 
             if delivery is not None and delivery.callback_failed:
                 return response
@@ -181,7 +204,7 @@ class ProviderPoolProvider(LLMProvider):
                     self._cooldown_until.get(id(entry), 0), monotonic() + cooldown
                 )
 
-            if delivery is not None and delivery.started:
+            if budget_claimed or (delivery is not None and delivery.started):
                 return response
             if index < len(ordered):
                 logger.warning(

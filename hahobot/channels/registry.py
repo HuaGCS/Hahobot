@@ -12,6 +12,9 @@ from loguru import logger
 if TYPE_CHECKING:
     from hahobot.channels.base import BaseChannel
 
+_CHANNEL_EXTRAS = frozenset(
+    {"dingtalk", "discord", "feishu", "matrix", "mochat", "qq", "wecom", "weixin"}
+)
 _INTERNAL = frozenset({"base", "feishu_ws", "manager", "registry", "streaming"})
 
 
@@ -69,7 +72,15 @@ def discover_all(names: Collection[str] | None = None) -> dict[str, type[BaseCha
         try:
             builtin[modname] = load_channel_class(modname)
         except ImportError as e:
-            logger.debug("Skipping built-in channel '{}': {}", modname, e)
+            if names is None:
+                logger.debug("Skipping built-in channel '{}': {}", modname, e)
+            else:
+                logger.warning(
+                    "Enabled channel '{}' could not load: {}. Install its dependencies with pip install '{}'.",
+                    modname,
+                    e,
+                    f"hahobot-ai[{modname}]" if modname in _CHANNEL_EXTRAS else "hahobot-ai",
+                )
 
     external = discover_plugins(names)
     shadowed = set(external) & set(builtin)

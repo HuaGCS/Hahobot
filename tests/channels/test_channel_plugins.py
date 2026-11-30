@@ -1171,3 +1171,65 @@ async def test_stream_retry_reuses_delivery_id():
     assert len(channel.delivery_ids) == 2
     assert channel.delivery_ids[0]
     assert channel.delivery_ids[0] == channel.delivery_ids[1]
+
+
+def test_enabled_channel_missing_optional_dependency_warns_with_install_hint(monkeypatch):
+    from hahobot.channels import registry
+
+    monkeypatch.setattr(registry, "discover_channel_names", lambda: ["matrix"])
+
+    def unavailable(name):
+        raise ImportError("missing optional transport")
+
+    monkeypatch.setattr(registry, "load_channel_class", unavailable)
+    with patch.object(registry.logger, "warning") as warning, patch(_EP_TARGET, return_value=[]):
+        assert registry.discover_all(set()) == {}
+        assert registry.discover_all() == {}
+        warning.assert_not_called()
+        assert registry.discover_all({"matrix"}) == {}
+        warning.assert_called_once()
+        message, *args = warning.call_args.args
+        assert "pip install 'hahobot-ai[matrix]'" in message.format(*args)
+
+
+def test_voice_reply_enabled_is_not_a_transport():
+    from hahobot.config.schema import Config
+
+    config = Config()
+    config.channels.voice_reply.enabled = True
+    with patch("hahobot.channels.registry.discover_all", return_value={}) as discovery:
+        ChannelManager(config, MessageBus())
+    discovery.assert_called_once_with(set())
+
+
+@pytest.mark.parametrize(
+    ("channel", "availability"),
+    [
+        ("discord", "DISCORD_AVAILABLE"),
+        ("dingtalk", "DINGTALK_AVAILABLE"),
+        ("qq", "QQ_AVAILABLE"),
+        ("feishu", "FEISHU_AVAILABLE"),
+        ("wecom", "WECOM_AVAILABLE"),
+        ("mochat", "SOCKETIO_AVAILABLE"),
+    ],
+)
+async def test_guarded_optional_sdk_reports_install_hint(
+    channel, availability, monkeypatch, tmp_path
+):
+    from importlib import import_module
+
+    from hahobot.channels.registry import load_channel_class
+
+    module = import_module(f"hahobot.channels.{channel}")
+    monkeypatch.setattr(module, availability, False)
+    cls = load_channel_class(channel)
+    if channel == "mochat":
+        monkeypatch.setattr(cls, "_get_state_dir", lambda self: tmp_path)
+    adapter = cls(getattr(ChannelsConfig(), channel), MessageBus())
+    level = "warning" if channel == "mochat" else "error"
+    with patch.object(module.logger, level) as log:
+        if channel == "mochat":
+            assert not await adapter._start_socket_client()
+        else:
+            await adapter.start()
+    assert any(f"hahobot-ai[{channel}]" in call.args[0] for call in log.call_args_list)

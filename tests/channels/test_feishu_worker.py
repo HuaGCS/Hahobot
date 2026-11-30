@@ -4,7 +4,10 @@ import asyncio
 import json
 import multiprocessing
 import os
-from unittest.mock import patch
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -62,3 +65,62 @@ async def test_feishu_instances_own_and_reap_independent_sdk_workers(monkeypatch
         await asyncio.gather(*(channel.stop() for channel in channels))
         await asyncio.gather(*tasks)
     assert pids.isdisjoint(p.pid for p in multiprocessing.active_children())
+
+
+async def test_cancel_during_worker_join_reaps_child_before_pipe_is_closed(monkeypatch):
+    loop = asyncio.get_running_loop()
+    reading = asyncio.Event()
+    joining = asyncio.Event()
+    finish_join = threading.Event()
+    child_exited = threading.Event()
+    read_finished = threading.Event()
+    process = Mock(pid=12345)
+    process.is_alive.side_effect = lambda: not child_exited.is_set()
+    process.kill.side_effect = child_exited.set
+
+    def join(timeout=None):
+        if timeout is not None:
+            loop.call_soon_threadsafe(joining.set)
+            assert finish_join.wait(3)
+        else:
+            assert child_exited.is_set()
+
+    def recv_bytes():
+        loop.call_soon_threadsafe(reading.set)
+        assert child_exited.wait(3)
+        read_finished.set()
+        raise EOFError
+
+    def close_reader():
+        assert read_finished.is_set()
+
+    receiver = SimpleNamespace(recv_bytes=recv_bytes, close=Mock(side_effect=close_reader))
+    sender = Mock()
+    process.join.side_effect = join
+    ctx = SimpleNamespace(Pipe=lambda **kw: (receiver, sender), Process=lambda **kw: process)
+    monkeypatch.setattr("hahobot.channels.feishu.multiprocessing.get_context", lambda method: ctx)
+    channel = FeishuChannel(FeishuConfig(), MessageBus())
+    channel._running = True
+    # Simulate full occupancy of the shared pool by blocking receivers.
+    with ThreadPoolExecutor(max_workers=1) as default_pool:
+        run_in_executor = loop.run_in_executor
+
+        def use_small_default(executor, fn, *args):
+            return run_in_executor(executor or default_pool, fn, *args)
+
+        monkeypatch.setattr(loop, "run_in_executor", use_small_default)
+        task = asyncio.create_task(channel._receive_events(set()))
+        try:
+            await asyncio.wait_for(reading.wait(), 1)
+            task.cancel()
+            await asyncio.wait_for(joining.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0)
+            receiver.close.assert_not_called()
+        finally:
+            finish_join.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+    process.kill.assert_called_once()
+    process.close.assert_called_once()
+    receiver.close.assert_called_once()

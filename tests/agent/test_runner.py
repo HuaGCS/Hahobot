@@ -774,6 +774,34 @@ def test_snip_history_drops_orphaned_tool_results_from_trimmed_slice(monkeypatch
     ]
 
 
+def test_snip_history_keeps_all_complete_tool_batches_within_budget(monkeypatch):
+    from hahobot.agent.runner import AgentRunner, AgentRunSpec
+
+    runner = AgentRunner(MagicMock())
+    messages = [
+        {"role": "user", "content": "large prompt"},
+        {"role": "assistant", "tool_calls": [{"id": "first"}]},
+        {"role": "tool", "tool_call_id": "first", "content": "first result"},
+        {"content": "legacy message without a role"},
+        {"role": "assistant", "tool_calls": [{"id": "second"}]},
+        {"role": "tool", "tool_call_id": "second", "content": "second result"},
+    ]
+    spec = AgentRunSpec(
+        initial_messages=messages,
+        tools=MagicMock(),
+        model="test-model",
+        max_iterations=1,
+        context_window_tokens=2000,
+        context_block_limit=128,
+    )
+    monkeypatch.setattr("hahobot.agent.runner.estimate_prompt_tokens_chain", lambda *_: (500, None))
+    monkeypatch.setattr(
+        "hahobot.agent.runner.estimate_message_tokens",
+        lambda m: 500 if m.get("role") == "user" else 20,
+    )
+    assert runner._snip_history(spec, messages) == messages
+
+
 @pytest.mark.asyncio
 async def test_runner_keeps_going_when_tool_result_persistence_fails():
     from hahobot.agent.runner import AgentRunner, AgentRunSpec

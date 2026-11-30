@@ -399,17 +399,41 @@ async def test_history_length_zero_is_empty_and_bool_is_invalid(aiohttp_client, 
     client = await aiohttp_client(app)
     send = await client.post("/a2a", json=_rpc("message/send", _message_params("hi", "context")))
     task_id = (await send.json())["result"]["id"]
-    for length in (0, True, False):
+    for length in (0, True, False, None):
         response = await client.post(
             "/a2a", json=_rpc("tasks/get", {"id": task_id, "historyLength": length})
         )
         body = await response.json()
         if type(length) is bool:
             assert body["error"]["code"] == JSONRPC_INVALID_PARAMS
+        elif length is None:
+            assert len(body["result"]["history"]) == 2
         else:
             assert body["result"]["history"] == []
     response = await client.post("/a2a", json=_rpc("tasks/get", {"id": task_id}))
     assert len((await response.json())["result"]["history"]) == 2
+
+
+@pytest.mark.parametrize("configuration", [None, {"blocking": None}])
+async def test_null_optional_fields_use_message_defaults(aiohttp_client, app, configuration):
+    client = await aiohttp_client(app)
+    params = {
+        "message": {"contextId": None, "parts": [{"kind": "text", "text": "hi"}]},
+        "configuration": configuration,
+    }
+    response = await client.post("/a2a", json=_rpc("message/send", params))
+    result = (await response.json())["result"]
+    assert result["status"]["state"] == STATE_COMPLETED
+    assert result["contextId"]
+
+
+async def test_null_params_and_absent_params_have_the_same_method_validation(aiohttp_client, app):
+    client = await aiohttp_client(app)
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "tasks/get"}
+    absent = await (await client.post("/a2a", json=rpc)).json()
+    explicit = await (await client.post("/a2a", json={**rpc, "params": None})).json()
+    assert absent["error"]["code"] == JSONRPC_INVALID_PARAMS
+    assert explicit == absent
 
 
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")

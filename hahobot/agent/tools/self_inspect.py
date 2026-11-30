@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from hahobot import __version__
 from hahobot.agent.tools.base import Tool, tool_parameters
+from hahobot.agent.tools.context import bind_tool_context
 from hahobot.agent.tools.schema import StringSchema, tool_parameters_schema
 from hahobot.agent.working_checkpoint import normalize_working_checkpoint
 
@@ -40,7 +41,9 @@ class SelfInspectTool(Tool):
         persona: str | None = None,
     ) -> None:
         """Bind the current chat/session context for later inspection."""
-        self._context.set((channel, chat_id, session_key or f"{channel}:{chat_id}", persona))
+        bind_tool_context(
+            self._context, (channel, chat_id, session_key or f"{channel}:{chat_id}", persona)
+        )
 
     @property
     def name(self) -> str:

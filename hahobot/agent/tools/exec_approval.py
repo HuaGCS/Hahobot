@@ -10,6 +10,8 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
+from hahobot.agent.tools.context import bind_tool_context
+
 
 @dataclass(frozen=True, slots=True)
 class ExecApprovalContext:
@@ -125,7 +127,7 @@ class ExecApprovalStore:
 
     def bind_context(self, context: ExecApprovalContext) -> None:
         """Bind an already captured turn origin to this async task."""
-        self._context.set(context)
+        bind_tool_context(self._context, context)
 
     def current_context(self) -> ExecApprovalContext | None:
         """Return the task-local origin, if one was bound."""

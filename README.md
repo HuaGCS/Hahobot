@@ -182,7 +182,9 @@ provider pool can fail over instead of hanging. Explicit persistent retry keeps 
 wait capped at 60 seconds. Compound waits such as `1m30s` count as 90 seconds. A 429
 reporting insufficient credits ends rate-limit retries for that target. In a pool, transient failures
 put a target on cooldown. Earlier targets get a single attempt and the final available target uses
-the configured retry budget. A deterministic client error ends the request. Streaming deltas go
+the configured retry budget, even if the alternatives enter cooldown during the first call.
+When every target is cooling, persistent mode waits for the earliest deadline and checks again.
+A deterministic client error ends the request. Streaming deltas go
 straight to the caller, and delivery of the first delta ends eligibility for replay or failover.
 Responses API function arguments retain their optional fields unless the tool opts into strict
 mode. Streaming finishes at the completed or incomplete event, even if the connection stays open.
@@ -792,9 +794,11 @@ before sending downloaded voice notes to the configured transcription provider.
 Xiaoyi WSS endpoints need a trusted certificate valid for the configured hostname or IP address.
 Weixin media uploads require `pycryptodome` or `cryptography`.
 
-Outbound delivery uses one FIFO per enabled channel instance. A retry on one instance lets other
-instances continue sending. Telegram, Discord, Feishu and Matrix keep independent streamed replies
-in the same chat. The manager applies `channels.sendMaxRetries` to transient failures.
+Outbound publishers wait for capacity on their own channel instance. Each instance delivers in
+FIFO order and coalesces adjacent matching text deltas while its transport is busy. Telegram,
+Discord, Feishu and Matrix keep up to 256 unfinished stream buffers per instance and expire them
+after 30 idle minutes on the next access. Shared external attachment downloads allow at most
+32 MiB and have a 30-second deadline including redirects. The manager applies `channels.sendMaxRetries` to transient failures.
 
 Recent upstream nanobot syncs already included here:
 
@@ -907,7 +911,8 @@ Notable gateway features:
       disabled while offline/reconnecting, reconnects use bounded exponential backoff, and a
       request-id receipt reattaches to an in-flight turn without submitting it twice
     - voice input via `/app/transcribe` using the configured transcription provider. Uploads require
-      a login session and accept up to 25 MiB of multipart field data per request
+      a login session and accept up to 25 MiB of field data in at most 16 multipart parts.
+      The entire body has an additional 64 KiB allowance for headers and boundaries
     - proactive/scheduled delivery: cron, heartbeat, and the `message` tool push into an open
       conversation (and persist so they show on reload) — ask the agent to "remind me in 10 minutes"
       or use the composer's reminder form
@@ -931,7 +936,8 @@ Notable gateway features:
   `memory.shared.*` Mem0 layer
 - restart-aware config saves: the admin page compares restart-required fields against the values
   used when the current process started, lists the exact changed paths, and offers a one-click
-  restart for the current gateway. `api.*` / `a2a.*` changes are kept separate and show the
+  restart for the current gateway. Each asynchronous shutdown step has five seconds. If a step
+  fails or times out, the gateway logs it, continues cleanup and replaces the process. `api.*` / `a2a.*` changes are kept separate and show the
   corresponding `hahobot serve --config ...` command because they belong to another process
 - runtime reloads expand environment references in string settings, including credentials and URLs.
   Admin visual and raw edits preserve the references on disk and keep environment-only credentials

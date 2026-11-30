@@ -223,7 +223,9 @@ async def handle_a2a_rpc(request: web.Request) -> web.Response:
         return _jsonrpc_error(None, JSONRPC_INVALID_REQUEST, "Missing or invalid method")
 
     req_id = body.get("id")
-    params = body.get("params", {})
+    params = body.get("params")
+    if params is None:
+        params = {}
     if not isinstance(params, dict):
         return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid params")
 
@@ -257,11 +259,16 @@ async def _handle_message(
     except ValueError as exc:
         return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, str(exc))
 
-    context_id = message.get("contextId", uuid.uuid4().hex)
+    context_id = message.get("contextId")
+    if context_id is None:
+        context_id = uuid.uuid4().hex
     if not isinstance(context_id, str) or not context_id.strip():
         return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid contextId")
-    config = params.get("configuration", {})
-    if not isinstance(config, dict) or not isinstance(config.get("blocking", True), bool):
+    config = params.get("configuration")
+    if config is not None and not isinstance(config, dict):
+        return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid configuration")
+    blocking = (config or {}).get("blocking")
+    if blocking is not None and not isinstance(blocking, bool):
         return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid configuration.blocking")
 
     task_id = uuid.uuid4().hex
@@ -294,7 +301,7 @@ async def _handle_message(
     worker.add_done_callback(finished)
     if stream:
         return await _stream_task(request, req_id, task, worker, stream)
-    if config.get("blocking", True):
+    if blocking is not False:
         await asyncio.gather(worker, return_exceptions=True)
     return _jsonrpc_result(req_id, task)
 
@@ -313,8 +320,8 @@ async def _handle_tasks_get(
         return _jsonrpc_error(req_id, TASK_NOT_FOUND, f"Task not found: {task_id}")
 
     # Optional historyLength — slice history without mutating the stored task.
-    if "historyLength" in params:
-        length = params["historyLength"]
+    length = params.get("historyLength")
+    if length is not None:
         if type(length) is not int or length < 0:
             return _jsonrpc_error(
                 req_id, JSONRPC_INVALID_PARAMS, "historyLength must be a non-negative integer"

@@ -13,6 +13,7 @@ from hahobot.agent.personas import (
     load_persona_scene_settings,
     resolve_persona_reference_image,
 )
+from hahobot.agent.tools.context import tool_context_scope
 from hahobot.bus.events import InboundMessage, OutboundMessage
 
 if TYPE_CHECKING:
@@ -271,22 +272,23 @@ class SceneCommandHandler:
         if not self.loop.tools.has("image_gen"):
             return self._response(msg, text(language, "scene_tool_disabled"))
 
-        self.loop._set_tool_context(
-            msg.channel,
-            msg.chat_id,
-            msg.metadata.get("message_id"),
-            persona=persona,
-        )
+        with tool_context_scope():
+            self.loop._set_tool_context(
+                msg.channel,
+                msg.chat_id,
+                msg.metadata.get("message_id"),
+                persona=persona,
+            )
 
-        tool, cast_params, error = self.loop.tools.prepare_call("image_gen", params)
-        if error:
-            return self._response(msg, text(language, "scene_generation_failed", error=error))
+            tool, cast_params, error = self.loop.tools.prepare_call("image_gen", params)
+            if error:
+                return self._response(msg, text(language, "scene_generation_failed", error=error))
 
-        try:
-            assert tool is not None  # guarded by prepare_call()
-            result = await tool.execute(**cast_params)
-        except Exception as exc:
-            result = f"Error generating scene: {exc}"
+            try:
+                assert tool is not None  # guarded by prepare_call()
+                result = await tool.execute(**cast_params)
+            except Exception as exc:
+                result = f"Error generating scene: {exc}"
 
         output_path = extract_generated_path(result) if isinstance(result, str) else None
         if output_path is None or not Path(output_path).exists():

@@ -42,7 +42,7 @@ from hahobot.agent.i18n import (
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import BaseChannel, RateLimitedSendError
-from hahobot.channels.streaming import StreamBufferMixin, StreamKey, stream_buffer_key
+from hahobot.channels.streaming import StreamBufferMixin, StreamBuffers, stream_buffer_key
 from hahobot.command.catalog import (
     normalize_telegram_command_text,
     telegram_forwardable_commands,
@@ -403,7 +403,7 @@ class TelegramChannel(BaseChannel):
         self._message_threads: dict[tuple[str, int], int] = {}
         self._bot_user_id: int | None = None
         self._bot_username: str | None = None
-        self._stream_bufs: dict[StreamKey, _StreamBuf] = {}
+        self._stream_bufs: StreamBuffers[_StreamBuf] = StreamBuffers()
         self._command_capabilities = frozenset(command_capabilities or ())
         self._command_menu_registered = False
         self._command_refresh_task: asyncio.Task[None] | None = None
@@ -901,6 +901,7 @@ class TelegramChannel(BaseChannel):
 
     async def stop(self) -> None:
         """Stop the Telegram bot."""
+        self._stream_bufs.clear()
         self._running = False
         if self._run_stop_event is not None:
             self._run_stop_event.set()

@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -252,6 +253,31 @@ class SessionManager:
         except FileNotFoundError:
             return None
         return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def list_session_revisions(
+        self, known: Mapping[str, tuple[int, int, int]] | None = None
+    ) -> dict[str, tuple[int, int, int]]:
+        """List revisions, avoiding metadata reads for already verified unchanged files."""
+        revisions = {}
+        for path in self.sessions_dir.glob("*.jsonl"):
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
+            revision = stat.st_ino, stat.st_size, stat.st_mtime_ns
+            decoded = self._decode_storage_key(path.stem)
+            if (
+                decoded
+                and known is not None
+                and known.get(decoded) == revision
+                and self._storage_key(decoded) == path.stem
+            ):
+                key = decoded
+            else:
+                # A legacy filename can also be valid base64. Its stored key is authoritative.
+                key = self._stored_key_for_path(path) or decoded or path.stem.replace("_", ":", 1)
+            revisions[key] = revision
+        return revisions
 
     def refresh_clean_session(self, session: Session) -> bool:
         """Refresh a settled transcript from JSONL without detaching existing references."""

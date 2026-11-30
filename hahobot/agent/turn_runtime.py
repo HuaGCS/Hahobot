@@ -11,6 +11,7 @@ from loguru import logger
 
 from hahobot.agent.privacy import strip_private_text
 from hahobot.agent.skills import SkillsLoader
+from hahobot.agent.tools.context import tool_context_scope
 from hahobot.agent.tools.message import MessageTool
 from hahobot.bus.events import OutboundMessage
 from hahobot.session.temporary import is_temporary_session_key
@@ -37,20 +38,21 @@ class TurnRuntimeManager:
         on_stream_end: Callable[..., Awaitable[None]] | None = None,
     ) -> OutboundMessage | None:
         """Process one inbound message and return the outbound payload."""
-        self._start_message_tool_turn()
-        await self.loop._reload_runtime_config_if_needed()
-        if msg.channel != "system":
-            msg = self.loop._normalize_session_message(msg)
+        with tool_context_scope():
+            self._start_message_tool_turn()
+            await self.loop._reload_runtime_config_if_needed()
+            if msg.channel != "system":
+                msg = self.loop._normalize_session_message(msg)
 
-        if msg.channel == "system":
-            return await self._process_system_message(msg)
-        return await self._process_chat_message(
-            msg,
-            session_key=session_key,
-            on_progress=on_progress,
-            on_stream=on_stream,
-            on_stream_end=on_stream_end,
-        )
+            if msg.channel == "system":
+                return await self._process_system_message(msg)
+            return await self._process_chat_message(
+                msg,
+                session_key=session_key,
+                on_progress=on_progress,
+                on_stream=on_stream,
+                on_stream_end=on_stream_end,
+            )
 
     @staticmethod
     def _system_origin(chat_id: str) -> tuple[str, str]:

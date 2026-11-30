@@ -187,9 +187,13 @@ File operations have path traversal protection, but:
 - Admin, WebUI and browser status responses set `nosniff`, deny framing and use a same-origin
   referrer policy. Local chat media also receives a sandboxed content policy. Only PNG, JPEG,
   GIF, WebP and BMP render inline. SVG, HTML and other local artifacts are downloads.
-- Voice transcription counts multipart field bytes as they arrive. A request over 25 MiB
-  returns `413`, discards staged audio and skips the upstream provider. An unauthenticated
-  request returns JSON with `401`.
+- Voice transcription bounds both field content (25 MiB total) and the complete multipart body
+  (25 MiB + 64 KiB, at most 16 parts), including uploads without a Content-Length. Oversized
+  requests return `413`, malformed multipart returns `400`, and staged files are removed before
+  returning. Authentication failures return JSON with `401`.
+- External channel attachment downloads using the shared fetcher have a 32 MiB content limit
+  and a 30-second total deadline covering DNS, redirects and reads. The client negotiates gzip
+  or identity encoding and bounds both compressed and decoded payload sizes.
 - The persona editor validates all inputs before replacing files and restores earlier edits
   if a subsequent file operation fails. Correcting an invalid scene template incurs no additional
   image-generation call.

@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from hahobot.agent.tools.base import Tool, tool_parameters
+from hahobot.agent.tools.context import bind_tool_context
 from hahobot.agent.tools.schema import (
     BooleanSchema,
     IntegerSchema,
@@ -62,8 +63,8 @@ class CronTool(Tool):
 
     def set_context(self, channel: str, chat_id: str) -> None:
         """Set the current session context for delivery (via ContextVar)."""
-        _cron_channel.set(channel)
-        _cron_chat_id.set(chat_id)
+        bind_tool_context(_cron_channel, channel)
+        bind_tool_context(_cron_chat_id, chat_id)
 
     def set_default_timezone(self, timezone: str) -> None:
         """Update the default timezone used for schedule parsing/display."""

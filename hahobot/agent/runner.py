@@ -892,15 +892,20 @@ class AgentRunner:
         # results (or just the system prompt) would lose the action the model just took.
         if non_system[-1].get("role") == "tool" and not any(m.get("role") == "user" for m in kept):
             user_idx = next(
-                (i for i in reversed(range(len(non_system))) if non_system[i]["role"] == "user"),
+                (
+                    i
+                    for i in reversed(range(len(non_system)))
+                    if non_system[i].get("role") == "user"
+                ),
                 None,
             )
-            batch_idx = len(non_system) - 1
-            while batch_idx and non_system[batch_idx]["role"] == "tool":
-                batch_idx -= 1
-            recent_batch = non_system[batch_idx:]
-            if recent_batch[0].get("tool_calls") and not find_legal_message_start(recent_batch):
-                kept = recent_batch
+            if not kept:
+                batch_idx = len(non_system) - 1
+                while batch_idx and non_system[batch_idx].get("role") == "tool":
+                    batch_idx -= 1
+                recent_batch = non_system[batch_idx:]
+                if recent_batch[0].get("tool_calls") and not find_legal_message_start(recent_batch):
+                    kept = recent_batch
             if user_idx is not None:
                 kept = [non_system[user_idx], *kept]
         return system_messages + kept

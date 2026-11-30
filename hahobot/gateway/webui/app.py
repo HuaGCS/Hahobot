@@ -18,11 +18,12 @@ import tempfile
 import time
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 from weakref import WeakSet
 
-from aiohttp import BodyPartReader, WSCloseCode, WSMsgType, web
+from aiohttp import BodyPartReader, MultipartReader, StreamReader, WSCloseCode, WSMsgType, web
+from aiohttp.http_exceptions import HttpProcessingError
 from loguru import logger
 
 from hahobot.agent.memory_metadata import load_persona_memory_layer_status
@@ -59,6 +60,8 @@ _WEBUI_SESSION_PREFIX = "webui:"
 _DEFAULT_WEBUI_SESSION = "webui:default"
 _MAX_WS_MSG_BYTES = 4 * 1024 * 1024
 _MAX_TRANSCRIPTION_BYTES = 25 * 1024 * 1024
+_MAX_TRANSCRIPTION_FORM_BYTES = _MAX_TRANSCRIPTION_BYTES + 64 * 1024
+_MAX_TRANSCRIPTION_PARTS = 16
 _SESSION_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -285,11 +288,64 @@ def _transcription_settings(request: web.Request) -> tuple[str, str, str | None]
     return provider, api_key, language
 
 
+class _LimitedMultipartStream:
+    """Check ingress on every parser read, including boundary and header lines."""
+
+    def __init__(self, source: StreamReader):
+        self.source = source
+
+    def _check_size(self) -> None:
+        # aiohttp counts bytes fed by HTTP, so multipart lookahead/unread stays counted once.
+        received = max(self.source.total_bytes, getattr(self.source, "total_raw_bytes", 0))
+        if received > _MAX_TRANSCRIPTION_FORM_BYTES:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=_MAX_TRANSCRIPTION_FORM_BYTES, actual_size=received
+            )
+
+    async def read(self, size: int) -> bytes:
+        data = await self.source.read(size)
+        self._check_size()
+        return data
+
+    async def readline(self) -> bytes:
+        try:
+            return await self.source.readline()
+        finally:
+            self._check_size()
+
+    def unread_data(self, data: bytes) -> None:
+        self.source.unread_data(data)
+
+    def at_eof(self) -> bool:
+        return self.source.at_eof()
+
+
+class _AudioFormReader(MultipartReader):
+    _parts = 0
+
+    async def fetch_next_part(self) -> MultipartReader | BodyPartReader:
+        # Include the optional _charset_ part that aiohttp consumes internally.
+        self._parts += 1
+        if self._parts > _MAX_TRANSCRIPTION_PARTS:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=_MAX_TRANSCRIPTION_PARTS, actual_size=self._parts
+            )
+        return await super().fetch_next_part()
+
+
 async def _read_audio_upload(request: web.Request, directory: Path) -> Path | None:
-    """Count all multipart field bytes while saving only the first audio field."""
+    """Bound multipart framing and field bodies while saving only the first audio field."""
+    if (
+        request.content_length is not None
+        and request.content_length > _MAX_TRANSCRIPTION_FORM_BYTES
+    ):
+        raise web.HTTPRequestEntityTooLarge(
+            max_size=_MAX_TRANSCRIPTION_FORM_BYTES, actual_size=request.content_length
+        )
     audio = None
     received = 0
-    reader = await request.multipart()
+    payload = _LimitedMultipartStream(request.content)
+    reader = _AudioFormReader(request.headers, cast(StreamReader, payload))
     async for field in reader:
         if not isinstance(field, BodyPartReader):
             raise ValueError("Expected an audio form field")
@@ -309,6 +365,9 @@ async def _read_audio_upload(request: web.Request, directory: Path) -> Path | No
                     )
                 if handle is not None:
                     handle.write(chunk)
+    # MultipartReader stops at the final boundary; the HTTP body may still have an epilogue.
+    while await payload.read(64 * 1024):
+        pass
     return audio
 
 
@@ -325,7 +384,8 @@ async def webui_transcribe(request: web.Request) -> web.Response:
             audio = await _read_audio_upload(request, Path(directory))
         except web.HTTPRequestEntityTooLarge:
             return web.json_response({"error": "upload_too_large"}, status=413)
-        except ValueError:
+        except (ValueError, RuntimeError, HttpProcessingError, AssertionError):
+            # Supported aiohttp versions also use assertions for malformed MIME framing.
             return web.json_response({"error": "invalid_multipart"}, status=400)
         if audio is None:
             return web.json_response({"error": "no_audio"}, status=400)

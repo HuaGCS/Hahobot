@@ -135,9 +135,8 @@ async def _browser_post(client, path, *, data=None, **kwargs):
     page = await client.get("/app", cookies=cookies)
     token = _page_token(await page.text())
     if path == "/app/transcribe":
-        return await client.post(
-            path, data=data, headers={"X-CSRF-Token": token}, cookies=cookies, **kwargs
-        )
+        headers = {"X-CSRF-Token": token, **kwargs.pop("headers", {})}
+        return await client.post(path, data=data, headers=headers, cookies=cookies, **kwargs)
     return await client.post(
         path, data={**(data or {}), "csrf_token": token}, cookies=cookies, **kwargs
     )
@@ -944,6 +943,119 @@ async def test_webui_transcribe_size_limit(
         assert transcribed == []
 
 
+@pytest.mark.parametrize(
+    "case", ["content_length", "chunked_preamble", "chunked_epilogue", "parts"]
+)
+async def test_transcribe_limits_multipart_framing(tmp_path, client_factory, monkeypatch, case):
+    from unittest.mock import AsyncMock
+
+    from hahobot.gateway.webui import app as webui
+
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    monkeypatch.setattr(webui.tempfile, "tempdir", str(uploads))
+    monkeypatch.setattr(webui, "_MAX_TRANSCRIPTION_FORM_BYTES", 512)
+    monkeypatch.setattr(webui, "_MAX_TRANSCRIPTION_PARTS", 2)
+    transcribe = AsyncMock()
+    monkeypatch.setattr(
+        "hahobot.providers.transcription.GroqTranscriptionProvider.transcribe", transcribe
+    )
+    client = await client_factory(_make_app_with_groq(tmp_path))
+    audio = b'--voice\r\nContent-Disposition: form-data; name="audio"\r\n\r\ntest\r\n'
+    empty = b'--voice\r\nContent-Disposition: form-data; name="note"\r\n\r\n\r\n'
+    end = b"--voice--\r\n"
+    notes = b"voice memo\r\n" * 60
+    if case == "content_length":
+
+        def unexpected_reader(*args):
+            pytest.fail("declared oversized body reached multipart parsing")
+
+        monkeypatch.setattr(webui, "_AudioFormReader", unexpected_reader)
+        body = notes + audio + end
+    elif case == "parts":
+        body = audio + empty * 2 + end
+    else:
+
+        async def chunks():
+            if case == "chunked_preamble":
+                yield notes
+            yield audio + end
+            if case == "chunked_epilogue":
+                # MultipartReader only consumes two epilogue lines after the last boundary.
+                yield b"one\r\ntwo\r\n"
+                await asyncio.sleep(0)
+                yield notes
+
+        body = chunks()
+    resp = await _browser_post(
+        client,
+        "/app/transcribe",
+        data=body,
+        headers={"Content-Type": "multipart/form-data; boundary=voice"},
+    )
+    assert resp.status == 413
+    assert await resp.json() == {"error": "upload_too_large"}
+    transcribe.assert_not_awaited()
+    assert list(uploads.iterdir()) == []
+
+
+async def test_transcribe_accepts_full_audio_budget_with_form_headers(
+    tmp_path, client_factory, monkeypatch
+):
+    from aiohttp import FormData
+
+    sizes = []
+
+    async def transcribe(self, file_path):
+        sizes.append(Path(file_path).stat().st_size)
+        return "voice"
+
+    monkeypatch.setattr(
+        "hahobot.providers.transcription.GroqTranscriptionProvider.transcribe", transcribe
+    )
+    client = await client_factory(_make_app_with_groq(tmp_path))
+    form = FormData()
+    size = 25 * 1024 * 1024
+    form.add_field("audio", b"a" * size, filename="test.webm", content_type="audio/webm")
+    resp = await _browser_post(client, "/app/transcribe", data=form)
+    assert resp.status == 200 and await resp.json() == {"text": "voice"}
+    assert sizes == [size]
+
+
+@pytest.mark.parametrize("error", ["http", "runtime", "assertion"])
+async def test_transcribe_multipart_parser_errors_are_client_errors(
+    tmp_path, client_factory, monkeypatch, error
+):
+    from aiohttp import FormData, MultipartReader
+    from aiohttp.http_exceptions import HttpProcessingError
+
+    from hahobot.gateway.webui import app as webui
+
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    monkeypatch.setattr(webui.tempfile, "tempdir", str(uploads))
+    original_next = MultipartReader.next
+
+    async def read_part(reader):
+        if list(uploads.rglob("audio.webm")):
+            errors = {
+                "http": HttpProcessingError,
+                "runtime": RuntimeError,
+                "assertion": AssertionError,
+            }
+            raise errors[error]()
+        return await original_next(reader)
+
+    monkeypatch.setattr(MultipartReader, "next", read_part)
+    client = await client_factory(_make_app_with_groq(tmp_path))
+    form = FormData()
+    form.add_field("audio", b"memo", filename="audio.webm")
+    resp = await _browser_post(client, "/app/transcribe", data=form)
+    assert resp.status == 400
+    assert await resp.json() == {"error": "invalid_multipart"}
+    assert list(uploads.iterdir()) == []
+
+
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
 @pytest.mark.asyncio
 async def test_webui_transcribe_requires_auth(tmp_path: Path, client_factory) -> None:
@@ -1473,9 +1585,12 @@ async def test_public_login_assets_are_allowlisted_and_revalidated(tmp_path, cli
     assert 'href="/admin/assets/admin.css"' in await login.text()
     url = "/admin/assets/model-picker.js"
     js = await client.get(url)
-    assert js.status == 200 and "javascript" in js.content_type
+    assert js.status == 200 and js.headers["Content-Type"] == "text/javascript; charset=utf-8"
     assert "data-fetch-models" in await js.text()
-    css = await (await client.get("/admin/assets/admin.css")).text()
+    css_resp = await client.get("/admin/assets/admin.css")
+    assert css_resp.headers["Content-Type"] == "text/css; charset=utf-8"
+    assert css_resp.headers["X-Content-Type-Options"] == "nosniff"
+    css = await css_resp.text()
     assert "color-scheme: light dark" in css
     assert "@media (prefers-color-scheme: light)" in css
     tabs = await (await client.get("/admin/assets/config-tabs.js")).text()

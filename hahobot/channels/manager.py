@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -13,7 +13,7 @@ from typing import Any
 from loguru import logger
 
 from hahobot.bus.events import OutboundMessage
-from hahobot.bus.queue import MessageBus
+from hahobot.bus.queue import MessageBus, OutboundDelivery
 from hahobot.channels.base import (
     BaseChannel,
     NonRetriableSendError,
@@ -58,8 +58,8 @@ class ChannelManager:
         self.bus = bus
         self.channels: dict[str, BaseChannel] = {}
         self._dispatch_task: asyncio.Task | None = None
-        self._outbound_queues: dict[str, asyncio.Queue[OutboundMessage]] = {}
-        self._outbound_head: OutboundMessage | None = None
+        self._outbound_queues: dict[str, asyncio.Queue[OutboundDelivery]] = {}
+        self._outbound_heads: dict[str, OutboundMessage] = {}
 
         self._init_channels()
 
@@ -74,7 +74,7 @@ class ChannelManager:
         enabled_names = {
             name
             for name, section in self.config.channels
-            if self._config_field(section, "enabled", False)
+            if name != "voice_reply" and self._config_field(section, "enabled", False)
         }
         for name, cls in discover_all(enabled_names).items():
             section = getattr(self.config.channels, name, None)
@@ -300,43 +300,58 @@ class ChannelManager:
     async def _dispatch_outbound(self) -> None:
         """Route FIFO deliveries to independent channel-instance workers."""
         logger.info("Outbound dispatcher started")
-        # Bound total queued work even if a transport stops accepting messages.
-        # Leave room for one delivery per channel when the bus has a tiny capacity.
         queues = self._outbound_queues
-        for name in self.channels:
-            if name not in queues:
-                queues[name] = asyncio.Queue()
-        maxsize = self.bus.outbound.maxsize
-        queued = sum(q.qsize() for q in queues.values())
-        capacity = maxsize + len(self.channels)
-        slots = asyncio.Semaphore(max(0, capacity - queued)) if maxsize > 0 else None
 
-        async def deliver(name: str, channel: BaseChannel) -> None:
-            queue = queues[name]
+        async def deliver(name: str, queue: asyncio.Queue[OutboundDelivery]) -> None:
+            def take_next() -> OutboundMessage:
+                nonlocal consumed
+                msg = queue.get_nowait().take()
+                consumed += 1
+                return msg
+
             while True:
-                msg = await queue.get()
-                if slots is not None:
-                    slots.release()
-                await self._send_with_retry(channel, msg)
+                msg = self._outbound_heads.pop(name, None)
+                if msg is None:
+                    msg = (await queue.get()).take()
+                consumed = 1
+                try:
+                    if msg.metadata.get("_stream_delta") and not msg.metadata.get("_stream_end"):
+                        msg, boundary = self._coalesce_stream_deltas(msg, take_next)
+                        if boundary:
+                            self._outbound_heads[name] = boundary[0]
+                            consumed -= 1  # This item belongs to the next delivery.
+                    channel = self.channels.get(name)
+                    if channel is not None:
+                        await self._send_with_retry(channel, msg)
+                finally:
+                    for _ in range(consumed):
+                        queue.task_done()
+                        self.bus.outbound.task_done()
 
         async with asyncio.TaskGroup() as workers:
-            for name, channel in self.channels.items():
-                workers.create_task(deliver(name, channel), name=f"outbound:{name}")
+            started: set[str] = set()
+
+            def worker_queue(name: str) -> asyncio.Queue[OutboundDelivery]:
+                if name not in queues:
+                    queues[name] = asyncio.Queue(self.bus.outbound.channel_capacity)
+                if name not in started:
+                    workers.create_task(deliver(name, queues[name]), name=f"outbound:{name}")
+                    started.add(name)
+                return queues[name]
+
+            for name in queues:
+                worker_queue(name)  # Resume queued work after a stop/start.
             while True:
-                if slots is not None:
-                    await slots.acquire()
-                msg = self._outbound_head or await self.bus.consume_outbound()
-                self._outbound_head = None
+                delivery = await self.bus.outbound.claim()
+                msg = delivery.message
                 if msg.channel not in self.channels:
                     logger.warning("Unknown channel: {}", msg.channel)
                 elif self._outbound_enabled(msg):
-                    if msg.metadata.get("_stream_delta") and not msg.metadata.get("_stream_end"):
-                        msg, boundary = self._coalesce_stream_deltas(msg)
-                        self._outbound_head = boundary[0] if boundary else None
-                    queues[msg.channel].put_nowait(msg)
+                    # The publisher already reserved a slot in this channel's quota.
+                    worker_queue(msg.channel).put_nowait(delivery)
                     continue
-                if slots is not None:
-                    slots.release()
+                delivery.take()
+                self.bus.outbound.task_done()
 
     def _outbound_enabled(self, msg: OutboundMessage) -> bool:
         if not msg.metadata.get("_progress"):
@@ -367,7 +382,7 @@ class ChannelManager:
             await channel.send(msg)
 
     def _coalesce_stream_deltas(
-        self, first_msg: OutboundMessage
+        self, first_msg: OutboundMessage, take_next: Callable[[], OutboundMessage]
     ) -> tuple[OutboundMessage, list[OutboundMessage]]:
         """Merge adjacent deltas with identical routing and rendering context."""
         chunks = [first_msg.content]
@@ -375,7 +390,7 @@ class ChannelManager:
         boundary = []
         while True:
             try:
-                next_msg = self.bus.outbound.get_nowait()
+                next_msg = take_next()
             except asyncio.QueueEmpty:
                 break
             next_meta = next_msg.metadata
@@ -447,7 +462,7 @@ class ChannelManager:
                 logger.error(
                     "Failed to send to {} without retry: {} - {}", msg.channel, type(e).__name__, e
                 )
-                return
+                break
             except Exception as e:
                 loop = asyncio.get_running_loop()
                 exhausted = attempt >= max_attempts if deadline is None else loop.time() >= deadline
@@ -459,7 +474,7 @@ class ChannelManager:
                         type(e).__name__,
                         e,
                     )
-                    return
+                    break
                 delay = _SEND_RETRY_DELAYS[min(attempt - 1, len(_SEND_RETRY_DELAYS) - 1)]
                 if isinstance(e, RateLimitedSendError):
                     delay = max(delay, e.retry_after)
@@ -469,7 +484,7 @@ class ChannelManager:
                         logger.warning(
                             "Rate limit extends beyond delivery deadline for {}", msg.channel
                         )
-                        return
+                        break
                     delay = min(delay, max(0.0, remaining))
                 attempt_label = str(attempt)
                 if deadline is None:
@@ -485,6 +500,9 @@ class ChannelManager:
                     await asyncio.sleep(delay)
                 except asyncio.CancelledError:
                     raise  # Propagate cancellation during sleep
+
+        if msg.metadata.get("_stream_end") and not msg.metadata.get("_merge_next"):
+            channel.discard_stream(msg.chat_id, msg.metadata)
 
     def get_channel(self, name: str) -> BaseChannel | None:
         """Get a channel by name."""

@@ -9,6 +9,7 @@ from typing import Any
 from hahobot.agent.history_archive import HistoryArchiveStore, content_to_text
 from hahobot.agent.history_dates import InvalidHistoryDateError
 from hahobot.agent.tools.base import Tool
+from hahobot.agent.tools.context import bind_tool_context
 
 
 class _HistoryTool(Tool):
@@ -29,7 +30,7 @@ class _HistoryTool(Tool):
     ) -> None:
         if not session_key and channel and chat_id:
             session_key = f"{channel}:{chat_id}"
-        self._context.set((persona, session_key))
+        bind_tool_context(self._context, (persona, session_key))
 
     def _store(self) -> HistoryArchiveStore:
         return HistoryArchiveStore(

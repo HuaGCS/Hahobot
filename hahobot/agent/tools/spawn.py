@@ -4,6 +4,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from hahobot.agent.tools.base import Tool, tool_parameters
+from hahobot.agent.tools.context import bind_tool_context
 from hahobot.agent.tools.schema import StringSchema, tool_parameters_schema
 
 if TYPE_CHECKING:
@@ -44,13 +45,14 @@ class SpawnTool(Tool):
         sender_id: str | None = None,
     ) -> None:
         """Set the origin context for subagent announcements."""
-        self._context.set(
+        bind_tool_context(
+            self._context,
             (
                 channel,
                 chat_id,
                 session_key or f"{channel}:{chat_id}",
                 sender_id or "user",
-            )
+            ),
         )
 
     @property

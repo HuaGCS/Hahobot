@@ -12,11 +12,10 @@ RUN apt-get update && \
     apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*
 
-FROM runtime-base
+FROM runtime-base AS builder
 
 WORKDIR /app
 ENV UV_PROJECT_ENVIRONMENT=/opt/hahobot-venv UV_LINK_MODE=copy
-ENV PATH="/opt/hahobot-venv/bin:${PATH}"
 # Keep the API and previously bundled channel SDKs available in the shared image.
 ARG HAHOBOT_EXTRAS="--extra api --extra discord --extra feishu --extra dingtalk --extra qq --extra mochat"
 COPY pyproject.toml uv.lock README.md LICENSE ./
@@ -30,6 +29,9 @@ RUN --mount=type=cache,id=hahobot-uv,target=/root/.cache/uv,sharing=locked \
     uv sync --frozen --no-dev --no-editable $HAHOBOT_EXTRAS
 
 # Install the application read-only for the unprivileged runtime user.
+FROM runtime-base AS runtime
+COPY --from=builder /opt/hahobot-venv /opt/hahobot-venv
+ENV PATH="/opt/hahobot-venv/bin:${PATH}"
 RUN useradd -m -u 1000 -s /bin/bash hahobot && \
     install -d -o hahobot -g hahobot /home/hahobot/.hahobot
 
@@ -38,6 +40,7 @@ RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh && chmod +x /usr/local/bin/ent
 
 USER hahobot
 ENV HOME=/home/hahobot
+WORKDIR /home/hahobot
 
 # Gateway and API default ports
 EXPOSE 18790

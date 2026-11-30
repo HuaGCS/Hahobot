@@ -26,16 +26,21 @@ jobs:
         "$bin/hahobot" --version
         "$bin/nanobot" --version
         "$bin/openclaw" --version
+        "$bin/python" -m hahobot --version
+        printf '{}\n' > smoke-config.json
+        "$bin/hahobot" channels status --config smoke-config.json
         "$bin/python" -I - <<'PY'
         from importlib.util import find_spec
         from nanobot import Nanobot
         from hahobot.api import server
         from hahobot.bus.queue import MessageBus
         from hahobot.channels.manager import ChannelManager
+        from hahobot.channels.registry import discover_all
         from hahobot.config.schema import Config
         from hahobot.gateway.http import create_http_app
 
         assert not ChannelManager(Config(), MessageBus()).enabled_channels
+        assert "email" in discover_all()
         assert all(find_spec(name) is None for name in ("discord", "lark_oapi", "botpy", "socketio"))
         PY
 

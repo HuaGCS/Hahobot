@@ -39,12 +39,14 @@ try:
     from nio.crypto.attachments import decrypt_attachment
     from nio.exceptions import EncryptionError
 except ImportError as e:
-    raise ImportError('Matrix dependencies not installed. Run: pip install -e ".[matrix]"') from e
+    raise ImportError(
+        'Matrix dependencies not installed. Run: pip install "hahobot-ai[matrix]"'
+    ) from e
 
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import BaseChannel
-from hahobot.channels.streaming import StreamBufferMixin, StreamKey, stream_buffer_key
+from hahobot.channels.streaming import StreamBufferMixin, StreamBuffers, stream_buffer_key
 from hahobot.config.paths import get_data_dir
 from hahobot.config.schema import MatrixConfig, MatrixInstanceConfig
 from hahobot.utils.helpers import _write_text_atomic, safe_filename
@@ -267,7 +269,7 @@ class MatrixChannel(BaseChannel):
         self._workspace = Path(workspace).expanduser() if workspace is not None else None
         self._server_upload_limit_bytes: int | None = None
         self._server_upload_limit_checked = False
-        self._stream_bufs: dict[StreamKey, _StreamBuf] = {}
+        self._stream_bufs: StreamBuffers[_StreamBuf] = StreamBuffers()
 
     def _get_store_path(self) -> Path:
         """Return the Matrix sync/encryption store path for this channel instance."""
@@ -369,6 +371,7 @@ class MatrixChannel(BaseChannel):
 
     async def stop(self) -> None:
         """Stop the Matrix channel with graceful sync shutdown."""
+        self._stream_bufs.clear()
         self._running = False
         for room_id in list(self._typing_tasks):
             await self._stop_typing_keepalive(room_id, clear_typing=False)

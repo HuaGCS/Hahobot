@@ -45,8 +45,10 @@ PY
 # Optional arguments are forwarded to docker build (for example, a build proxy).
 docker build "$@" --iidfile "$scratch/iid" --tag "$image" .
 docker run --rm --cidfile "$scratch/cid" --network "$network" --cap-drop ALL \
-    --workdir /tmp --entrypoint /bin/sh -i "$image" -eu <<'SH'
+    --entrypoint /bin/sh -i "$image" -eu <<'SH'
 test "$(id -u)" != 0
+test "$(pwd)" = "$HOME"
+test ! -e /app/hahobot
 entrypoint.sh onboard
 entrypoint.sh status > /tmp/hahobot-status
 cat /tmp/hahobot-status
@@ -56,6 +58,7 @@ done
 nanobot --version
 openclaw --version
 python -m nanobot --version
+python -m hahobot --version
 node --version
 npm --version
 
@@ -67,6 +70,7 @@ from nanobot import Nanobot
 from hahobot.config.loader import load_config, save_config
 
 package_root = Path(hahobot.__file__).parent
+assert package_root.is_relative_to("/opt/hahobot-venv")
 assert (package_root / "bridge" / "package-lock.json").is_file()
 assert (package_root / "templates" / "AGENTS.md").is_file()
 config = load_config()

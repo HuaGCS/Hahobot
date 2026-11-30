@@ -17,6 +17,7 @@ from loguru import logger
 
 from hahobot.agent.personas import resolve_persona_reference_image
 from hahobot.agent.tools.base import Tool
+from hahobot.agent.tools.context import bind_tool_context
 from hahobot.security.network import (
     PinnedDNSAsyncTransport,
     UnsafeURLRequestError,
@@ -190,7 +191,7 @@ class ImageGenTool(Tool):
 
     def set_persona(self, persona: str | None) -> None:
         """Bind the current session persona for __default__ reference resolution."""
-        self._persona.set(persona)
+        bind_tool_context(self._persona, persona)
 
     @property
     def name(self) -> str:

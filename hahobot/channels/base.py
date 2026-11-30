@@ -11,6 +11,7 @@ from loguru import logger
 
 from hahobot.bus.events import InboundMessage, OutboundMessage
 from hahobot.bus.queue import MessageBus
+from hahobot.channels.streaming import StreamBuffers, stream_buffer_key
 from hahobot.config.paths import resolve_workspace_path
 from hahobot.utils.delivery import delivery_artifacts_root
 
@@ -47,6 +48,7 @@ class BaseChannel(ABC):
     transcription_provider: str = "groq"
     transcription_api_key: str = ""
     transcription_language: str | None = None
+    _stream_bufs: StreamBuffers | None = None
 
     @classmethod
     def default_config(cls) -> dict[str, Any] | None:
@@ -149,6 +151,11 @@ class BaseChannel(ABC):
         Implementations should raise on delivery failure so the channel manager
         can apply any retry policy in one place.
         """
+
+    def discard_stream(self, chat_id: str, metadata: dict[str, Any]) -> None:
+        """Release the buffer after the delivery owner abandons a final frame."""
+        if self._stream_bufs is not None:
+            self._stream_bufs.pop(stream_buffer_key(chat_id, metadata), None)
 
     async def send_delta(  # noqa: B027 -- intentional no-op default; channels opt in to streaming
         self, chat_id: str, delta: str, metadata: dict[str, Any] | None = None

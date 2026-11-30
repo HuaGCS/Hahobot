@@ -374,3 +374,98 @@ async def test_concurrent_failover_skips_target_cooled_during_primary_attempt():
         assert await asyncio.wait_for(task, 1) is error
     assert (first.calls, second.calls) == (2, 1)
     assert (await pool.chat([])).retry_after is not None
+
+
+@pytest.mark.parametrize(
+    "mode,expected_waits", [("standard", [1, 2, 4]), ("persistent", [1, 2, 4, 4])]
+)
+async def test_inflight_last_available_target_keeps_one_retry_budget(
+    monkeypatch, mode, expected_waits
+):
+    started, release = asyncio.Event(), asyncio.Event()
+    busy = LLMResponse(content="busy", finish_reason="error", error_status_code=503)
+    now = 1000.0
+    monkeypatch.setattr("hahobot.providers.pool_provider.monotonic", lambda: now)
+    waits = []
+
+    async def wait(delay):
+        nonlocal now
+        waits.append(delay)
+        now += 31  # The alternative becomes ready after the first target claimed the budget.
+
+    class BlockPrimary(ScriptedProvider):
+        async def chat(self, **kwargs):
+            if not self.calls:
+                started.set()
+                await release.wait()
+            return await super().chat(**kwargs)
+
+    first = BlockPrimary([busy] * 4 + [LLMResponse(content="recovered")])
+    second = ScriptedProvider([busy])
+    pool = ProviderPoolProvider(
+        [ProviderPoolEntry("a", first), ProviderPoolEntry("b", second)], strategy="round_robin"
+    )
+    monkeypatch.setattr("hahobot.providers.base.asyncio.sleep", wait)
+    task = asyncio.create_task(pool.chat_with_retry([], retry_mode=mode))
+    async with asyncio.timeout(2):
+        await started.wait()
+
+        # This independent round-robin stream hits the fallback, exposes a delta, then fails.
+        async def consume(_text):
+            pass
+
+        assert await pool.chat_stream([], on_content_delta=consume) is busy
+        release.set()
+        result = await task
+    assert waits == expected_waits
+    assert first.calls == len(waits) + 1
+    assert second.calls == 1
+    assert result.content == ("busy" if mode == "standard" else "recovered")
+
+
+async def test_persistent_pool_waits_for_earliest_cooldown_before_selecting(monkeypatch):
+    now = 2000.0
+    monkeypatch.setattr("hahobot.providers.pool_provider.monotonic", lambda: now)
+    busy = LLMResponse(content="busy", finish_reason="error", error_status_code=503)
+    first = ScriptedProvider([LLMResponse(content="busy", finish_reason="error", retry_after=45)])
+    second = ScriptedProvider([busy, LLMResponse(content="ready")])
+    pool = ProviderPoolProvider([ProviderPoolEntry("a", first), ProviderPoolEntry("b", second)])
+    assert await pool.chat([]) is busy
+    assert (await pool.chat_with_retry([])).retry_after == 30
+
+    waits, progress = [], []
+
+    async def wait(delay):
+        nonlocal now
+        waits.append(delay)
+        now += delay
+
+    async def on_wait(notice):
+        progress.append(notice)
+
+    monkeypatch.setattr("hahobot.providers.base.asyncio.sleep", wait)
+    result = await pool.chat_with_retry([], retry_mode="persistent", on_retry_wait=on_wait)
+    assert result.content == "ready"
+    assert waits == [30] and len(progress) == 1
+    assert (first.calls, second.calls) == (1, 2)
+
+
+async def test_persistent_pool_all_cooldown_wait_propagates_cancel(monkeypatch):
+    busy = LLMResponse(content="busy", finish_reason="error", error_status_code=503)
+    provider = ScriptedProvider([busy])
+    pool = ProviderPoolProvider([ProviderPoolEntry("a", provider)])
+    assert await pool.chat([]) is busy
+    waiting = asyncio.Event()
+
+    async def wait(delay):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("hahobot.providers.base.asyncio.sleep", wait)
+    task = asyncio.create_task(pool.chat_stream_with_retry([], retry_mode="persistent"))
+    async with asyncio.timeout(2):
+        await waiting.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert provider.calls == 1

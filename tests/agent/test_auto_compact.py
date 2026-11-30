@@ -332,7 +332,7 @@ async def test_idle_archive_rechecks_unlocked_session_writes(tmp_path, monkeypat
         if change == "delete":
             assert loop.sessions.delete_session(key)
         else:
-            session.add_message("assistant", change)
+            session.add_message("assistant", change, delivered_event="proactive_message")
             loop.sessions.save(session)
         release.set()
         await idle
@@ -468,6 +468,105 @@ async def test_idle_archive_refreshes_older_cached_transcript_from_jsonl(tmp_pat
     await loop.close_mcp()
 
 
+@pytest.mark.parametrize(
+    "changes,marker,retained",
+    [
+        (["proactive", "proactive"], None, 10),
+        (["proactive", "user"], None, 14),
+        (["assistant"], None, 13),
+        (["proactive"], "pending_user_turn", 13),
+        (["proactive"], "runtime_checkpoint", 13),
+    ],
+)
+async def test_archive_only_commits_across_settled_proactive_appends(
+    tmp_path, monkeypatch, changes, marker, retained
+):
+    loop = _make_loop(tmp_path)
+    key = "cli:external-append"
+    _idle_transcript(loop, key)
+    other = SessionManager(tmp_path)
+    external = other.get_or_create(key)
+
+    async def archive(*_, **kwargs):
+        for change in changes:
+            if change == "proactive":
+                external.add_message("assistant", change, delivered_event="proactive_message")
+            else:
+                external.add_message(change, change)
+        if marker:
+            external.metadata[marker] = {"interrupted": True}
+        other.save(external)
+        kwargs["on_archive"]({"history_entry": "summary"})
+        return True
+
+    monkeypatch.setattr(loop.consolidator, "_archive_messages_locked", archive)
+    await loop.auto_compact._archive(key)
+    stored = SessionManager(tmp_path).get_or_create(key)
+    assert len(stored.messages) == retained
+    assert [row["content"] for row in stored.messages[-len(changes) :]] == changes
+    assert ("_last_summary" in stored.metadata) == (retained == 10)
+    if marker:
+        assert stored.metadata[marker] == {"interrupted": True}
+    await loop.close_mcp()
+
+
+@pytest.mark.parametrize("message_count", [0, 2])
+async def test_idle_scan_skips_unchanged_short_transcript_before_lock_or_jsonl_read(
+    tmp_path, monkeypatch, message_count
+):
+    manager = SessionManager(tmp_path)
+    key = "cli:short"
+    session = manager.get_or_create(key)
+    for idx in range(message_count):
+        session.add_message("user", str(idx))
+    manager.save(session)
+    path = manager._get_session_path(key)
+    stale = (datetime.now() - timedelta(minutes=20)).timestamp()
+    os.utime(path, (stale, stale))
+    auto = AutoCompact(manager, _FakeConsolidator(), session_ttl_minutes=15)
+    scheduled = []
+    auto.check_expired(scheduled.append)
+    await scheduled.pop()
+    with monkeypatch.context() as patch:
+        opened = MagicMock(side_effect=AssertionError("opened JSONL"))
+        patch.setattr("builtins.open", opened)
+        auto.check_expired(scheduled.append)
+        opened.assert_not_called()
+    assert scheduled == []
+
+    for idx in range(12):
+        session.add_message("assistant" if idx % 2 else "user", str(idx))
+    manager.save(session)
+    os.utime(path, (stale, stale))
+    auto.check_expired(scheduled.append)
+    await scheduled.pop()
+    assert len(auto.consolidator.calls) == 1
+
+
+async def test_idle_scan_prefers_metadata_key_for_base64_shaped_legacy_filename(tmp_path):
+    manager = SessionManager(tmp_path)
+    key = "Zm9v"  # Also the current storage filename of the unrelated key "foo".
+    session = manager.get_or_create(key)
+    for idx in range(12):
+        session.add_message("user" if idx % 2 == 0 else "assistant", str(idx))
+    manager.save(session)
+    canonical = manager._get_session_path(key)
+    legacy = manager._get_legacy_lossy_path(key)
+    assert legacy == manager._get_session_path("foo")
+    canonical.rename(legacy)
+    stale = (datetime.now() - timedelta(minutes=20)).timestamp()
+    os.utime(legacy, (stale, stale))
+    manager.invalidate(key)
+
+    auto = AutoCompact(manager, _FakeConsolidator(), session_ttl_minutes=15)
+    scheduled = []
+    auto.check_expired(scheduled.append)
+    await scheduled.pop()
+    assert [call[0] for call in auto.consolidator.calls] == [key]
+    assert canonical.is_file() and not legacy.exists()
+    assert len(SessionManager(tmp_path).get_or_create(key).messages) == 8
+
+
 async def test_direct_stop_interrupts_locked_channel_and_restores_checkpoint(tmp_path, monkeypatch):
     from hahobot.bus.events import InboundMessage
 
@@ -540,14 +639,14 @@ async def test_idle_scan_offloads_listing_and_throttles(tmp_path, monkeypatch):
     scans = []
     tasks = []
 
-    def list_sessions():
+    def list_session_revisions(known):
         scans.append(threading.get_ident())
-        return [{"key": "cli:busy", "updated_at": "2000-01-01T00:00:00"}]
+        return {"cli:busy": (1, 100, 0)}
 
     def schedule(coro):
         tasks.append(asyncio.create_task(coro))
 
-    monkeypatch.setattr(manager, "list_sessions", list_sessions)
+    monkeypatch.setattr(manager, "list_session_revisions", list_session_revisions)
     for _ in range(2):
         auto.schedule_scan_if_due(schedule, lambda: {"cli:busy"})
     await asyncio.gather(*tasks)

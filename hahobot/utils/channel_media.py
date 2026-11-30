@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import zlib
 from pathlib import Path
 from tempfile import mkdtemp
 
@@ -12,18 +14,73 @@ from hahobot.security.network import PinnedDNSAsyncTransport
 from hahobot.utils.helpers import safe_filename
 
 
-async def fetch_external_media(url: str) -> httpx.Response:
-    """Fetch without channel credentials, validating and pinning each redirect hop."""
-    async with httpx.AsyncClient(
-        transport=PinnedDNSAsyncTransport(),
-        follow_redirects=True,
-        max_redirects=5,
-        timeout=30,
-        trust_env=False,
-    ) as client:
-        response = await client.get(url)
-        response.raise_for_status()
-        return response
+async def _attachment_bytes(response: httpx.Response, max_bytes: int) -> bytes:
+    declared = response.headers.get("content-length")
+    if declared is not None:
+        if not declared.isascii() or not declared.isdecimal():
+            raise ValueError("Invalid attachment Content-Length")
+        if int(declared) > max_bytes:
+            raise ValueError("Attachment exceeds download size limit")
+    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    data = bytearray()
+    if encoding in {"identity", ""}:
+        async for chunk in response.aiter_bytes():
+            if len(data) + len(chunk) > max_bytes:
+                raise ValueError("Attachment exceeds download size limit")
+            data.extend(chunk)
+    elif encoding == "gzip":
+        # httpx decompresses a whole network chunk before yielding from aiter_bytes().
+        # Bound zlib's output allocation as well as the accumulated attachment.
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        wire_size = 0
+        async for raw in response.aiter_raw():
+            wire_size += len(raw)
+            if wire_size > max_bytes:
+                raise ValueError("Attachment exceeds download size limit")
+            while raw:
+                if decoder.eof:  # Concatenated gzip members.
+                    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                remaining = max_bytes - len(data)
+                chunk = decoder.decompress(raw, remaining + 1)
+                if len(chunk) > remaining:
+                    raise ValueError("Attachment exceeds download size limit")
+                data.extend(chunk)
+                raw = decoder.unused_data
+        if not decoder.eof:
+            raise ValueError("Incomplete gzip attachment")
+    else:
+        raise ValueError("Unsupported attachment Content-Encoding")
+    return bytes(data)
+
+
+async def fetch_external_media(
+    url: str, *, max_bytes: int = 32 * 1024 * 1024, timeout: float = 30
+) -> httpx.Response:
+    """Fetch bounded attachment content within one deadline for all validated hops."""
+    async with (
+        asyncio.timeout(timeout),
+        httpx.AsyncClient(
+            transport=PinnedDNSAsyncTransport(),
+            headers={"Accept-Encoding": "gzip, identity"},
+            timeout=timeout,
+            trust_env=False,
+        ) as client,
+    ):
+        for _ in range(6):  # Initial request plus at most five redirects.
+            async with client.stream("GET", url) as response:
+                if response.next_request is not None:
+                    # HTTPX automatic redirects eagerly buffer the redirect body.
+                    url = str(response.next_request.url)
+                    continue
+                response.raise_for_status()
+                data = await _attachment_bytes(response, max_bytes)
+                buffered = httpx.Response(
+                    response.status_code, content=data, request=response.request
+                )
+                # Preserve original headers without asking httpx to decode the payload again.
+                buffered.headers = response.headers.copy()
+                return buffered
+        raise httpx.TooManyRedirects("Exceeded five attachment redirects", request=response.request)
 
 
 def _clean_component(value: str) -> str:

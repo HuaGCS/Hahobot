@@ -7,7 +7,6 @@ import json
 import os
 import signal
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +27,7 @@ _ASYNC_EVENTS = frozenset(
 _BLOCKABLE_EVENTS = frozenset({"before_iteration", "before_execute_tools"})
 _DEFAULT_EVENTS = ("before_iteration", "before_execute_tools", "after_iteration")
 _STREAM_EVENTS = frozenset({"on_stream", "on_stream_end"})
+_HOOK_DRAIN_TIMEOUT_S = 1.0
 
 
 class ExternalHookBridgeError(RuntimeError):
@@ -272,12 +272,28 @@ class ExternalHookBridge(AgentHook):
             stdout, stderr = await asyncio.wait_for(asyncio.shield(io), self._timeout_s)
         except (TimeoutError, asyncio.CancelledError):
             # A shell hook's descendants may still hold our pipes after the shell exits.
-            with suppress(ProcessLookupError):
+            try:
                 if os.name == "posix":
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except PermissionError:
+                        if proc.returncode is None:
+                            proc.kill()
                 elif proc.returncode is None:
                     proc.kill()
-            await io
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                logger.warning("Permission denied while stopping external hook PID {}", proc.pid)
+            done, _ = await asyncio.wait((io,), timeout=_HOOK_DRAIN_TIMEOUT_S)
+            if done:
+                if not io.cancelled():
+                    io.exception()
+            else:
+                io.cancel()
+                # Process exposes no public close method for its read pipes. Release
+                # our descriptors even if an escaped descendant keeps the write ends.
+                proc._transport.close()
             raise
         return await proc.wait(), stdout, stderr
 

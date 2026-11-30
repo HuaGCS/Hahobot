@@ -8,6 +8,7 @@ from typing import Any
 from loguru import logger
 
 from hahobot.agent.tools.base import Tool, tool_parameters
+from hahobot.agent.tools.context import bind_tool_context
 from hahobot.agent.tools.schema import ArraySchema, StringSchema, tool_parameters_schema
 from hahobot.bus.events import OutboundMessage
 
@@ -59,13 +60,14 @@ class MessageTool(Tool):
         session_key: str | None = None,
     ) -> None:
         """Set the current message context."""
-        self._context.set(
+        bind_tool_context(
+            self._context,
             (
                 channel,
                 chat_id,
                 message_id,
                 session_key or self._target_session_key(channel, chat_id),
-            )
+            ),
         )
         if self._delivery.get() is None:
             self.start_turn()
@@ -85,7 +87,7 @@ class MessageTool(Tool):
     def start_turn(self) -> Event:
         """Reset per-turn send tracking."""
         receipt = Event()
-        self._delivery.set(receipt)
+        bind_tool_context(self._delivery, receipt)
         return receipt
 
     @property

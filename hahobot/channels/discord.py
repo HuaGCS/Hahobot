@@ -13,8 +13,8 @@ from loguru import logger
 
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
-from hahobot.channels.base import BaseChannel
-from hahobot.channels.streaming import StreamBufferMixin, StreamKey, stream_buffer_key
+from hahobot.channels.base import BaseChannel, NonRetriableSendError
+from hahobot.channels.streaming import StreamBufferMixin, StreamBuffers, stream_buffer_key
 from hahobot.command.builtin import build_help_text
 from hahobot.config.paths import get_media_dir
 from hahobot.config.schema import DiscordConfig, DiscordInstanceConfig
@@ -286,12 +286,12 @@ class DiscordChannel(BaseChannel):
         self._bot_user_id: str | None = None
         self._pending_reactions: dict[str, Any] = {}
         self._working_emoji_tasks: dict[str, asyncio.Task[None]] = {}
-        self._stream_bufs: dict[StreamKey, _StreamBuf] = {}
+        self._stream_bufs: StreamBuffers[_StreamBuf] = StreamBuffers()
 
     async def start(self) -> None:
         """Start the Discord client."""
         if not DISCORD_AVAILABLE:
-            logger.error("discord.py not installed")
+            logger.error("discord.py not installed. Run: pip install 'hahobot-ai[discord]'")
             return
 
         if not self.config.token:
@@ -347,12 +347,15 @@ class DiscordChannel(BaseChannel):
         self._running = False
         await self._reset_runtime_state(close_client=True)
 
-    async def send(self, msg: OutboundMessage) -> None:
-        """Send a message through Discord using discord.py."""
+    def _ready_client(self) -> DiscordBotClient:
         client = self._client
         if client is None or not client.is_ready():
             raise RuntimeError("Discord client is not ready")
+        return client
 
+    async def send(self, msg: OutboundMessage) -> None:
+        """Send a message through Discord using discord.py."""
+        client = self._ready_client()
         is_progress = bool((msg.metadata or {}).get("_progress"))
 
         try:
@@ -369,10 +372,6 @@ class DiscordChannel(BaseChannel):
         self, chat_id: str, delta: str, metadata: dict[str, Any] | None = None
     ) -> None:
         """Progressive Discord delivery: send once, then edit until the stream ends."""
-        client = self._client
-        if client is None or not client.is_ready():
-            raise RuntimeError("Discord client is not ready")
-
         meta = metadata or {}
         key = stream_buffer_key(chat_id, meta)
 
@@ -384,11 +383,14 @@ class DiscordChannel(BaseChannel):
                 self._stream_bufs.pop(key, None)
                 return
             if buf.message is None:
-                raise RuntimeError("Discord stream has no primary message")
+                self._stream_bufs.pop(key, None)
+                raise NonRetriableSendError("Discord stream has no primary message")
+            self._ready_client()
             await self._finalize_stream(chat_id, buf)
             self._stream_bufs.pop(key, None)
             return
 
+        self._ready_client()
         buf = self._stream_bufs.get(key)
         if buf is None:
             buf = _StreamBuf()

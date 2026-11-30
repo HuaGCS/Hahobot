@@ -387,7 +387,9 @@ class MochatChannel(BaseChannel):
 
     async def _start_socket_client(self) -> bool:
         if not SOCKETIO_AVAILABLE:
-            logger.warning("python-socketio not installed, Mochat using polling fallback")
+            logger.warning(
+                "python-socketio not installed, Mochat using polling fallback. Run: pip install 'hahobot-ai[mochat]'"
+            )
             return False
 
         serializer = "default"
@@ -395,7 +397,9 @@ class MochatChannel(BaseChannel):
             if MSGPACK_AVAILABLE:
                 serializer = "msgpack"
             else:
-                logger.warning("msgpack not installed but socket_disable_msgpack=false; using JSON")
+                logger.warning(
+                    "msgpack not installed but socket_disable_msgpack=false; using JSON. Run: pip install 'hahobot-ai[mochat]'"
+                )
 
         client = socketio.AsyncClient(
             reconnection=True,

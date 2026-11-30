@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -971,4 +972,34 @@ async def test_interleaved_segments_edit_independent_discord_messages():
         await owner.send_delta("123", "!", {"_stream_id": segment})
         await owner.send_delta("123", "", {"_stream_end": True, "_stream_id": segment})
     assert [msg.edits[-1] for msg in target.sent_messages] == [{"content": "a!"}, {"content": "b!"}]
+    assert not owner._stream_bufs
+
+
+@pytest.mark.parametrize("disconnected", [False, True])
+async def test_manager_does_not_retry_final_frame_without_primary_message(disconnected):
+    from hahobot.channels.manager import ChannelManager
+    from hahobot.config.schema import Config
+
+    bus = MessageBus()
+    owner = DiscordChannel(DiscordConfig(enabled=True, allow_from=["*"]), bus)
+    owner._client = _FakeDiscordClient(owner, intents=None)
+    owner._running = True
+    meta = {"_stream_id": "s", "_stream_delta": True}
+    with pytest.raises(RuntimeError, match="target 123 unavailable"):
+        await owner.send_delta("123", "first", meta)
+    manager = ChannelManager(Config(), bus)
+    if disconnected:
+        owner._client = None
+    with (
+        patch.object(owner, "send_delta", wraps=owner.send_delta) as send,
+        patch("hahobot.channels.manager.asyncio.sleep", new_callable=AsyncMock) as backoff,
+    ):
+        await manager._send_with_retry(
+            owner,
+            OutboundMessage(
+                "discord", "123", "", metadata={"_stream_end": True, "_stream_id": "s"}
+            ),
+        )
+    send.assert_awaited_once()
+    backoff.assert_not_awaited()
     assert not owner._stream_bufs

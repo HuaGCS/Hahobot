@@ -8,9 +8,11 @@ import json
 import multiprocessing
 import os
 import re
+import threading
 import time
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -20,7 +22,7 @@ from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import BaseChannel
 from hahobot.channels.feishu_ws import receive_feishu_events
-from hahobot.channels.streaming import StreamBufferMixin, StreamKey, stream_buffer_key
+from hahobot.channels.streaming import StreamBufferMixin, StreamBuffers, stream_buffer_key
 from hahobot.config.paths import get_media_dir
 from hahobot.config.schema import FeishuConfig, FeishuInstanceConfig
 
@@ -290,7 +292,7 @@ class FeishuChannel(BaseChannel):
         self._client: Any = None
         self._ws_task: asyncio.Task | None = None
         self._processed_message_ids: OrderedDict[str, None] = OrderedDict()  # Ordered dedup cache
-        self._stream_bufs: dict[StreamKey, _FeishuStreamBuf] = {}
+        self._stream_bufs: StreamBuffers[_FeishuStreamBuf] = StreamBuffers()
         self._bot_open_id: str | None = None
 
     @staticmethod
@@ -306,7 +308,7 @@ class FeishuChannel(BaseChannel):
     async def start(self) -> None:
         """Start the Feishu bot with WebSocket long connection."""
         if not FEISHU_AVAILABLE:
-            logger.error("Feishu SDK not installed. Run: pip install lark-oapi")
+            logger.error("Feishu SDK not installed. Run: pip install 'hahobot-ai[feishu]'")
             return
 
         if not self.config.app_id or not self.config.app_secret:
@@ -363,12 +365,34 @@ class FeishuChannel(BaseChannel):
             ),
             daemon=True,
         )
+        reader_lock = threading.Lock()
+
+        def recv_bytes() -> bytes:
+            with reader_lock:
+                return receiver.recv_bytes()
+
+        def reap_worker() -> None:
+            # This entire sequence has one synchronous owner. Cancelling an async
+            # waiter during join cannot skip kill or race recv_bytes with close.
+            try:
+                if process.pid is not None:
+                    try:
+                        process.join(5)
+                    finally:
+                        if process.is_alive():
+                            process.kill()
+                            process.join()
+            finally:
+                with reader_lock:
+                    receiver.close()
+                process.close()
+
         try:
             process.start()
             sender.close()
             while self._running:
                 try:
-                    payload = await asyncio.to_thread(receiver.recv_bytes)
+                    payload = await asyncio.to_thread(recv_bytes)
                 except EOFError:
                     break
                 event = P2ImMessageReceiveV1(json.loads(payload))
@@ -377,23 +401,29 @@ class FeishuChannel(BaseChannel):
                 task.add_done_callback(handlers.discard)
         finally:
             sender.close()
-            if process.pid is not None:
-                if process.is_alive():
+            try:
+                if process.pid is not None and process.is_alive():
                     process.terminate()
-                await asyncio.to_thread(process.join, 5)
-                if process.is_alive():
-                    process.kill()
-                    await asyncio.to_thread(process.join)
-            receiver.close()
-            process.close()
+            finally:
+                # Every default-pool thread may already be blocked in recv_bytes.
+                # Reserve a reaper so a child ignoring terminate still reaches kill.
+                pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="feishu-reap")
+                cleanup = asyncio.get_running_loop().run_in_executor(pool, reap_worker)
+                pool.shutdown(wait=False)
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await asyncio.shield(cleanup)
+                    raise
 
     async def stop(self) -> None:
+        self._stream_bufs.clear()
         task = self._ws_task
         if self._running and task is not None:
             self._running = False
             task.cancel()
         if task is not None and not task.done():
-            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.shield(asyncio.gather(task, return_exceptions=True))
         logger.info("Feishu bot stopped")
 
     def _fetch_bot_open_id(self) -> str | None:

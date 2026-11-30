@@ -77,7 +77,7 @@ class TestDeltaCoalescing:
             try:
                 m = await asyncio.wait_for(bus.consume_outbound(), timeout=0.1)
                 if m.metadata.get("_stream_delta"):
-                    m, pending = manager._coalesce_stream_deltas(m)
+                    m, pending = manager._coalesce_stream_deltas(m, bus.outbound.get_nowait)
                     # Put pending back (none expected)
                     for p in pending:
                         await bus.publish_outbound(p)
@@ -109,7 +109,7 @@ class TestDeltaCoalescing:
 
         # Process using coalescing logic
         first_msg = await bus.consume_outbound()
-        merged, pending = manager._coalesce_stream_deltas(first_msg)
+        merged, pending = manager._coalesce_stream_deltas(first_msg, bus.outbound.get_nowait)
 
         # Should have merged all deltas
         assert merged.content == "Hello world!"
@@ -139,7 +139,7 @@ class TestDeltaCoalescing:
         )
 
         first_msg = await bus.consume_outbound()
-        merged, pending = manager._coalesce_stream_deltas(first_msg)
+        merged, pending = manager._coalesce_stream_deltas(first_msg, bus.outbound.get_nowait)
 
         # First chat should not include second chat's content
         assert merged.content == "Hello"
@@ -177,7 +177,7 @@ class TestDeltaCoalescing:
         )
 
         first_msg = await bus.consume_outbound()
-        merged, pending = manager._coalesce_stream_deltas(first_msg)
+        merged, pending = manager._coalesce_stream_deltas(first_msg, bus.outbound.get_nowait)
 
         # Should have merged content
         assert merged.content == "Hello world"
@@ -266,7 +266,7 @@ class TestDeltaCoalescing:
         )
 
         first_msg = await bus.consume_outbound()
-        merged, pending = manager._coalesce_stream_deltas(first_msg)
+        merged, pending = manager._coalesce_stream_deltas(first_msg, bus.outbound.get_nowait)
 
         assert merged.content == "Hello"
         assert merged.metadata.get("_stream_end") is None
@@ -300,7 +300,7 @@ class TestDeltaCoalescing:
         )
 
         first_msg = await bus.consume_outbound()
-        merged, pending = manager._coalesce_stream_deltas(first_msg)
+        merged, pending = manager._coalesce_stream_deltas(first_msg, bus.outbound.get_nowait)
 
         assert merged.content == "Delta"
         assert len(pending) == 1
@@ -320,7 +320,7 @@ class TestDeltaCoalescing:
         )
 
         first_msg = await bus.consume_outbound()
-        merged, pending = manager._coalesce_stream_deltas(first_msg)
+        merged, pending = manager._coalesce_stream_deltas(first_msg, bus.outbound.get_nowait)
 
         assert merged.content == "Only message"
         assert len(pending) == 0
@@ -369,7 +369,7 @@ class TestDispatchOutboundWithCoalescing:
             msg = await bus.consume_outbound()
 
         if msg.metadata.get("_stream_delta") and not msg.metadata.get("_stream_end"):
-            msg, extra_pending = manager._coalesce_stream_deltas(msg)
+            msg, extra_pending = manager._coalesce_stream_deltas(msg, bus.outbound.get_nowait)
             pending.extend(extra_pending)
 
         channel = manager.channels.get(msg.channel)
@@ -434,7 +434,7 @@ async def test_interleaved_streams_keep_fifo_and_payloads(manager, bus):
     other = OutboundMessage("mock", "c", "three", metadata=b)
     await bus.publish_outbound(other)
     await bus.publish_outbound(OutboundMessage("mock", "c", "four", metadata=a))
-    merged, boundary = manager._coalesce_stream_deltas(first)
+    merged, boundary = manager._coalesce_stream_deltas(first, bus.outbound.get_nowait)
     assert merged.content == "onetwo"
     assert merged.reply_to == "m"
     assert merged.media == ["pic"]
@@ -456,4 +456,121 @@ async def test_distinct_delta_payloads_form_fifo_boundary(manager, bus, fields):
     first = OutboundMessage("mock", "c", "first", metadata={"_stream_delta": True})
     next_msg = OutboundMessage("mock", "c", "second", **{"metadata": first.metadata, **fields})
     await bus.publish_outbound(next_msg)
-    assert manager._coalesce_stream_deltas(first) == (first, [next_msg])
+    assert manager._coalesce_stream_deltas(first, bus.outbound.get_nowait) == (first, [next_msg])
+
+
+async def test_full_channel_backpressures_only_its_own_publishers_and_discovers_new_channel(config):
+    bus = MessageBus(outbound_maxsize=1)
+    manager = ChannelManager(config, bus)
+    slow = manager.channels["slow"] = MockChannel({}, bus)
+    in_flight = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def slow_send(msg):
+        if msg.content == "running":
+            in_flight.set()
+            await release.wait()
+        if msg.content == "third":
+            finished.set()
+
+    slow._send_mock.side_effect = slow_send
+    manager._dispatch_task = asyncio.create_task(manager._dispatch_outbound())
+    extra = None
+    try:
+        await bus.publish_outbound(OutboundMessage("slow", "c", "running"))
+        await asyncio.wait_for(in_flight.wait(), 1)
+        await bus.publish_outbound(OutboundMessage("slow", "c", "second"))
+        extra = asyncio.create_task(bus.publish_outbound(OutboundMessage("slow", "c", "third")))
+        await asyncio.sleep(0)
+        assert not extra.done()
+
+        fast = manager.channels["late"] = MockChannel({}, bus)
+        sent = asyncio.Event()
+        fast._send_mock.side_effect = lambda msg: sent.set()
+        await asyncio.wait_for(bus.publish_outbound(OutboundMessage("late", "c", "ok")), 1)
+        await asyncio.wait_for(sent.wait(), 1)
+        assert not extra.done()
+
+        joined = asyncio.create_task(bus.outbound.join())
+        await asyncio.sleep(0)
+        assert not joined.done()
+        release.set()
+        await asyncio.wait_for(extra, 1)
+        await asyncio.wait_for(finished.wait(), 1)
+        await asyncio.wait_for(joined, 1)
+        assert [call.args[0].content for call in slow._send_mock.await_args_list] == [
+            "running",
+            "second",
+            "third",
+        ]
+    finally:
+        release.set()
+        if extra is not None:
+            extra.cancel()
+            await asyncio.gather(extra, return_exceptions=True)
+        await manager.stop_all()
+
+
+async def test_slow_worker_coalesces_deltas_published_after_first_send(manager, bus):
+    slow = manager.channels["mock"]
+    routed = manager.channels["barrier"] = MockChannel({}, bus)
+    first_sending = asyncio.Event()
+    release = asyncio.Event()
+    all_routed = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def delta(chat, content, metadata):
+        if content == "A":
+            first_sending.set()
+            await release.wait()
+        if metadata.get("_stream_end"):
+            finished.set()
+
+    slow._send_delta_mock.side_effect = delta
+    routed._send_mock.side_effect = lambda msg: all_routed.set()
+    manager._dispatch_task = asyncio.create_task(manager._dispatch_outbound())
+    try:
+
+        def frame(content, **extra):
+            return OutboundMessage(
+                "mock", "c", content, metadata={"_stream_delta": True, "_stream_id": "id", **extra}
+            )
+
+        await bus.publish_outbound(frame("A"))
+        await asyncio.wait_for(first_sending.wait(), 1)
+        # Each delta arrives in a different loop turn while transport is blocked.
+        for content in ("B", "C", "D"):
+            await bus.publish_outbound(frame(content))
+            await asyncio.sleep(0)
+        await bus.publish_outbound(frame("", _stream_end=True))
+        await bus.publish_outbound(OutboundMessage("barrier", "c", "ok"))
+        await asyncio.wait_for(all_routed.wait(), 1)
+        release.set()
+        await asyncio.wait_for(finished.wait(), 1)
+        await asyncio.wait_for(bus.outbound.join(), 1)
+        assert [call.args[1] for call in slow._send_delta_mock.await_args_list] == ["A", "BCD", ""]
+    finally:
+        release.set()
+        await manager.stop_all()
+
+
+async def test_cancelled_publish_and_nowait_full_refund_channel_quota():
+    bus = MessageBus(outbound_maxsize=1)
+    using_ingress = OutboundMessage("a", "c", "first")
+    waiting = OutboundMessage("b", "c", "next")
+    bus.outbound.put_nowait(using_ingress)
+    with pytest.raises(asyncio.QueueFull):
+        bus.outbound.put_nowait(waiting)
+    extra = asyncio.create_task(bus.publish_outbound(waiting))
+    await asyncio.sleep(0)
+    assert not extra.done()
+    extra.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await extra
+    assert bus.outbound.get_nowait() is using_ingress
+    bus.outbound.task_done()
+    bus.outbound.put_nowait(waiting)
+    assert await bus.consume_outbound() is waiting
+    bus.outbound.task_done()
+    await asyncio.wait_for(bus.outbound.join(), 1)
