@@ -386,6 +386,20 @@ def test_extract_retry_after_supports_common_provider_formats() -> None:
     assert LLMProvider._extract_retry_after("retry-after: 20") == 20.0
 
 
+@pytest.mark.parametrize(
+    ("hint", "seconds"),
+    [
+        ("try again in 1m30s", 90),
+        ("try again in 1h2m3s400ms", 3723.4),
+        ("try again in 2.5s50ms", 2.55),
+        ("try again in 100 milliseconds", 0.1),
+        ("retry after 2s; try again in 3m2s", 2),
+    ],
+)
+def test_compound_retry_duration(hint, seconds):
+    assert LLMProvider._extract_retry_after(hint) == pytest.approx(seconds)
+
+
 def test_extract_retry_after_from_headers_supports_numeric_and_http_date() -> None:
     assert LLMProvider._extract_retry_after_from_headers({"Retry-After": "20"}) == 20.0
     assert LLMProvider._extract_retry_after_from_headers({"retry-after": "20"}) == 20.0
@@ -545,15 +559,22 @@ async def test_chat_with_retry_retries_structured_status_code_without_keyword(mo
 
 
 @pytest.mark.asyncio
-async def test_chat_with_retry_stops_on_429_quota_exhausted(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("content", "code"),
+    [
+        ("quota exhausted", "insufficient_quota"),
+        ("rate limit", "insufficient_credits"),
+        ("You have insufficient credits to make this request", None),
+    ],
+)
+async def test_chat_with_retry_stops_on_429_quota_exhausted(monkeypatch, content, code) -> None:
     provider = ScriptedProvider(
         [
             LLMResponse(
-                content='{"error":{"type":"insufficient_quota","code":"insufficient_quota"}}',
+                content=content,
                 finish_reason="error",
                 error_status_code=429,
-                error_type="insufficient_quota",
-                error_code="insufficient_quota",
+                error_code=code,
             ),
             LLMResponse(content="ok"),
         ]

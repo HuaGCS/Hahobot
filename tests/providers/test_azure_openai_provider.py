@@ -126,7 +126,13 @@ def test_build_body_with_tools():
         None,
     )
     assert body["tools"] == [
-        {"type": "function", "name": "get_weather", "description": "", "parameters": {}}
+        {
+            "type": "function",
+            "name": "get_weather",
+            "description": "",
+            "parameters": {},
+            "strict": False,
+        }
     ]
     assert body["tool_choice"] == "auto"
 
@@ -376,12 +382,10 @@ async def test_chat_stream_success():
     ev3 = MagicMock(type="response.completed", response=resp_obj)
     events = [ev1, ev2, ev3]
 
-    async def mock_stream():
-        for e in events:
-            yield e
-
+    stream = MagicMock()
+    stream.__aiter__.return_value = events
     provider._client.responses = MagicMock()
-    provider._client.responses.create = AsyncMock(return_value=mock_stream())
+    provider._client.responses.create = AsyncMock(return_value=stream)
 
     deltas: list[str] = []
 
@@ -396,6 +400,7 @@ async def test_chat_stream_success():
     assert result.content == "Hello world"
     assert result.finish_reason == "stop"
     assert deltas == ["Hello", " world"]
+    stream.__aexit__.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -429,12 +434,16 @@ async def test_chat_stream_with_tool_calls():
     resp_obj = MagicMock(status="completed")
     ev_completed = MagicMock(type="response.completed", response=resp_obj)
 
-    async def mock_stream():
-        for e in [ev_added, ev_args_delta, ev_args_done, ev_item_done, ev_completed]:
-            yield e
-
+    stream = MagicMock()
+    stream.__aiter__.return_value = [
+        ev_added,
+        ev_args_delta,
+        ev_args_done,
+        ev_item_done,
+        ev_completed,
+    ]
     provider._client.responses = MagicMock()
-    provider._client.responses.create = AsyncMock(return_value=mock_stream())
+    provider._client.responses.create = AsyncMock(return_value=stream)
 
     result = await provider.chat_stream(
         [{"role": "user", "content": "weather?"}],

@@ -6,15 +6,19 @@ own architecture; file-for-file mirroring is not required.
 
 ## Current Boundary
 
-- Audited ref: `main@6bf604d43` (2026-09-22; audited 2026-09-22)
-- Previous boundary: `d81aa5a4a`
-- Range reviewed: 242 linear commits; the previous boundary remains an ancestor
+- Audited ref: `main@7379c99f7` (2026-11-30; audited 2026-11-30)
+- Previous boundary: `6bf604d43`
+- Range reviewed: 937 commits, all on the first-parent path; the previous boundary remains an ancestor
 - Remote rule: keep `remote.nanobot-upstream.tagOpt = --no-tags`
 
 ## Latest Adopted Clusters
 
 | Upstream commits | Local disposition |
 | --- | --- |
+| `6dd3788e0`, `a3ead6158` | `CronService` preserves pending interval deadlines within one interval on startup, store rebinding and system-job registration. Completing an in-flight job merges history and releases its claim while honoring a schedule or deadline changed during that run. Regression coverage lives in `tests/cron/test_cron_service.py`. |
+| `f57eba2b0`, `cab3a360e` | A numbered line that exceeds the entire `read_file` output budget returns a bounded prefix and an explicit truncation notice. The next offset advances to the following line. Exactly fitting lines remain complete. |
+| `5a234e832`, `ae6801d3e`, `8052c3a46` | `write_file`, `edit_file` and Hahobot's `notebook_edit` check existing targets for regular-file type before opening them. `write_file` preserves supplied newline bytes on every platform. Recursive `list_dir` applies ignore names relative to the requested root. Covered by `tests/tools/test_filesystem_tools.py`. |
+| `03b880f25`, `aef8127af`, `38c92558c`, `a389633b9` | `EmailChannel` skips MIME subtrees marked `Content-Disposition: attachment` when choosing the body. Inline forwarded messages remain readable. Unknown body charsets fall back to UTF-8. Sanitized attachment names that collide case-insensitively within one message receive separate filenames. Tests cover IMAP polling, MIME disposition, HTML fallback and attachment bytes in `tests/channels/test_email_channel.py`. |
 | `01760b738`, `8509432dc`, `b04aeeac0` | Shared message splitting preserves leading indentation, handles CRLF boundaries, drops empty chunks, and always advances. Telegram keeps its separate fence-aware splitter. |
 | `eddfa0dd6` | Registered plain-value tool hints apply `agents.defaults.toolHintMaxLength`, matching path/command/fallback hints instead of bypassing the cap. |
 | `7aaff4f66` | Relative exec `working_dir` values resolve from the configured workspace; the existing resolved-path workspace guard still rejects escapes. |
@@ -56,6 +60,32 @@ own architecture; file-for-file mirroring is not required.
 | `f5cf4dcd2` | Configured OpenAI-compatible provider keys go directly to the SDK client and never mutate process-global environment variables or aliases. |
 | `b14ac4c40`, `72d3ce6b2` | The bundled weather workflow uses one scope-matched HTTPS request, PowerShell-safe `curl.exe`, and a platform-neutral PNG output path. |
 | `ec3dfb21b`, `a0e60116a`, `abfcdd481` | The CLI-child environment boundary is adapted to Hahobot's ClawHub `npx` owner: platform/network/npm essentials remain available while unrelated secrets and loader injection are excluded. |
+
+## Responses, retry and MCP review — 2026-11-30
+
+- `synced` (`d9aa7cdda`, `5fd79c25f`, `932b06f0d`). The shared Responses converter sends
+  `strict: false` by default. Raw Codex SSE accepts the initial BOM. Both SSE and SDK consumers
+  finish on completed/incomplete events, preserve the terminal reason, and release the HTTP
+  stream. Content filters are distinct from output token limits. The direct OpenAI and Azure SDK
+  callers own stream cleanup. The runner also treats `content_filter` as terminal, keeping
+  earlier delivered segments, suppressing tool dispatch and empty-answer retries, and reporting
+  the provider filter in the session language when the filtered segment has no text. See
+  `tests/agent/test_runner.py`, `tests/providers/test_openai_responses.py` and
+  `tests/providers/test_azure_openai_provider.py`.
+- `synced` (`084856506`, `663ba82f0`). A compound wait such as `1m30s` goes through the
+  existing finite/persistent retry policy as 90 seconds. A 429 reporting insufficient credits
+  ends rate-limit retries for that target. Pool failover on a returned 400 already exists.
+  See `tests/providers/test_provider_retry.py`. The local Codex HTTP caller already requires
+  certificate verification (`c8dba74fc`).
+- `synced` (`f62e0da9f`). MCP discovery follows opaque cursors within each owner's existing
+  timeout before applying `enabledTools`. Later-page failures and cursor cycles skip only that
+  server. Tests exercise successful discovery, a failing second page, a repeated cursor and an
+  independent healthy server in `tests/tools/test_mcp_tool.py`.
+- `watchlist` (`4e77d9c3f`, `219c8bb2b`, `5be1e589f`). Partial-output retention, retrying
+  only safe MCP operations after ambiguous transport errors, and missing terminal frames require
+  coordinated handling across provider, tool, runner and session persistence. New preset-based
+  API routing, native compaction, provider-specific model families and catalog integrations remain
+  demand-driven.
 
 ## Established Local Mapping
 
@@ -99,6 +129,12 @@ own architecture; file-for-file mirroring is not required.
   demand-driven rather than automatic parity work.
 - The upstream event-projection/session-backend and runner/context decompositions are not copied;
   Hahobot keeps incremental JSONL sessions and its existing turn/runtime owner split.
+- The November range includes upstream's remote host setup, Linear integration, managed updater,
+  native TUI, React interaction changes and SDK execution unification. Hahobot keeps the local
+  gateway deployment, server-rendered chat and existing SDK entry points. Its tool dispatcher
+  retains schema-directed compatibility casts rather than adopting the no-coercion contract
+  introduced by `8cce73465`. Its fixed-session API remains distinct from upstream's per-request
+  `session_id` routing in `0e0df327c`.
 
 ## Active Watchlist
 
@@ -110,6 +146,19 @@ own architecture; file-for-file mirroring is not required.
   token storage/redaction, refresh/revocation, and authenticated admin initiation.
 - Private tool/MCP/hook diagnostics for temporary turns, once one task-local redaction contract can
   cover every log sink instead of partially copying `264025107` / `d37d7c07c`.
+- **Compaction and recovery:** upstream serializes compaction with turns and rechecks idle expiry
+  under the session lock (`2ad0da786`, `9650f4fd5`). Hahobot's `AutoCompact` excludes known active
+  sessions at scheduling time. Revisit mutual exclusion across background archival, CLI/direct
+  turns and manual compaction, and test both orderings before claiming parity.
+- **Channel fidelity:** Telegram's longer/tilde code fences (`7f64efbb9`, `3d2591251`) need coverage
+  through both Hahobot's splitter and streaming overflow retry path. Feishu files embedded in rich
+  posts (`82cc42aee`) need a download path that safely handles server- and user-supplied filenames.
+  Matrix per-room policy and optional quoting (`8a989d5ad`, `c5cee9f20`) change operator-facing
+  policy and belong with the next adapter/config review.
+- **Local files:** Unicode BOM-aware decoding (`602efc3bc`, `394b4f2cc`, `a721806a5`) spans both
+  text reads and attachment extraction. Revisit compatible decoding and encoding-preserving edits
+  together. The upstream native-ripgrep backend (`e0b8efa0b`) would also need to preserve
+  Hahobot's bounded traversal, cancellation, ignore rules and pagination.
 
 See the [current root ledger](../../UPSTREAM_PARITY.md) and the
 [complete 2026 audit log](AUDIT_LOG_2026.md) for dated commit-by-commit rationale.

@@ -132,6 +132,7 @@ class LLMProvider(ABC):
             "quota_exhausted",
             "billing_hard_limit_reached",
             "insufficient_balance",
+            "insufficient_credits",
             "credit_balance_too_low",
             "billing_not_active",
             "payment_required",
@@ -157,6 +158,8 @@ class LLMProvider(ABC):
         "billing not active",
         "insufficient balance",
         "insufficient_balance",
+        "insufficient credits",
+        "insufficient_credits",
         "credit balance too low",
         "payment required",
         "out of credits",
@@ -750,16 +753,21 @@ class LLMProvider(ABC):
         text = (content or "").lower()
         patterns = (
             r"retry after\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds|s|sec|secs|seconds|m|min|minutes)?",
+            r"try again in\s+(?P<duration>(?:\d+(?:\.\d+)?(?:ms|s|m|h))+)(?!\w)",
             r"try again in\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds|s|sec|secs|seconds|m|min|minutes)",
             r"wait\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds|s|sec|secs|seconds|m|min|minutes)\s*before retry",
             r"retry[_-]?after[\"'\s:=]+(\d+(?:\.\d+)?)",
         )
-        for idx, pattern in enumerate(patterns):
+        for pattern in patterns:
             match = re.search(pattern, text)
             if not match:
                 continue
+            if duration := match.groupdict().get("duration"):
+                seconds = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
+                parts = re.findall(r"(\d+(?:\.\d+)?)(ms|s|m|h)", duration)
+                return max(0.1, sum(float(amount) * seconds[unit] for amount, unit in parts))
             value = float(match.group(1))
-            unit = match.group(2) if idx < 3 else None
+            unit = match.group(2) if match.re.groups == 2 else None
             # Last pattern has no unit group.  Heuristic: values > 300 are
             # almost certainly milliseconds (e.g. "retry_after": 5000).
             if unit is None:

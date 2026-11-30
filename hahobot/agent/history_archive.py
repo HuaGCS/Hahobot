@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, datetime, time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from loguru import logger
 
+from hahobot.agent.history_dates import entry_datetime, parse_datetime, parse_search_bounds
 from hahobot.agent.history_sqlite import HistoryArchiveSQLiteIndex
 from hahobot.agent.personas import DEFAULT_PERSONA, persona_workspace, resolve_persona_name
 from hahobot.agent.privacy import strip_private_messages, strip_private_text
@@ -74,46 +75,6 @@ def content_to_text(value: Any) -> str:
                 parts.append(json.dumps(block, ensure_ascii=False))
         return "\n".join(part for part in parts if part)
     return json.dumps(value, ensure_ascii=False)
-
-
-def parse_datetime(raw: str | None, *, end_of_day: bool = False) -> datetime | None:
-    """Parse YYYY-MM-DD or ISO-ish strings into UTC datetimes."""
-    if not isinstance(raw, str):
-        return None
-
-    text = raw.strip()
-    if not text:
-        return None
-
-    parsed: datetime | None = None
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        parsed = None
-
-    if parsed is None:
-        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
-            try:
-                parsed = datetime.strptime(text, fmt)
-                break
-            except ValueError:
-                continue
-
-    if parsed is None:
-        return None
-
-    if parsed.tzinfo is None:
-        if len(text) == 10:
-            parsed = datetime.combine(
-                parsed.date(),
-                time.max if end_of_day else time.min,
-            )
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
-
-
-def _entry_datetime(raw: str | None) -> datetime:
-    return parse_datetime(raw, end_of_day=False) or datetime.min.replace(tzinfo=UTC)
 
 
 def tokenize_query(query: str) -> list[str]:
@@ -256,6 +217,7 @@ class HistoryArchiveStore:
         observation_type: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return archive index hits ranked by simple lexical relevance."""
+        since_dt, until_dt = parse_search_bounds(since, until)
         entries = self._load_index_entries()
         if not entries:
             return []
@@ -279,8 +241,6 @@ class HistoryArchiveStore:
 
         query_text = query.strip().lower()
         query_tokens = tokenize_query(query)
-        since_dt = parse_datetime(since, end_of_day=False)
-        until_dt = parse_datetime(until, end_of_day=True)
         file_query = file.strip().lower() if isinstance(file, str) and file.strip() else None
         type_query = (
             observation_type.strip().lower()
@@ -293,7 +253,7 @@ class HistoryArchiveStore:
             if session_key and entry.get("sessionKey") != session_key:
                 continue
 
-            entry_dt = _entry_datetime(entry.get("timeEnd"))
+            entry_dt = entry_datetime(entry.get("timeEnd"))
             if since_dt and entry_dt < since_dt:
                 continue
             if until_dt and entry_dt > until_dt:

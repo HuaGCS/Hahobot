@@ -318,7 +318,7 @@ class SubagentManager:
                     "error",
                 )
                 return
-            if result.stop_reason == "error":
+            if result.stop_reason in {"error", "content_filter"}:
                 await self._announce_result(
                     task_id,
                     label,

@@ -338,6 +338,43 @@ def test_add_at_job_uses_default_timezone_for_naive_datetime(tmp_path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("tz", "at", "error"),
+    [
+        ("America/New_York", "2020-03-08T02:30:00", "does not exist"),
+        ("Australia/Lord_Howe", "2020-10-04T02:15:00", "does not exist"),
+        ("America/New_York", "2020-11-01T01:30:00", "Specify a UTC offset"),
+    ],
+)
+async def test_one_shot_rejects_clock_change_gaps_and_overlaps(
+    tmp_path, monkeypatch, tz: str, at: str, error: str
+) -> None:
+    monkeypatch.setattr("time.time", lambda: datetime(2020, 1, 1, tzinfo=UTC).timestamp())
+    tool = _make_tool_with_tz(tmp_path, tz)
+    tool.set_context("telegram", "chat-1")
+
+    result = await tool.execute("add", message="Reminder", at=at)
+
+    assert error in result
+    assert tool._cron.list_jobs() == []
+
+
+@pytest.mark.parametrize(("offset", "utc_hour"), [("-04:00", 5), ("-05:00", 6)])
+async def test_one_shot_with_offset_keeps_exact_instant_during_overlap(
+    tmp_path, monkeypatch, offset: str, utc_hour: int
+) -> None:
+    monkeypatch.setattr("time.time", lambda: datetime(2020, 1, 1, tzinfo=UTC).timestamp())
+    tool = _make_tool_with_tz(tmp_path, "America/New_York")
+    tool.set_context("telegram", "chat-1")
+
+    result = await tool.execute("add", message="Reminder", at=f"2020-11-01T01:30:00{offset}")
+
+    assert result.startswith("Created job")
+    [job] = tool._cron.list_jobs()
+    expected = datetime(2020, 11, 1, utc_hour, 30, tzinfo=UTC)
+    assert job.schedule.at_ms == int(expected.timestamp() * 1000)
+
+
+@pytest.mark.parametrize(
     ("every_seconds", "cron_expr", "at"),
     [
         (60, "0 8 * * *", None),

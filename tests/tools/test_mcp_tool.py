@@ -52,7 +52,9 @@ def _fake_mcp_module(
     fake_mcp_runtime: dict[str, object | None],
 ) -> None:
     mod = ModuleType("mcp")
-    mod.types = SimpleNamespace(TextContent=_FakeTextContent)
+    mod.types = SimpleNamespace(
+        TextContent=_FakeTextContent, PaginatedRequestParams=SimpleNamespace
+    )
 
     class _FakeStdioServerParameters:
         def __init__(self, command: str, args: list[str], env: dict | None = None) -> None:
@@ -358,9 +360,45 @@ def _make_fake_session(tool_names: list[str]) -> SimpleNamespace:
         return None
 
     async def list_tools() -> SimpleNamespace:
-        return SimpleNamespace(tools=[_make_tool_def(name) for name in tool_names])
+        return SimpleNamespace(tools=[_make_tool_def(name) for name in tool_names], nextCursor=None)
 
     return SimpleNamespace(initialize=initialize, list_tools=list_tools)
+
+
+@pytest.mark.parametrize("last_page", ["complete", "cycle", "error"])
+async def test_tools_registered_only_after_all_pages(monkeypatch, last_page):
+    cursors = []
+
+    async def list_tools(*, params=None):
+        cursor = params.cursor if params else None
+        cursors.append(cursor)
+        if cursor is None:
+            return SimpleNamespace(tools=[_make_tool_def("first")], nextCursor="next")
+        if last_page == "error":
+            raise RuntimeError("page unavailable")
+        return SimpleNamespace(
+            tools=[_make_tool_def("last")], nextCursor="next" if last_page == "cycle" else None
+        )
+
+    async def open_session(name, cfg, stack):
+        if name == "paged":
+            return SimpleNamespace(list_tools=list_tools)
+        return _make_fake_session(["ok"])
+
+    monkeypatch.setattr("hahobot.agent.tools.mcp._open_session", open_session)
+    registry = ToolRegistry()
+    # A failed second page must also roll back the first, even with an allowlist.
+    config = {
+        "paged": MCPServerConfig(command="p", enabled_tools=["first", "mcp_paged_last"]),
+        "healthy": MCPServerConfig(command="h"),
+    }
+    async with AsyncExitStack() as stack:
+        await connect_mcp_servers(config, registry, stack)
+    assert cursors == [None, "next"]
+    expected = {"mcp_healthy_ok"}
+    if last_page == "complete":
+        expected.update(["mcp_paged_first", "mcp_paged_last"])
+    assert set(registry.tool_names) == expected
 
 
 @pytest.mark.asyncio

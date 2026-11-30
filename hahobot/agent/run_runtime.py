@@ -123,6 +123,7 @@ class RunRuntimeManager:
             provider_retry_mode=self.loop.provider_retry_mode,
             progress_callback=on_progress,
             checkpoint_callback=self._checkpoint_callback(session),
+            language=self.loop._get_session_language(session) if session is not None else None,
         )
 
     def _build_hook(
@@ -194,7 +195,7 @@ class RunRuntimeManager:
             self.loop._usage_totals[key] = self.loop._usage_totals.get(key, 0) + value
         if result.stop_reason == "max_iterations":
             logger.warning("Max iterations ({}) reached", self.loop.max_iterations)
-        elif result.stop_reason == "error":
+        elif result.stop_reason in {"error", "content_filter"}:
             logger.error(
                 "LLM returned error: {}",
                 ((result.error or result.final_content) or "")[:200],

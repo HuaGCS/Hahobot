@@ -18,6 +18,7 @@ import typer
 from hahobot.cli.commands import runtime
 from hahobot.cli.commands._app import config_app
 from hahobot.cli.commands.interactive import console
+from hahobot.utils.helpers import _write_text_atomic
 
 _MISSING = object()
 _ROOT = "skills"  # only namespace routed to the workspace skills file
@@ -57,7 +58,7 @@ def _load(path: Path) -> dict[str, Any]:
 
 def _write(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", mode_mask=0o600)
 
 
 def _get_nested(root: dict[str, Any], keys: list[str]) -> Any:

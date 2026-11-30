@@ -1,6 +1,8 @@
 """Tests for enhanced filesystem tools: ReadFileTool, EditFileTool, ListDirTool."""
 
+import os
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -8,8 +10,42 @@ from hahobot.agent.tools.filesystem import (
     EditFileTool,
     ListDirTool,
     ReadFileTool,
+    WriteFileTool,
     _find_match,
 )
+from hahobot.agent.tools.notebook import NotebookEditTool
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFOs")
+@pytest.mark.parametrize(
+    ("tool_type", "args"),
+    [
+        (WriteFileTool, {"content": "data"}),
+        (EditFileTool, {"old_text": "old", "new_text": "new"}),
+        (NotebookEditTool, {"cell_index": 0, "edit_mode": "insert"}),
+    ],
+)
+async def test_mutations_reject_fifo_before_open(tmp_path, monkeypatch, tool_type, args):
+    target = tmp_path / "pipe.ipynb"
+    os.mkfifo(target)
+    original_open = Path.open
+
+    def guard_open(path, *args, **kwargs):
+        if path == target:
+            pytest.fail("Opening a FIFO could hang the event loop")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guard_open)
+    result = await tool_type(workspace=tmp_path).execute(path=target.name, **args)
+    assert "Not a regular file" in result
+
+
+async def test_write_file_preserves_mixed_newlines(tmp_path):
+    text = "A\r\nB\nC\rD"
+    result = await WriteFileTool(workspace=tmp_path).execute(path="new.txt", content=text)
+    assert "Successfully wrote" in result
+    assert (tmp_path / "new.txt").read_bytes() == text.encode()
+
 
 # ---------------------------------------------------------------------------
 # ReadFileTool
@@ -108,6 +144,28 @@ class TestReadFileTool:
 
         assert "File too large to read" in result
         assert "Maximum is 100 MiB" in result
+
+    async def test_oversized_line_has_bounded_prefix_and_advancing_offset(
+        self, tool, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(tool, "_MAX_CHARS", 10)
+        (tmp_path / "long.txt").write_text("1234567\n" + "界" * 20 + "\nend")
+
+        first = await tool.execute(path="long.txt")
+        assert first.startswith("1| 1234567\n")
+        assert "Use offset=2" in first and "truncated" not in first
+
+        second = await tool.execute(path="long.txt", offset=2)
+        assert second.startswith("2| " + "界" * 7 + "\n")
+        assert "Line 2 truncated" in second and "Use offset=3" in second
+        assert "3| end" in await tool.execute(path="long.txt", offset=3)
+
+    async def test_oversized_final_line_reports_truncation_and_eof(self, tool, tmp_path):
+        (tmp_path / "long.txt").write_text("x" * tool._MAX_CHARS)
+        page = await tool.execute(path="long.txt")
+        assert len(page.split("\n\n")[0]) == tool._MAX_CHARS
+        assert "Line 1 truncated" in page and "End of file" in page
+        assert "Use offset=" not in page
 
     @pytest.mark.asyncio
     async def test_read_docx_extracts_text(self, tool, tmp_path):
@@ -376,6 +434,13 @@ class TestListDirTool:
         result = await tool.execute(path=str(tmp_path), max_entries=3)
         assert "truncated" in result
         assert "3 of 10" in result
+
+    async def test_recursive_ignores_are_relative_to_requested_root(self, tool, tmp_path):
+        root = tmp_path / "build" / "project"
+        (root / ".git").mkdir(parents=True)
+        (root / ".git" / "config").touch()
+        (root / "readme").touch()
+        assert await tool.execute(path=str(root), recursive=True) == "readme"
 
     @pytest.mark.asyncio
     async def test_empty_dir(self, tool, tmp_path):

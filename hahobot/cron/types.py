@@ -100,6 +100,7 @@ class CronJobState:
     run_history: list[CronRunRecord] = field(default_factory=list)
     running_token: str | None = None
     running_at_ms: int | None = None
+    schedule_revision: int = 0
 
     @classmethod
     def from_store_dict(cls, data: dict[str, Any]) -> "CronJobState":
@@ -126,6 +127,10 @@ class CronJobState:
             run_history=run_history,
             running_token=_get_camel_snake(data, "runningToken", "running_token"),
             running_at_ms=_store_int(_get_camel_snake(data, "runningAtMs", "running_at_ms"), None),
+            schedule_revision=_store_int(
+                _get_camel_snake(data, "scheduleRevision", "schedule_revision")
+            )
+            or 0,
         )
 
 

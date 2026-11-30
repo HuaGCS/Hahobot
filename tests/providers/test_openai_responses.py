@@ -1,9 +1,13 @@
 """Tests for the shared openai_responses converters and parsers."""
 
-from unittest.mock import MagicMock, patch
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
+from hahobot.providers.openai_compat_provider import OpenAICompatProvider
 from hahobot.providers.openai_responses.converters import (
     convert_messages,
     convert_tools,
@@ -12,6 +16,7 @@ from hahobot.providers.openai_responses.converters import (
 )
 from hahobot.providers.openai_responses.parsing import (
     consume_sdk_stream,
+    consume_sse,
     map_finish_reason,
     parse_response_output,
 )
@@ -271,6 +276,15 @@ class TestConvertTools:
         assert result[0]["name"] == "get_weather"
         assert result[0]["description"] == "Get weather"
         assert "properties" in result[0]["parameters"]
+        assert result[0]["strict"] is False
+
+    @pytest.mark.parametrize("strict", [True, False, "true", None])
+    def test_optional_parameters_and_explicit_strict_mode(self, strict):
+        schema = {"type": "object", "properties": {"optional": {"type": "string"}}}
+        fn = {"name": "f", "parameters": schema, "strict": strict}
+        (converted,) = convert_tools([{"type": "function", "function": fn}])
+        assert converted["strict"] is (strict is True)
+        assert converted["parameters"] == schema
 
     def test_tool_without_name_skipped(self):
         tools = [{"type": "function", "function": {"parameters": {}}}]
@@ -455,6 +469,52 @@ class TestParseResponseOutput:
 # ======================================================================
 # parsing - consume_sdk_stream
 # ======================================================================
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "expected"),
+    [
+        ("completed", None, "stop"),
+        ("incomplete", "max_output_tokens", "length"),
+        ("incomplete", "content_filter", "content_filter"),
+    ],
+)
+async def test_responses_finish_at_terminal_event(status, reason, expected):
+    details = {"reason": reason} if reason else None
+    terminal = {"type": f"response.{status}", "response": {"incomplete_details": details}}
+    delta = {"type": "response.output_text.delta", "delta": "first"}
+
+    class WireStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield f"\ufeffdata: {json.dumps(delta)}\n\n".encode()
+            yield f"data: {json.dumps(terminal)}\n\n".encode()
+            pytest.fail("consumed past the terminal SSE event")
+
+    response = httpx.Response(200, stream=WireStream())
+    try:
+        content, _, finish = await consume_sse(response)
+    finally:
+        await response.aclose()
+    assert (content, finish) == ("first", expected)
+
+    async def sdk_events():
+        yield SimpleNamespace(**delta)
+        yield SimpleNamespace(
+            type=terminal["type"],
+            response=SimpleNamespace(incomplete_details=SimpleNamespace(reason=reason)),
+        )
+        pytest.fail("consumed past the terminal SDK event")
+
+    stream = MagicMock()
+    stream.__aiter__.side_effect = sdk_events
+    with patch("hahobot.providers.openai_compat_provider.AsyncOpenAI") as sdk:
+        sdk.return_value.responses.create = AsyncMock(return_value=stream)
+        provider = OpenAICompatProvider(api_base="https://api.openai.com/v1", default_model="gpt-5")
+        result = await provider.chat_stream([{"role": "user", "content": "hello"}])
+    assert (result.content, result.finish_reason) == ("first", expected)
+    stream.__aexit__.assert_awaited_once()
+    nonstream = parse_response_output({"status": status, "incomplete_details": details})
+    assert nonstream.finish_reason == expected
 
 
 class TestConsumeSdkStream:

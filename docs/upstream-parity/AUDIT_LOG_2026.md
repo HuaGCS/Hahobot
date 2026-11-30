@@ -70,6 +70,66 @@ This file therefore records both:
 
 ## Dated Audit Log (Newest First)
 
+### 2026-11-30
+
+Fetched the five tracked branches without tags into isolated Git repositories and compared the
+recorded September boundaries to the fetched objects. Every previous head is an ancestor.
+Local Git comparisons use `nanobot-upstream/main`, `genericagent-upstream/main` and the existing
+`upstream-scan` refs for the three other repositories. The April GenericAgent scan ref retains
+its historical lineage.
+
+| Upstream | Previous → audited | Commits | First-parent |
+| --- | --- | ---: | ---: |
+| nanobot | `6bf604d43..7379c99f7` (main) | 937 | 937 |
+| GenericAgent | `9d1add778..509f518ad` (main) | 94 | 91 |
+| claude-mem | `4520de9e0..a9db4e011` (main) | 2,406 | 2,168 |
+| nocturne_memory | `ffb5c709b..f55f10d57` (main) | 7 | 7 |
+| jiuwenswarm | `1b2221adf..3f1bd45a4` (develop) | 2,268 | 1,756 |
+
+- **Provider and MCP.** Adapted nanobot `d9aa7cdda`, `5fd79c25f` and `932b06f0d` in the
+  shared Responses parsers/converter and SDK callers. Raw SSE accepts an initial BOM, terminal
+  events release the connection promptly, optional function fields stay optional and a content
+  filter ends the agent turn without additional model calls or tool dispatch. Already-delivered text
+  is retained, and an empty filtered segment receives a localized explanation. Adapted compound waits and explicit
+  insufficient-credit errors (`084856506`, `663ba82f0`) in the retry owner. The MCP connection
+  owner now completes paginated discovery before registration (`f62e0da9f`). Regressions are in
+  `tests/providers/test_openai_responses.py`, `test_azure_openai_provider.py`,
+  `test_provider_retry.py`, `tests/agent/test_runner.py` and `tests/tools/test_mcp_tool.py`.
+- **File tools and email.** Adapted nanobot `f57eba2b0`, `cab3a360e`, `5a234e832`, `ae6801d3e`,
+  `8052c3a46` in the filesystem/notebook tools. Page boundaries advance after an oversized first
+  line. Writes preserve line endings, check existing file types, and recursive listings apply
+  ignore names relative to the requested directory. Email skips MIME attachment subtrees for
+  body extraction, handles unknown charsets and saves same-message filename collisions separately
+  (`03b880f25`, `aef8127af`, `38c92558c`, `a389633b9`). See
+  `tests/tools/test_filesystem_tools.py` and `tests/channels/test_email_channel.py`.
+- **Scheduling and configuration.** Adapted nanobot `6dd3788e0` and `a3ead6158` onto the
+  existing cross-process cron store. A restart keeps a valid interval deadline, including system
+  jobs. A finishing callback reconciles its claim, deadline and schedule revision with edits before
+  applying the next run or deleting a one-shot. Old job stores default the revision to zero. From jiuwenswarm, the cron tool rejects skipped/ambiguous local times
+  (`e9bfbb7e6`, `a64caf423`), and `config set/unset` saves `skills.json` atomically,
+  capping temporary and final POSIX permissions at 0600 (`80bae6b1b`, `b9a864237`).
+  See `tests/cron/test_cron_service.py`, `tests/cron/test_cron_tool_list.py` and
+  `tests/cli/test_config_commands.py`.
+- **Memory.** Adapted claude-mem `057de1b9b`, `f4a7efc55`, `2ef944433` in
+  `memory_facts_sqlite.py`. Mixed-script terms must occur in the same fragment. Archive search
+  accepts inclusive UTC dates and rejects invalid bounds in JSONL and existing SQLite indexes
+  (`66ef0f3e5`, `bee31efac`). See `tests/agent/test_memory_facts_sqlite.py` and
+  `tests/agent/test_history_archive.py`. GenericAgent `84bd38964`, `847981df8` inform the
+  bundled memory skill's guidance for reusable facts, corrections and volatile values.
+  Nocturne's audit SOP (`1858957bf`) overlaps Dream's confidence metadata. Its Horon migration and
+  maintenance announcement (`f53c789a5`, `b503939f6`) require no local data migration.
+- **Deferred.** Session idle rechecks immediately before compaction, retaining partial streams
+  across failures, Feishu attachment handling, and raw-tool evidence search have local owners to
+  revisit. Provider presets, remote web/desktop stacks, hosted/team memory and jiuwenswarm's
+  enterprise harness remain outside the corresponding Hahobot contracts. The source notes record
+  the reasons, including the different transport used for Xiaoyi out-of-turn delivery.
+- **Verification.** The final local Python suite (`.venv/bin/pytest -q -ra`) passed 2,625 tests.
+  Four Discord/Matrix tests were skipped because their optional libraries were absent. Four
+  dependency deprecation warnings were reported. Repository-wide Ruff and `git diff --check`
+  passed. Provider and channel regressions used test transports and fixtures.
+
+### Earlier audits
+
 - `all tracked upstreams` (`2026-09-22`): fetched/audited without importing tags; every previous
   boundary remained an ancestor. Nanobot advanced 242 linear commits from `d81aa5a4a` to
   `main@6bf604d43`; GenericAgent advanced 9 linear commits from `71cf559fa` to

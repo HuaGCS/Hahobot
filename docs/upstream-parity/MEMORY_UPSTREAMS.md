@@ -8,8 +8,8 @@ memory-architecture inspirations. Neither is a storage-layout parity target.
 
 | Upstream | Audited ref | Previous boundary | Audit result |
 | --- | --- | --- | --- |
-| `claude-mem` | `main@4520de9e0` (2026-09-21) | `18b3dab76` | 182 commits (164 first-parent) reviewed on 2026-09-22; CJK substring recall maps locally, while hosted UI/telemetry/install and Chroma-specific work do not. |
-| `nocturne_memory` | `main@ffb5c709b` (2026-08-27) | `ffb5c709b` | No new commits on 2026-09-22; the prior diagnostics/watchlist disposition is unchanged. |
+| `claude-mem` | `main@a9db4e011` (2026-11-29) | `4520de9e0` | Fast-forward of 2,406 commits (2,168 first-parent), audited 2026-11-30. Adapted mixed-script recall and archive date bounds. |
+| `nocturne_memory` | `main@f55f10d57` (2026-11-04) | `ffb5c709b` | Fast-forward of 7 commits (7 first-parent), audited 2026-11-30. The project entered maintenance. |
 
 `claude-mem`'s public repository has been Apache-2.0 since v13.0.0 (`36b0929fa`); its hosted service
 is a separate reserved surface. `nocturne_memory` is MIT-licensed.
@@ -26,10 +26,20 @@ is a separate reserved surface. `nocturne_memory` is MIT-licensed.
 | Concurrent derived indexes | Rebuildable SQLite caches use WAL, busy timeout, and normal synchronous mode. |
 | Layered memory maintenance | Dream maintains `PROFILE.md` and `INSIGHTS.md` with confidence/verification metadata. |
 | Bounded startup recall | Ranked archive/Memorix context already has top-k and character limits, covering the portable intent of claude-mem's bounded injection. |
-| Unsegmented-script recall (`bfe469449`) | Persona SQLite facts queries containing Han, Japanese, Hangul, or Bopomofo use escaped literal substring matching with the existing tag and result bounds; Markdown remains canonical. |
+| Unsegmented-script recall (`bfe469449`, `057de1b9b`, `f4a7efc55`, `2ef944433`) | Persona SQLite facts search matches all query terms within one fragment, in any order, when it detects Han (including supplementary planes), kana (including extended and halfwidth), Bopomofo, Hangul, Thai, Lao, Myanmar or Khmer. Alphanumeric script boundaries split joined terms such as `SQLite队列`. A token containing punctuation stays literal, including `%`, `_` and backslashes. Above 500 distinct terms, the complete input becomes a single literal substring. Existing tag, recency and result limits apply. See `hahobot/agent/memory_facts_sqlite.py` and `tests/agent/test_memory_facts_sqlite.py`. |
+| Archive search dates (`66ef0f3e5`, `bee31efac`) | `history_search` rejects invalid or reversed bounds before archive lookup. JSONL and SQLite compare UTC instants with inclusive microsecond bounds. A date-only upper bound includes the entire day. Existing SQLite timestamps are normalized during bounded reads. See `hahobot/agent/history_dates.py`, `hahobot/agent/history_archive.py`, `hahobot/agent/history_sqlite.py` and `tests/agent/test_history_archive.py`. |
 
 ## Intentional Divergences
 
+- claude-mem's Chroma/Postgres ranking and backfill, hosted team sync, work viewer, client-specific
+  hook installers, import and telemetry target separate services. Its opt-in raw-tool evidence
+  search (`622961f65`) remains a watchlist item pending a local capture, privacy and retention
+  contract. Existing Hahobot archive capture already removes private content before indexing.
+- Nocturne's graph audit guidance (`1858957bf`) distinguishes observations from inferences. The
+  Dream prompts already distinguish directly stated facts and tentative claims using confidence and
+  re-verification metadata. Nocturne's Horon migration and cloud successor announcement
+  (`f53c789a5`, `b503939f6`) apply to its own graph store. Its SQLAlchemy asyncio dependency change
+  (`f55f10d57`) targets an engine Hahobot's local SQLite indexes do not use.
 - Markdown files remain the source of truth: readable, editable, and Git-diffable.
 - Chroma, graph databases, embeddings, and SQLite may serve only as replaceable derived indexes.
 - Hahobot does not require a hosted sync service, Claude Code hook pipeline, or standalone memory MCP

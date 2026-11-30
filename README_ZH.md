@@ -182,7 +182,7 @@ hahobot config unset skills.entries.today-task.config.authCode
 只接受 `skills.*` 路径。默认按字符串存储，加 `--json` 才会解析为 JSON（这样像 authCode
 这类"数字样"的值不会被改成数字、丢失类型）。技能的密钥只存在这个工作区文件里——**不会**
 注入到 shell 环境、也不会进入其他技能的上下文；技能在运行时用 `read_file` 读取自己的
-`entries.<name>.config`。如果工作区是 git 仓库且 `skills.json` 含密钥，请不要提交它。
+`entries.<name>.config`。CLI 通过原子替换保存配置，在 POSIX 系统上最多保留所有者的读写权限。如果工作区是 git 仓库且 `skills.json` 含密钥，请不要提交它。
 
 `openclaw` 是 `hahobot` 的 CLI 别名（子命令完全一致），所以 OpenClaw 风格的
 `openclaw config set skills.entries.today-task.config.authCode <值>` 可以原样使用。
@@ -245,7 +245,10 @@ provider 的嵌套消息还会在 JSON 编码前清理异常 UTF-16 surrogate。
 
 服务端给出的重试等待也有统一安全边界：不超过 60 秒的提示会被遵守；标准有限重试遇到更大值
 或正无穷时会直接返回当前瞬时错误，让 provider pool 及时切换，而不是长时间挂起。显式
-`persistent` 重试仍会持续恢复，但单次等待最多 60 秒。
+`persistent` 重试仍会持续恢复，但单次等待最多 60 秒。`1m30s` 这类等待提示按 90 秒计算。
+429 明确报告余额不足时，当前目标结束限流重试。Responses API 保留工具参数的可选性，只有工具显式启用
+`strict` 才使用严格模式。流收到完成或未完成事件即结束，即使服务端仍保持连接。服务商触发内容过滤后，本轮结束并保留已送达的文字；
+被过滤的片段没有正文时，会按会话语言说明原因。
 
 对于直连 OpenAI 的请求，当前实现也已经同步了上游新逻辑：
 
@@ -870,7 +873,8 @@ SPF/DKIM 校验或不在 `allowFrom` 中的邮件，会在下载正文和附件�
 超时；缺少、重复、具名地址组或其他结构无效的 `From` 邮件同样会在进程内去重；邮箱
 `UIDVALIDITY` 命名空间变化时会清空旧 UID，避免复用 UID 把新邮件误判为旧邮件。停止/重启
 会串行等待在途轮询，并屏蔽取消、完整投递已经提交 UID 的返回批次，包括取消恰好发生在总线
-投递途中时，避免 Seen/去重状态领先于消息总线。
+投递途中时，避免 Seen/去重状态领先于消息总线。提取正文时跳过 MIME 附件子树，遇到未知字符集按 UTF-8 解码；
+同一封邮件内文件名冲突的附件会分别保存。
 
 ### Weixin
 
@@ -1138,7 +1142,8 @@ hahobot 支持 [MCP](https://modelcontextprotocol.io/)。
 如果你只想暴露某个 MCP 服务里的部分工具，可以在单个服务配置里加入 `enabledTools`。
 它既接受原始 MCP 工具名，也接受包装后的 hahobot 工具名，例如
 `mcp_filesystem_write_file`。省略该字段或设为 `["*"]` 表示注册全部工具，设为 `[]`
-表示该服务一个工具也不注册。
+表示该服务一个工具也不注册。Hahobot 先读完服务端的所有工具列表页，再应用筛选规则。
+若某页失败或游标重复，本次跳过该服务，其他成功连接的服务仍可用。
 
 注册到 OpenAI 兼容 provider 前，MCP 输入 schema 会保留已有 `$defs`，把其他本地 JSON
 Pointer 引用做 URI 解码并提升进 `$defs`；递归 schema 也不会被无限展开。
@@ -1154,8 +1159,8 @@ AnyIO cancel scope 在跨 task 关闭时造成 CPU 占用或资源泄漏。重�
 建议通过 `tools.mcpServers` 接入，并继续保留当前文件式 `memory/MEMORY.md` 作为用户长期记忆主路径。
 旧对话在被压缩归档时，hahobot 现在也会把结构化副本写到 `memory/archive/`，这样 agent 可以通过 `history_search` / `history_timeline` / `history_expand` 回放历史细节，而不只依赖 `HISTORY.md` 的 grep 检索。
 如果需要更快的本地归档检索，可以设置 `memory.archive.indexBackend: "sqlite"` 启用 persona-local SQLite FTS 派生索引；`index.jsonl` 与 `chunks/*.json` 仍是事实来源，`hahobot memory index rebuild` 可随时重建 `memory/archive/index.sqlite`。
-包含汉字、日文、韩文或注音符号的查询会自动改用转义后的字面子串匹配，避免 SQLite FTS 分词遗漏，
-并继续遵守原有标签与结果数量限制。
+`history_search` 的 `since` 与 `until` 均包含端点，两个后端统一按 UTC 比较。当 `until` 只有日期、没有时分秒时，包含该 UTC 日期的全天；
+日期无效或起止颠倒会返回错误。
 subagent 完成后的 follow-up 结果也会先落到 session history，再进入下一轮 prompt 组装，
 这样后台任务回传不会只存在于瞬时上下文里，重试或异常恢复时也不会丢。
 
@@ -1210,6 +1215,10 @@ HTTP 示例：
 
 - `self_inspect`：只读运行时自检工具，返回当前 model、provider、注册工具、实际 session key 和运行中 subagent 的 JSON 快照
 - `notebook_edit`：受控的 `.ipynb` 单元格编辑工具，支持 `replace` / `insert` / `delete`
+
+读取文本时，单行超过整页上限会显示可容纳的前缀和截断提示，翻页可继续读取下一行。
+`write_file` 保留传入的换行符。写入文件或编辑 notebook 前会检查已有目标是否为普通文件。
+递归 `list_dir` 从请求的目录开始匹配忽略名称。
 
 `read_file` 会在实际读入文本、图片或 OOXML 前先用文件元数据拒绝超过 100 MiB 的输入；
 `edit_file` 会拒绝 `old_text` 与 `new_text` 完全相同的空操作，避免误报编辑成功和无意义地重写文件；
@@ -1304,8 +1313,9 @@ context 会先注入一次恢复摘要，再继续正常对话。旧别名 `sess
 hahobot 默认用嵌入式 **SQLite-FTS 派生索引** 作为用户记忆主后端，零外部服务依赖。
 
 - `memory.user.backend: "sqlite" | "file"`，默认 `sqlite`。
-- `sqlite` 时:persona 的 `memory/MEMORY.md` 仍是权威数据源,代码按 mtime 派生 `memory/facts.sqlite` (FTS5)。每轮把 inbound 文本作 BM25 query 拉 top-K 片段拼成 `## Long-term Memory` 块注入 prompt。query 为空时退回到最近 K 条。
-- `file` 时:仍走老路径——把整份 `MEMORY.md` 注入。也可作为 `sqlite` 故障的自动 fallback,由 `MemoryRouter` 兜底。
+- `sqlite` 时:persona 的 `memory/MEMORY.md` 仍是权威数据源,代码按 mtime 派生 `memory/facts.sqlite` (FTS5)。常规查询用 BM25 排序。含中日韩文字、注音或泰、老挝、缅、高棉文字的查询按字面匹配。同一片段含有 `SQLite` 和 `队列` 即可匹配 `SQLite队列`，顺序不限，标点按原字符处理。超过 500 个不同词段时，改为匹配整串连续文本。字面匹配结果按时间和数量上限返回，查询为空时取最近片段。
+- 内置 memory 技能优先保存未来可复用的事实和易变信息的来源，一次性结果留在历史中。用户明确要求记住的信息按该请求处理。
+- `file` 时:仍走老路径——把整份 `MEMORY.md` 注入。SQLite 无匹配或读取失败时也会通过 `MemoryRouter` 回退到文件后端。
 - 三个可调参数(`memory.user.sqlite`):
   - `topK`(默认 8)— 每轮检索片段数
   - `maxContextChars`(默认 4000)— 注入区块上限
@@ -2067,7 +2077,9 @@ print(resp.choices[0].message.content)
 运行中的 workspace 级 cron service 现在也会周期性重新读取自己的 `cron/jobs.json`。这意味着即使当前调度器手里只有很远之后才触发的任务，另一个进程后面新增的更早任务也能被及时发现，不需要重启 gateway。每次修改都会在跨进程锁内完成完整的最新读取—修改—写回，并通过原子替换提交，因此并行 gateway/CLI 不会互相覆盖任务；到期或手动执行还会先持久化带 token 的认领，避免两个调度器并发执行同一个实时任务。异步调度会固定提交时的 workspace，并在专用存储工作池中完成锁等待与 fsync；定时器重挂只替换等待中的 sleeper，不会取消已经开始产生外部副作用的任务。损坏的 store 会拒绝写回而保留原文件；原子替换开始前的取消不会提交，替换一旦开始则由成功提交结果胜出；workspace 重绑定会先排空旧 workspace 的自动调度 tick，再发布新 store。崩溃或网络结果不明确时仍采用 at-least-once 交付语义，claim 保证的是不同时并发执行，而不是承诺所有边界都绝不重放。
 
 新增 cron 任务时必须且只能提供一种时间形式：正数 `every_seconds`、非空 `cron_expr` 或未来的
-一次性 `at` 时间；冲突字段和已经过去的时间会在写入前被拒绝。
+一次性 `at` 时间；冲突字段和已经过去的时间会在写入前被拒绝。若夏令时切换跳过了指定的本地时间，请另选有效时间；
+遇到重复的小时，用明确的 UTC 偏移指定其中一次。gateway 重启会保留一个周期内尚未到期的触发时间。
+一次性任务在回调执行期间改期，旧回调结束时会保留新安排。
 
 如果需要调节这个轮询上限，可以配置：
 

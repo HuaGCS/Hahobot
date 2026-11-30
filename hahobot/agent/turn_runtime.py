@@ -357,7 +357,13 @@ class TurnRuntimeManager:
                 used_names,
                 used_on=datetime.now(tz=UTC).date().isoformat(),
                 success=stop_reason
-                not in {"error", "tool_error", "empty_final_response", "max_iterations"},
+                not in {
+                    "error",
+                    "content_filter",
+                    "tool_error",
+                    "empty_final_response",
+                    "max_iterations",
+                },
             )
         except Exception:
             logger.exception("Skill usage writeback failed")

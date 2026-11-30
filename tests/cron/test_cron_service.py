@@ -323,7 +323,7 @@ async def test_execution_outcome_appends_to_fresh_run_history(tmp_path) -> None:
     )
     detached = service._claim_job(job.id, force=False)
     assert detached is not None
-    delete_after_run = await service._execute_job(detached)
+    await service._execute_job(detached)
 
     external_record = CronRunRecord(run_at_ms=1, status="ok", duration_ms=2)
 
@@ -331,12 +331,187 @@ async def test_execution_outcome_appends_to_fresh_run_history(tmp_path) -> None:
         store.jobs[0].state.run_history.append(external_record)
 
     CronService(store_path)._mutate_store(append_external)
-    service._persist_execution_outcomes([(detached, delete_after_run)])
+    service._persist_execution_outcomes([detached])
 
     loaded = CronService(store_path).get_job(job.id)
     assert loaded is not None
     assert loaded.state.run_history[0] == external_record
     assert len(loaded.state.run_history) == 2
+
+
+@pytest.mark.parametrize("delete_after_run", [True, False])
+@pytest.mark.parametrize("update_deadline", [True, False])
+async def test_rescheduled_one_shot_survives_its_original_completion(
+    tmp_path, monkeypatch, delete_after_run: bool, update_deadline: bool
+) -> None:
+    now = 1_900_000_000_000
+    monkeypatch.setattr(cron_service_module, "_now_ms", lambda: now)
+    store_path = tmp_path / "cron" / "jobs.json"
+    new_time = now + 120_000
+
+    def reschedule(store) -> None:
+        [stored] = store.jobs
+        stored.schedule = CronSchedule(kind="at", at_ms=new_time)
+        if update_deadline:
+            stored.state.next_run_at_ms = new_time
+
+    async def on_job(_job) -> None:
+        await asyncio.to_thread(CronService(store_path)._mutate_store, reschedule)
+
+    service = CronService(store_path, on_job=on_job)
+    job = service.add_job(
+        "reminder",
+        CronSchedule(kind="at", at_ms=now + 60_000),
+        "hello",
+        delete_after_run=delete_after_run,
+    )
+    assert await service.run_job(job.id)
+
+    saved = CronService(store_path).get_job(job.id)
+    assert saved is not None and saved.enabled
+    assert saved.schedule.at_ms == saved.state.next_run_at_ms == new_time
+    assert len(saved.state.run_history) == 1
+    assert saved.state.running_token is None
+
+
+async def test_boot_resumes_pending_intervals_for_user_and_system_jobs(
+    tmp_path, monkeypatch
+) -> None:
+    now = 1_900_000_000_000
+    monkeypatch.setattr(cron_service_module, "_now_ms", lambda: now)
+    store_path = tmp_path / "cron" / "jobs.json"
+    interval = CronSchedule(kind="every", every_ms=60_000)
+    service = CronService(store_path)
+    user_job = service.add_job("reminder", interval, "hello")
+
+    def register_dream(target: CronService, schedule: CronSchedule) -> CronJob:
+        return target.register_system_job(
+            CronJob(
+                id="dream",
+                name="dream",
+                schedule=schedule,
+                payload=CronPayload(kind="system_event"),
+            )
+        )
+
+    dream = register_dream(service, interval)
+    deadline = now + 60_000
+    now += 45_000
+    restarted = CronService(store_path)
+    register_dream(restarted, interval)
+    await restarted.start()
+    try:
+        assert restarted.get_job(user_job.id).state.next_run_at_ms == deadline
+        assert restarted.get_job(dream.id).state.next_run_at_ms == deadline
+        changed = register_dream(restarted, CronSchedule(kind="every", every_ms=90_000))
+        assert changed.state.next_run_at_ms == now + 90_000
+    finally:
+        restarted.stop()
+
+
+async def test_reregistration_during_forced_system_run_keeps_its_claim_and_new_deadline(
+    tmp_path, monkeypatch
+) -> None:
+    now = 1_900_000_000_000
+    monkeypatch.setattr(cron_service_module, "_now_ms", lambda: now)
+    path = tmp_path / "cron" / "jobs.json"
+    other = CronService(path)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def on_job(_job):
+        started.set()
+        await release.wait()
+
+    service = CronService(path, on_job=on_job)
+    interval = CronSchedule(kind="every", every_ms=60_000)
+
+    def register(schedule: CronSchedule, enabled: bool = True) -> CronJob:
+        return other.register_system_job(
+            CronJob(
+                id="dream",
+                name="dream",
+                schedule=schedule,
+                enabled=enabled,
+                payload=CronPayload(kind="system_event"),
+            )
+        )
+
+    register(interval, enabled=False)
+    assert not await service.run_job("dream")
+    forced = asyncio.create_task(service.run_job("dream", force=True))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        claim = other.get_job("dream").state.running_token
+        assert claim is not None
+        assert register(interval).state.running_token == claim
+        assert register(interval, enabled=False).state.next_run_at_ms is None
+        replacement = CronSchedule(kind="at", at_ms=now + 90_000)
+        assert register(replacement).state.running_token == claim
+        assert not await other.run_job("dream", force=True)
+    finally:
+        release.set()
+        await forced
+
+    saved = other.get_job("dream")
+    assert saved.enabled and saved.schedule == replacement
+    assert saved.state.next_run_at_ms == replacement.at_ms
+    assert saved.state.running_token is None
+    assert len(saved.state.run_history) == 1
+
+
+async def test_reenabled_same_one_shot_survives_completion_of_earlier_claim(tmp_path) -> None:
+    path = tmp_path / "cron" / "jobs.json"
+    other = CronService(path)
+
+    async def reenable(job: CronJob) -> None:
+        await asyncio.to_thread(other.enable_job, job.id, False)
+        await asyncio.to_thread(other.enable_job, job.id, True)
+
+    service = CronService(path, on_job=reenable)
+    schedule = CronSchedule(kind="at", at_ms=int(time.time() * 1000) + 60_000)
+    job = service.add_job("report", schedule, "send", delete_after_run=True)
+    assert await service.run_job(job.id)
+
+    saved = other.get_job(job.id)
+    assert saved is not None and saved.enabled
+    assert saved.state.next_run_at_ms == schedule.at_ms
+    assert saved.state.running_token is None
+    assert len(saved.state.run_history) == 1
+
+
+async def test_identical_system_registration_keeps_legacy_claim_completion(tmp_path) -> None:
+    path = tmp_path / "cron" / "jobs.json"
+    other = CronService(path)
+    schedule = CronSchedule(kind="at", at_ms=int(time.time() * 1000) + 60_000)
+
+    def register() -> CronJob:
+        return other.register_system_job(
+            CronJob(
+                id="system",
+                name="test",
+                schedule=schedule,
+                payload=CronPayload(kind="system_event"),
+            )
+        )
+
+    async def refresh(job: CronJob) -> None:
+        refreshed = await asyncio.to_thread(register)
+        assert refreshed.state.running_token == job.state.running_token
+        assert refreshed.state.schedule_revision == job.state.schedule_revision == 0
+
+    register()
+    legacy = json.loads(path.read_text(encoding="utf-8"))
+    del legacy["jobs"][0]["state"]["scheduleRevision"]
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    service = CronService(path, on_job=refresh)
+    assert await service.run_job("system")
+
+    saved = CronService(path).get_job("system")
+    assert not saved.enabled
+    assert saved.state.next_run_at_ms is None
+    assert saved.state.last_status == "ok"
+    assert saved.state.running_token is None
 
 
 @pytest.mark.asyncio

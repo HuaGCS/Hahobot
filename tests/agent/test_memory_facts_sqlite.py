@@ -190,6 +190,13 @@ def test_search_filters_by_tag(tmp_path: Path) -> None:
         ("ユーザーは簡潔な返信を好みます", "簡潔な返信"),
         ("사용자는 간결한 답변을 선호합니다", "간결한 답변"),
         ("ㄅㄆㄇ ㄧㄨㄩ", "ㄧㄨ"),
+        ("漢𠀀漢", "𠀀"),
+        ("アイㇰエ", "ㇰ"),
+        ("ｶﾀｶﾅ", "ﾀｶ"),
+        ("คนพูดภาษาไทยได้", "ภาษาไทย"),
+        ("ຄົນລາວພາສາ", "ລາວ"),
+        ("မြန်မာစာတမ်း", "မာစာ"),
+        ("ភាសាខ្មែរល្អ", "ខ្មែរ"),
     ],
 )
 def test_search_unsegmented_scripts_uses_substring_fallback(
@@ -232,6 +239,43 @@ def test_search_unsegmented_script_escapes_like_wildcards_and_filters_tag(tmp_pa
     results = index.search(query="中文 100%_done", limit=5, tag="project")
 
     assert [row["id"] for row in results] == ["literal"]
+
+
+@pytest.mark.parametrize("query", ["SQLite 队列", "SQLite队列", "队列   SQLITE"])
+def test_mixed_script_terms_match_in_any_order_within_one_fragment(
+    tmp_path: Path, query: str
+) -> None:
+    index = MemoryFactsSQLiteIndex(_persona_workspace(tmp_path))
+    fragments = parse_memory_fragments(
+        "<!-- tag:project -->\nsqlite 中使用任务队列\n\n"
+        "<!-- tag:project -->\n队列由 SQLite 持久化\n\n"
+        "<!-- tag:project -->\n独立队列\n\n"
+        "<!-- tag:preference -->\nSQLite 队列",
+        default_ts=DEFAULT_TS,
+    )
+    _seed(index, fragments)
+
+    rows = index.search(query=query, limit=1, tag="project")
+    assert [row["fragment"] for row in rows] == ["队列由 SQLite 持久化"]
+
+
+def test_mixed_script_term_with_symbols_stays_literal(tmp_path: Path) -> None:
+    index = MemoryFactsSQLiteIndex(_persona_workspace(tmp_path))
+    text = "run 中文%_done.py again\n\n中文 docs run %_done.py\n\nrun 中文XYdone.py"
+    _seed(index, parse_memory_fragments(text, default_ts=DEFAULT_TS))
+
+    rows = index.search(query="中文%_done.py run", limit=5)
+    assert [row["fragment"] for row in rows] == ["run 中文%_done.py again"]
+
+
+def test_long_mixed_query_keeps_the_last_condition(tmp_path: Path) -> None:
+    index = MemoryFactsSQLiteIndex(_persona_workspace(tmp_path))
+    prefix = "队列 " + " ".join(f"term{i}" for i in range(500))
+    query = prefix + " last-condition"
+    _seed(index, parse_memory_fragments(f"{prefix}\n\n{query}", default_ts=DEFAULT_TS))
+
+    rows = index.search(query=query, limit=5)
+    assert [row["fragment"] for row in rows] == [query]
 
 
 def test_ensure_current_rebuilds_when_db_missing(tmp_path: Path) -> None:

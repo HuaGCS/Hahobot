@@ -1520,6 +1520,58 @@ def test_extract_attachments_saves_pdf(tmp_path, monkeypatch) -> None:
     assert "[attachment:" in items[0]["content"]
 
 
+@pytest.mark.parametrize("multipart", [False, True])
+@pytest.mark.parametrize("subtype", ["html", "plain"])
+def test_fetch_decodes_unknown_charset_and_excludes_attached_mail(
+    monkeypatch, multipart, subtype
+) -> None:
+    msg = EmailMessage()
+    msg["From"] = "alice@example.com"
+    body = "你好" if subtype == "plain" else "<p>你好</p>"
+    msg.set_content(body, subtype=subtype, charset="utf-8")
+    msg.set_param("charset", "unknown-charset", header="Content-Type")
+    if multipart:
+        nested = EmailMessage()
+        nested.set_content("Inside the attached email")
+        msg.add_attachment(nested, filename="forwarded.eml")
+    fake = _make_fake_imap(msg.as_bytes())
+    monkeypatch.setattr("hahobot.channels.email.imaplib.IMAP4_SSL", lambda *a, **kw: fake)
+
+    (item,) = EmailChannel(_make_config(), MessageBus())._fetch_new_messages()
+    assert item["content"].endswith("\n\n你好")
+    assert "Inside the attached email" not in item["content"]
+
+
+def test_extract_attachments_preserves_same_and_case_colliding_names(tmp_path, monkeypatch):
+    monkeypatch.setattr("hahobot.channels.email.get_media_dir", lambda ch: tmp_path)
+    msg = EmailMessage()
+    msg.set_content("Reports")
+    for index, name in enumerate(["report.pdf", "REPORT.PDF", "report.pdf", "REPORT_1.PDF"]):
+        msg.add_attachment(bytes([index]), maintype="application", subtype="pdf", filename=name)
+    saved = EmailChannel._extract_attachments(
+        msg, "500", allowed_types=["application/pdf"], max_size=10, max_count=4
+    )
+    assert len({p.name.casefold() for p in saved}) == 4
+    assert [p.read_bytes() for p in saved] == [bytes([n]) for n in range(4)]
+
+
+@pytest.mark.parametrize("disposition", [None, "inline", "attachment"])
+def test_nested_message_body_follows_its_content_disposition(disposition):
+    msg = EmailMessage()
+    msg.set_content("Outer message")
+    nested = EmailMessage()
+    nested.set_content("Forwarded content")
+    msg.add_attachment(nested)
+    (wrapper,) = msg.iter_attachments()
+    del wrapper["Content-Disposition"]
+    if disposition:
+        wrapper["Content-Disposition"] = disposition
+
+    body = EmailChannel._extract_text_body(msg)
+    assert "Outer message" in body
+    assert ("Forwarded content" in body) is (disposition != "attachment")
+
+
 def test_extract_attachments_disabled_by_default(monkeypatch) -> None:
     """With no allowed_attachment_types (default), no attachments are extracted."""
     raw = _make_raw_email_with_attachment()

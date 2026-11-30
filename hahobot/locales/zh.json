@@ -1,5 +1,6 @@
 {
     "texts": {
+        "response_content_filtered": "模型服务商的内容过滤已终止本次回复。",
         "current_marker": "当前",
         "new_session_started": "已开始新的会话。",
         "memory_archival_failed_session": "记忆归档失败，会话未清空，请稍后重试。",

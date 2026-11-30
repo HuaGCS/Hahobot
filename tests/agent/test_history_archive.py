@@ -208,6 +208,56 @@ async def test_history_search_filters_by_file_and_timeline(tmp_path: Path) -> No
     assert "files: hahobot/agent/loop.py" in timeline_output
 
 
+@pytest.mark.parametrize("backend", ["jsonl", "sqlite"])
+@pytest.mark.parametrize(
+    ("bounds", "bad_field"),
+    [
+        ({"since": "not a date"}, "since"),
+        ({"until": "2026-02-29"}, "until"),
+        ({"since": "0001-01-01T00:00:00+01:00"}, "since"),
+        ({"since": "2026-04-01", "until": "2026-03-30"}, "since"),
+    ],
+)
+async def test_history_search_rejects_invalid_bounds_even_for_an_empty_archive(
+    tmp_path: Path, backend: str, bounds: dict[str, str], bad_field: str
+) -> None:
+    output = await HistorySearchTool(tmp_path, index_backend=backend).execute("review", **bounds)
+    assert output.startswith("Error:") and bad_field in output
+
+
+@pytest.mark.parametrize("backend", ["jsonl", "sqlite"])
+def test_archive_bounds_include_the_whole_utc_day_and_compare_offset_instants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    store = HistoryArchiveStore(tmp_path, index_backend=backend)
+    _, first, last, _ = [
+        store.write_archive(
+            session_key="cli:direct",
+            messages=[{"role": "user", "content": "review", "timestamp": timestamp}],
+            history_entry="review",
+            source="token_consolidation",
+        )
+        for timestamp in [
+            "2026-03-30T01:59:59.999999+02:00",
+            "2026-03-29T19:00:00-05:00",
+            "2026-03-31T01:59:59.999999+02:00",
+            "2026-03-31T00:00:00Z",
+        ]
+    ]
+    if backend == "sqlite":
+        store.rebuild_sqlite_index()
+        monkeypatch.setattr(
+            store, "_score_entry", lambda *args, **kwargs: pytest.fail("unexpected JSONL fallback")
+        )
+
+    day = store.search(query="review", since="2026-03-30", until="2026-03-30")
+    assert {row["id"] for row in day} == {first, last}
+    instant = store.search(
+        query="review", since="2026-03-30T00:00:00Z", until="2026-03-30T02:00:00+02:00"
+    )
+    assert [row["id"] for row in instant] == [first]
+
+
 @pytest.mark.asyncio
 async def test_history_expand_survives_new_session_clear(tmp_path: Path) -> None:
     from hahobot.agent.loop import AgentLoop

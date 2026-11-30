@@ -24,11 +24,11 @@ The current ledger is authoritative when an older audit entry describes a supers
 
 | Upstream | Tracking role | Audited ref | Previous boundary | Audit date |
 | --- | --- | --- | --- | --- |
-| `HKUDS/nanobot` | Primary behavior-parity target | `main@6bf604d43` | `d81aa5a4a` | 2026-09-22 |
-| `lsdefine/GenericAgent` | Architecture/workflow ideas | `main@9d1add778` | `71cf559fa` | 2026-09-22 |
-| `thedotmack/claude-mem` | Memory-architecture ideas | `main@4520de9e0` | `18b3dab76` | 2026-09-22 |
-| `Dataojitori/nocturne_memory` | Memory-architecture ideas | `main@ffb5c709b` | `ffb5c709b` | 2026-09-22 |
-| `openJiuwen/jiuwenswarm` | Architecture/channel ideas | `develop@1b2221adf` | `896664ce0` | 2026-09-22 |
+| `HKUDS/nanobot` | Primary behavior-parity target | `main@7379c99f7` | `6bf604d43` | 2026-11-30 |
+| `lsdefine/GenericAgent` | Architecture/workflow ideas | `main@509f518ad` | `9d1add778` | 2026-11-30 |
+| `thedotmack/claude-mem` | Memory-architecture ideas | `main@a9db4e011` | `4520de9e0` | 2026-11-30 |
+| `Dataojitori/nocturne_memory` | Memory-architecture ideas | `main@f55f10d57` | `ffb5c709b` | 2026-11-30 |
+| `openJiuwen/jiuwenswarm` | Architecture/channel ideas | `develop@3f1bd45a4` | `1b2221adf` | 2026-11-30 |
 
 `nanobot` and `GenericAgent` remotes must retain `tagOpt = --no-tags`. Hahobot owns its independent
 `v0.x` release line; upstream tags are not imported into the local `v*` namespace.
@@ -43,57 +43,27 @@ design, but they are not tracked parity targets.
 - `intentional_divergence`: local behavior deliberately differs from upstream.
 - `watchlist`: re-evaluate when the related local surface or upstream behavior changes.
 
-## Latest Audit / Port Update — 2026-09-22
+## Latest Audit / Port Update — 2026-11-30
 
-### nanobot
+All five previous boundaries are ancestors of the fetched heads. Counts below include merged
+commits. First-parent counts and regression evidence are in the [dated log](docs/upstream-parity/AUDIT_LOG_2026.md#dated-audit-log-newest-first).
 
-Audited 242 linear commits from `d81aa5a4a` through `main@6bf604d43`; the old boundary remains an
-ancestor. Portable changes were adapted onto Hahobot's existing owners:
-
-- shared message splitting preserves indentation and CRLF boundaries, suppresses empty chunks, and
-  always advances (`01760b738`, `8509432dc`, `b04aeeac0`); plain-value tool hints now obey their
-  configured cap (`eddfa0dd6`);
-- relative exec working directories resolve from the configured workspace (`7aaff4f66`), and
-  glob/grep implement `**` as zero-or-more complete path segments (`104917aae`);
-- cron add rejects conflicting schedule fields and past one-shot times (`835cac0ae`, `b1d54b2ca`),
-  while JSON OpenAI-compatible requests require `stream` to be boolean or null and retain the local
-  non-streaming contract (`12c2c95cb`, `b6b7caafd`);
-- QQ attachment downloads validate the initial target before opening a client and refuse redirects
-  (`9b50a0227`, `0afebd474`); email accepts valid international display names and quoted mailbox
-  authentication identities without weakening unique-From or strict IDNA checks (`47f77bdbc`).
-
-Slow-client WebUI isolation, Matrix stream retry ownership, provider tool-call content preservation,
-incremental UTF-8 exec decoding, and provider-pool exception handling were checked and are already
-covered locally. The range's SPA/TUI, plugin, pairing, broad provider/channel, and storage-layout
-work remains architecture-specific or demand-driven. Temporary-chat/private diagnostic redaction is
-retained on the watchlist because it needs one task-local logging policy across runner, MCP, and hook
-owners rather than a partial copy. See [`NANOBOT.md`](docs/upstream-parity/NANOBOT.md).
-
-### GenericAgent
-
-Audited 9 linear commits from `71cf559fa` through `main@9d1add778`. They concern desktop/P2P flows
-and urllib3 socket-cancellation internals that do not map cleanly to Hahobot's gateway, channel, or
-aiohttp/provider owners, so no behavior was ported. See
-[`GENERICAGENT.md`](docs/upstream-parity/GENERICAGENT.md).
-
-### Memory upstreams
-
-`claude-mem` advanced by 182 commits (164 first-parent) from `18b3dab76` through
-`main@4520de9e0`. Its CJK-oriented search fallback is adapted to the rebuildable persona SQLite
-index: queries containing Han, Japanese, Hangul, or Bopomofo use literal, escaped substring matching
-with the existing tag and result bounds (`bfe469449`). Hosted UI/telemetry/installer and
-Chroma-specific work remain outside the file-first boundary; `filesRead` / `filesModified` evidence
-still needs a versioned sidecar contract. `nocturne_memory` did not advance from `main@ffb5c709b`.
-See [`MEMORY_UPSTREAMS.md`](docs/upstream-parity/MEMORY_UPSTREAMS.md).
-
-### jiuwenswarm
-
-Audited 454 commits (346 first-parent) from `896664ce0` through `develop@1b2221adf`; history advanced
-linearly. Its rejection of past one-shot cron times (`63b796bbe`) reinforces the schedule boundary
-ported with nanobot. Event-loop ownership, archive/config, Team, marketplace, UI, and tool-system
-changes were reviewed but are already covered, architecture-specific, or ideas-only. Cross-process
-config transactions/secret redaction and one-gateway-per-workspace ownership remain explicit
-watchlist items. See [`JIUWENSWARM.md`](docs/upstream-parity/JIUWENSWARM.md).
+- **nanobot** (937 commits). Adapted Responses stream termination, optional tool arguments,
+  provider retry hints, MCP tool-list pagination, file-tool pagination and write behavior,
+  email body and attachment handling, and cron restart/reschedule semantics. Codex TLS
+  verification already held locally. Session compaction races, interrupted stream recovery and
+  channel rendering remain on the watchlist. [nanobot notes](docs/upstream-parity/NANOBOT.md)
+- **GenericAgent** (94). The bundled memory skill now asks what future use justifies retaining a
+  fact, updates existing facts and records where to recheck volatile values. Explicit requests
+  to remember information retain priority. [GenericAgent notes](docs/upstream-parity/GENERICAGENT.md)
+- **claude-mem** (2,406). Persona SQLite facts recall matches mixed-script terms within a fragment.
+  Archive date filters use the same UTC bounds with JSONL and SQLite, including existing
+  caches. **nocturne_memory** (7) entered maintenance; the migration and graph-specific audit
+  guidance introduce no Hahobot runtime change. [Memory notes](docs/upstream-parity/MEMORY_UPSTREAMS.md)
+- **jiuwenswarm** (2,268). The cron tool validates skipped and repeated local times. The
+  per-skill config CLI saves atomically with owner-only POSIX permissions. The upstream Xiaoyi
+  HTTP push limits apply to a different transport from Hahobot's A2A WebSocket.
+  [jiuwenswarm notes](docs/upstream-parity/JIUWENSWARM.md)
 
 ## Current Snapshot
 
@@ -101,27 +71,29 @@ watchlist items. See [`JIUWENSWARM.md`](docs/upstream-parity/JIUWENSWARM.md).
 | --- | --- | --- |
 | Tool/runtime policy | `synced` | Central policy controls tool availability, hot reload, doctor output, explicit exec environment passthrough, finite-number validation before dispatch, and bounded plain-value tool hints. |
 | Recursive file search | `synced` | Glob/grep traversal runs off the event loop, skips directory symlink descent and special files, and fails after 500,000 paths or a caller-enforced 30-second wall clock; a four-slot gate bounds non-cooperative daemon workers, timeout-capable concurrent regex matching and a 10,000-character pattern cap prevent GIL-bound backtracking, and `**` matches zero or more complete path segments. |
-| File editing | `synced` | Exact replacements reject identical old/new text before I/O; oversized reads fail from metadata before allocation. |
-| File/config durability | `synced` | Oversized reads fail before allocation; config/admin and cron commits use mode-preserving atomic replacement; Git snapshots detect staged content even across same-size, same-mtime rewrites. |
+| File editing | `synced` | Oversized single lines return a bounded prefix and progress to the next line. Existing file and notebook write targets must be regular files. Newline characters survive writes on all platforms. |
+| File/config durability | `synced` | Oversized reads fail before allocation; config/admin and cron commits use mode-preserving atomic replacement, and CLI saves of `skills.json` additionally cap POSIX permissions at 0600; Git snapshots detect staged content even across same-size, same-mtime rewrites. |
 | Exec isolation | `synced` | Segment-wise allow rules, deny-first matching, assignment/home-path guards, workspace-relative working directories, bounded-at-read one-shot output, bounded execution, and POSIX/Windows process-tree ownership remain local invariants. |
 | External CLI isolation | `synced` | ClawHub `npx` subprocesses receive a fixed platform/network/npm allowlist instead of inheriting provider keys, tokens, arbitrary parent variables, or loader injection. |
 | Provider normalization | `synced` | Empty content, malformed surrogates, reasoning fields, versioned Anthropic adaptive effort, model-specific thinking, provider error detail, and process-global credential isolation are enforced before transport. |
-| Provider retry safety | `synced` | Server retry hints up to 60 seconds are honored; oversized/non-finite positive hints stop finite retries and are capped only for persistent recovery. |
+| Responses API | `synced` | Function strictness is explicit, terminal events finish SDK/SSE reads immediately, and content-filtered incompletes are distinguished from token truncation. |
+| Provider retry safety | `synced` | Compound duration hints are summed before the 60-second retry decision. Quota-exhaustion 429s end target retries. Server retry hints up to 60 seconds are honored; oversized/non-finite positive hints stop finite retries and are capped only for persistent recovery. |
 | Web fetching | `synced` | Every direct redirect hop is SSRF-validated and DNS-pinned; detectable credential-bearing URLs/chains stay local rather than reaching Jina, and failure logs retain only the origin. |
 | Image generation | `synced` | Gemini Flash uses live `imageConfig`; generated-image downloads are redirect-safe, DNS-pinned, byte-capped, and content-verified while persona `/scene` keeps local reference-image behavior. |
 | Length recovery | `synced` | Truncated provider segments are retried/merged and streamed as one visible response without losing already-produced text. |
 | Hook streaming ownership | `synced` | Composite hooks fan out safely; only the primary output owner suppresses runner-side delta accumulation. |
 | MCP schemas | `synced` | Local URI-decoded JSON Pointers are resolved/hoisted into `$defs`, including recursion and unresolved-ref fallback. |
-| MCP lifecycle | `synced` | Each connection generation has one owner task; terminated sessions reconnect without cross-task context-manager teardown. |
+| MCP lifecycle | `synced` | Each server's owner collects all tool pages under its connection deadline before registration. A failed page or repeated cursor skips that server. Each connection generation has one owner task; terminated sessions reconnect without cross-task context-manager teardown. |
 | Session persistence | `synced` | Atomic rewrites, malformed-row tolerance, bounded strong LRU caching, and checkpoint recovery protect saved conversations. |
 | Temporary WebUI chat | `synced` | Bounded process-local sessions skip JSONL, memory/skill writeback, and scheduling; **Save copy** is the explicit transition into persisted history. |
-| Memory/archive | `local_extension` | Markdown remains source of truth; JSON sidecars and optional SQLite FTS are rebuildable recall indexes, with literal substring fallback for CJK-family scripts that `unicode61` cannot segment reliably. |
+| Memory/archive | `local_extension` | Persona SQLite facts recall matches literal mixed-script terms within a fragment. Archive JSONL and SQLite accept inclusive UTC date bounds and reject invalid or reversed bounds. |
 | Dream maintenance | `local_extension` | Two-phase reflection updates local memory layers, advances only after completed phase 2, preserves all pending history, and emits real Git object IDs. |
 | Skill lifecycle | `local_extension` | Query-aware summaries, usage metadata, derive/supersede/lint commands, and operator review govern local skill growth. |
 | Bundled skill portability | `synced` | The weather workflow uses one scope-matched HTTPS request, PowerShell-safe `curl.exe`, and platform-neutral PNG output. |
 | Subagent modes | `local_extension` | Explore/implement/verify tool boundaries and durable completion announcements extend the local runtime. |
-| Cron persistence | `synced` | Add-time validation requires exactly one schedule form and a future one-shot time; syntax validation, cross-process transactions, expiring claims, merged history, worker-pool I/O, cancellation linearization, and safe store rebinding prevent common invalid/duplicate/lost-update paths. |
+| Cron persistence | `synced` | One-shots require an unambiguous instant. Restarts retain eligible pending interval deadlines and callback completion preserves an edited occurrence. Add-time validation requires exactly one schedule form and a future one-shot time; syntax validation, cross-process transactions, expiring claims, merged history, worker-pool I/O, cancellation linearization, and safe store rebinding prevent common invalid/duplicate/lost-update paths. |
 | Channel streaming | `synced` | Stateful delivery IDs, retry cursors, indentation/CRLF-safe generic message splitting, special-character-safe Telegram fences, and channel-specific overflow handling preserve exactly-once chunk progress within a delivery attempt. |
+| Email MIME | `synced` | Body selection skips attachment subtrees, unknown body charsets fall back to UTF-8, and colliding attachment names in one message receive distinct paths. |
 | Email polling | `synced` | Stable UID search and header-first self/auth/allowlist checks reject unwanted mail before body or attachment download, with 30-second socket I/O, structurally strict From parsing that still accepts valid international display names, serialized stop/restart, committed-batch draining, and bounded dedupe reset on UIDVALIDITY namespace changes. Authentication-Results is only a receiving-service policy hint: the nearest field is parsed outside quoted/comment text, quoted mailbox identities are supported, exact strict-IDNA From-domain matches are required, explicit DMARC failure is rejected, and Seen failures never discard accepted delivery. |
 | QQ inbound media | `synced` | Attachment URLs pass asynchronous SSRF validation before the HTTP session is opened, and redirects are refused so a public URL cannot hop to a private target. |
 | OpenAI-compatible API | `intentional_divergence` | JSON `stream` accepts only boolean or null; `true` remains explicitly unsupported while false/null use the fixed-session non-streaming response contract. |
@@ -162,6 +134,7 @@ The detailed historical matrix remains searchable in
 
 | Upstream | Revisit when | Candidate |
 | --- | --- | --- |
+| nanobot | Session compaction or recovery work | Recheck idleness under the session lock immediately before archiving. Preserve already-delivered text and suppress ambiguous replay across runner/provider/MCP recovery. |
 | nanobot | Channel identity or provider breadth is touched | DingTalk DM gating/sender labels; demand-driven provider/channel additions. |
 | nanobot | OpenRouter server tools or provider `extraBody` are exposed locally | Merge configured server tools without replacing Hahobot function tools. |
 | nanobot | Session retention is redesigned | Session-file retention/archiving and cross-session references adapted to Hahobot's incremental JSONL and session-authority model. |
@@ -169,7 +142,8 @@ The detailed historical matrix remains searchable in
 | nanobot | Remote authenticated MCP becomes an operator requirement | Browser OAuth with explicit callback binding, token storage/redaction, refresh, revocation, and admin-session security. |
 | nanobot | Private diagnostics or temporary-turn logging is redesigned | One task-local redaction policy spanning runner, MCP, hooks, and logs; do not copy only one sink. |
 | GenericAgent | Workflow or unattended background behavior becomes concrete | Reviewable planning/memory SOPs without copying desktop/conductor structure. |
-| claude-mem | Archive sidecar schema changes | `filesRead` / `filesModified` evidence with migration and query semantics. |
+| claude-mem | Archive sidecar schema changes | File evidence with migration/query semantics. Raw tool evidence search also needs an explicit capture, privacy and retention contract. |
+| nocturne_memory | Upstream maintenance or a new diagnostics requirement | Track the existing repository. Re-evaluate its successor separately if its data model becomes relevant locally. |
 | nocturne_memory | Memory diagnostics are expanded | Bloat reporting and stable per-entry IDs without replacing Markdown as source of truth. |
 | jiuwenswarm | Config concurrency/security work begins | Cross-process config transactions and secret redaction. |
 | jiuwenswarm | Local exec or orchestration requirements materially expand | `jiuwenbox` isolation or Team concepts, only with explicit authority boundaries. |

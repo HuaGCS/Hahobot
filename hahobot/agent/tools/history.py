@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from hahobot.agent.history_archive import HistoryArchiveStore, content_to_text
+from hahobot.agent.history_dates import InvalidHistoryDateError
 from hahobot.agent.tools.base import Tool
 
 
@@ -116,16 +117,19 @@ class HistorySearchTool(_HistoryTool):
             file = kwargs.get("path") or kwargs.get("filePath")
         if type is None:
             type = kwargs.get("observationType")
-        results = self._store().search(
-            query=query,
-            limit=limit,
-            session_key=session_key,
-            preferred_session_key=None if session_key else self._current_session_key(),
-            since=since,
-            until=until,
-            file=file,
-            observation_type=type,
-        )
+        try:
+            results = self._store().search(
+                query=query,
+                limit=limit,
+                session_key=session_key,
+                preferred_session_key=None if session_key else self._current_session_key(),
+                since=since,
+                until=until,
+                file=file,
+                observation_type=type,
+            )
+        except InvalidHistoryDateError as exc:
+            return f"Error: {exc}"
         if not results:
             return f'No archived history matches for "{query}".'
 

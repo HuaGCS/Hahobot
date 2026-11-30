@@ -6,9 +6,9 @@ clone or AtomGit web inspection rather than GitHub APIs.
 
 ## Current Boundary
 
-- Audited ref: `develop@1b2221adf` (2026-09-22)
-- Previous boundary: `896664ce0`
-- Range reviewed: 454 commits, 346 first-parent; history advanced linearly
+- Audited ref: `develop@3f1bd45a4` (2026-11-30, AtomGit)
+- Previous boundary: `1b2221adf`, verified as an ancestor
+- Range reviewed: 2,268 commits, including 1,756 on the first-parent path
 
 ## Adopted Or Mapped Ideas
 
@@ -27,6 +27,8 @@ clone or AtomGit web inspection rather than GitHub APIs.
 | Context-window accounting (`f2d661384`) | Provider-aware limits and local compaction already bound assembled turn context. | `synced` |
 | Orphaned process groups (`92ff09692`) | The analogous one-shot exec boundary now owns POSIX sessions/process groups and Windows Job Objects. | `synced` |
 | Past one-shot schedule rejection (`63b796bbe`) | Cron add rejects `at` values that are not in the future; this reinforces the same boundary ported from nanobot. | `synced` |
+| One-shot times across clock changes (`e9bfbb7e6`, `a64caf423`) | `CronTool` rejects skipped or ambiguous local times before adding a job. An ISO time with an explicit offset maps directly to the requested instant in the existing millisecond store. | `synced` |
+| Atomic credential-file updates (`80bae6b1b`, `b9a864237`) | The per-skill config CLI saves `skills.json` through a flushed sibling temporary file and atomic replace. The POSIX permission ceiling for these writes is 0600, including the temporary file. Existing owner read/write restrictions are preserved. | `synced` |
 
 ## Intentional Divergences
 
@@ -51,10 +53,19 @@ clone or AtomGit web inspection rather than GitHub APIs.
   runtime; they are not needed for the current single-instance workspace model.
 - Explicit one-gateway-per-workspace ownership if deployment expands beyond one process; existing
   cron claims prevent duplicate job execution but are not a general gateway ownership lease.
+- Verify out-of-turn delivery capabilities with a real Xiaoyi endpoint before promising scheduled
+  delivery there. Upstream scopes its 1,024-character cap (`519fe2d94`) to an HTTP push webhook.
+  Hahobot sends replies through the existing A2A WebSocket and keeps its request-scoped heartbeat.
 
-The 2026-09-22 range's event-loop, archive/config, Team, marketplace, UI, and tool-system changes
-were reviewed. They are already covered by current owners, architecture-specific, or remain
-ideas-only; no parallel service or frontend was introduced.
+The upstream cron file transaction (`e6e44b4ec`) and off-thread store reads (`a487b8877`) map
+to Hahobot's existing locked store and worker pool. The changes to enterprise Team, external
+harnesses, extension marketplaces, Office add-ins, sandbox provisioning and React views remain
+architecture-specific. Rejecting skill names that shadow built-ins (`4a985b1f3`) would conflict
+with Hahobot's documented workspace skill override.
+
+Local regressions exercise both sides of a repeated clock hour, a half-hour transition,
+set/unset persistence and failure before replace. See `tests/cron/test_cron_tool_list.py` and
+`tests/cli/test_config_commands.py`.
 
 See the [current root ledger](../../UPSTREAM_PARITY.md) and the
 [complete 2026 audit log](AUDIT_LOG_2026.md) for detailed dated analysis.

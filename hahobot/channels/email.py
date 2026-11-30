@@ -908,45 +908,46 @@ class EmailChannel(BaseChannel):
         except Exception:
             return value
 
-    @classmethod
-    def _extract_text_body(cls, msg: Any) -> str:
-        """Best-effort extraction of readable body text."""
-        if msg.is_multipart():
-            plain_parts: list[str] = []
-            html_parts: list[str] = []
-            for part in msg.walk():
-                if part.get_content_disposition() == "attachment":
-                    continue
-                content_type = part.get_content_type()
-                try:
-                    payload = part.get_content()
-                except Exception:
-                    payload_bytes = part.get_payload(decode=True) or b""
-                    charset = part.get_content_charset() or "utf-8"
-                    payload = payload_bytes.decode(charset, errors="replace")
-                if not isinstance(payload, str):
-                    continue
-                if content_type == "text/plain":
-                    plain_parts.append(payload)
-                elif content_type == "text/html":
-                    html_parts.append(payload)
-            if plain_parts:
-                return "\n\n".join(plain_parts).strip()
-            if html_parts:
-                return cls._html_to_text("\n\n".join(html_parts)).strip()
-            return ""
-
+    @staticmethod
+    def _decoded_body_part(msg: Any) -> str:
         try:
             payload = msg.get_content()
         except Exception:
             payload_bytes = msg.get_payload(decode=True) or b""
             charset = msg.get_content_charset() or "utf-8"
-            payload = payload_bytes.decode(charset, errors="replace")
-        if not isinstance(payload, str):
+            try:
+                payload = payload_bytes.decode(charset, errors="replace")
+            except LookupError:
+                payload = payload_bytes.decode("utf-8", errors="replace")
+        return payload if isinstance(payload, str) else ""
+
+    @classmethod
+    def _extract_text_body(cls, msg: Any) -> str:
+        """Prefer plain text, skipping branches explicitly marked as attachments."""
+        if msg.get_content_disposition() == "attachment":
             return ""
-        if msg.get_content_type() == "text/html":
-            return cls._html_to_text(payload).strip()
-        return payload.strip()
+        if not msg.is_multipart():
+            payload = cls._decoded_body_part(msg)
+            if msg.get_content_type() == "text/html":
+                return cls._html_to_text(payload).strip()
+            return payload.strip()
+
+        plain_parts: list[str] = []
+        html_parts: list[str] = []
+        parts = list(reversed(msg.get_payload()))
+        while parts:
+            part = parts.pop()
+            if part.get_content_disposition() == "attachment":
+                continue
+            if part.is_multipart():
+                parts.extend(reversed(part.get_payload()))
+            elif part.get_content_type() == "text/plain":
+                plain_parts.append(cls._decoded_body_part(part))
+            elif part.get_content_type() == "text/html":
+                html_parts.append(cls._decoded_body_part(part))
+        if plain_parts:
+            return "\n\n".join(plain_parts).strip()
+        return cls._html_to_text("\n\n".join(html_parts)).strip()
 
     @staticmethod
     def _split_authentication_results(header: str) -> list[str] | None:
@@ -1255,6 +1256,7 @@ class EmailChannel(BaseChannel):
             return []
 
         saved: list[Path] = []
+        saved_names: set[str] = set()
         media_dir = get_media_dir("email")
 
         for part in msg.walk():
@@ -1283,11 +1285,17 @@ class EmailChannel(BaseChannel):
 
             raw_name = part.get_filename() or "attachment"
             sanitized = safe_filename(raw_name) or "attachment"
-            dest = media_dir / f"{uid}_{sanitized}"
+            base = media_dir / f"{uid}_{sanitized}"
+            dest = base
+            index = 1
+            while dest.name.casefold() in saved_names:
+                dest = base.with_name(f"{base.stem}_{index}{base.suffix}")
+                index += 1
 
             try:
                 dest.write_bytes(payload)
                 saved.append(dest)
+                saved_names.add(dest.name.casefold())
                 logger.info("Email attachment saved: {}", dest)
             except Exception as exc:
                 logger.warning("Failed to save email attachment {}: {}", dest, exc)

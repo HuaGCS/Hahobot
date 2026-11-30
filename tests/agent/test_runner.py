@@ -1056,6 +1056,91 @@ async def test_streamed_flag_not_set_on_llm_error(tmp_path):
     assert not result.metadata.get("_streamed")
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_filtered_turn_stops_without_dispatch_and_delivers_once(tmp_path, streaming):
+    from hahobot.agent.i18n import text
+    from hahobot.agent.loop import AgentLoop
+    from hahobot.bus.events import InboundMessage
+    from hahobot.bus.queue import MessageBus
+
+    provider = MagicMock()
+    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model")
+    session = loop.sessions.get_or_create("feishu:c1")
+    loop._set_session_language(session, "zh")
+    response = LLMResponse(
+        content=None,
+        finish_reason="content_filter",
+        tool_calls=[ToolCallRequest(id="filtered", name="list_dir", arguments={"path": "."})],
+    )
+    provider.chat_with_retry = AsyncMock(return_value=response)
+    provider.chat_stream_with_retry = AsyncMock(return_value=response)
+    loop.tools.execute = AsyncMock()
+    send_delta = AsyncMock()
+    finish = AsyncMock()
+    result = await loop._process_message(
+        InboundMessage(channel="feishu", sender_id="u1", chat_id="c1", content="hi"),
+        on_stream=send_delta if streaming else None,
+        on_stream_end=finish if streaming else None,
+    )
+
+    expected = text("zh", "response_content_filtered")
+    assert result.content == expected
+    assert provider.chat_with_retry.await_count == int(not streaming)
+    assert provider.chat_stream_with_retry.await_count == int(streaming)
+    loop.tools.execute.assert_not_awaited()
+    assert all(not message.get("tool_calls") for message in session.messages)
+    if streaming:
+        send_delta.assert_awaited_once_with(expected)
+        finish.assert_awaited_once()
+        assert result.metadata["_streamed"]
+    else:
+        assert not result.metadata.get("_streamed")
+
+
+@pytest.mark.parametrize("last", ["", "provider text"])
+async def test_filtered_length_continuation_keeps_delivered_prefix(tmp_path, last):
+    from hahobot.agent.i18n import text
+
+    loop = _make_loop(tmp_path)
+    provider = loop.provider
+    provider.chat_stream_with_retry = AsyncMock(
+        side_effect=[
+            LLMResponse(content="first", finish_reason="length"),
+            LLMResponse(content=last, finish_reason="content_filter"),
+        ]
+    )
+    provider.chat_with_retry = AsyncMock()
+    stream = AsyncMock()
+    finish = AsyncMock()
+    final, _, _, stop_reason = await loop._run_agent_loop(
+        [], on_stream=stream, on_stream_end=finish
+    )
+    assert stop_reason == "content_filter"
+    expected = "first" + (last or "\n\n" + text("en", "response_content_filtered"))
+    assert final == expected
+    assert "".join(call.args[0] for call in stream.await_args_list) == expected
+    assert [call.kwargs["resuming"] for call in finish.await_args_list] == [True, False]
+    assert provider.chat_stream_with_retry.await_count == 2
+    provider.chat_with_retry.assert_not_awaited()
+
+
+async def test_filtered_finalization_retry_delivers_the_final_notice(tmp_path):
+    from hahobot.agent.i18n import text
+
+    loop = _make_loop(tmp_path)
+    loop.provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content=None))
+    loop.provider.chat_with_retry = AsyncMock(
+        return_value=LLMResponse(content=None, finish_reason="content_filter")
+    )
+    stream = AsyncMock()
+    final, _, _, stop_reason = await loop._run_agent_loop([], on_stream=stream)
+    assert stop_reason == "content_filter"
+    assert final == text("en", "response_content_filtered")
+    stream.assert_awaited_once_with(final)
+    assert loop.provider.chat_stream_with_retry.await_count == 2
+    loop.provider.chat_with_retry.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 async def test_runner_tool_error_sets_final_content():
     from hahobot.agent.runner import AgentRunner, AgentRunSpec

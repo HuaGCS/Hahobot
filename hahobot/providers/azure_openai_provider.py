@@ -177,9 +177,14 @@ class AzureOpenAIProvider(LLMProvider):
 
         try:
             stream = await self._client.responses.create(**body)
-            content, tool_calls, finish_reason, usage, reasoning_content = await consume_sdk_stream(
-                stream, on_content_delta
-            )
+            async with stream:
+                (
+                    content,
+                    tool_calls,
+                    finish_reason,
+                    usage,
+                    reasoning_content,
+                ) = await consume_sdk_stream(stream, on_content_delta)
             return LLMResponse(
                 content=content or None,
                 tool_calls=tool_calls,

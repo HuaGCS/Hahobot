@@ -1,5 +1,6 @@
 {
     "texts": {
+        "response_content_filtered": "The model provider stopped this response due to content filtering.",
         "current_marker": "current",
         "new_session_started": "New session started.",
         "memory_archival_failed_session": "Memory archival failed, session not cleared. Please try again.",

@@ -6,10 +6,12 @@ memory, hooks, subagents, Dream, heartbeat, and admin surfaces.
 
 ## Current Boundary
 
-- Audited ref: `main@9d1add778` (2026-09-19; audited on 2026-09-22)
-- Previous recorded boundary: `71cf559fa`
-- Range reviewed: 9 linear commits; history advanced linearly.
+- Audited ref: `main@509f518ad` (2026-11-29; audited on 2026-11-30)
+- Previous recorded boundary: `9d1add778`, verified as an ancestor
+- Range reviewed: 94 commits, including 91 on the first-parent path.
 - Remote rule: keep `remote.genericagent-upstream.tagOpt = --no-tags`
+- The current checkout can reproduce this range with `git log 9d1add778..genericagent-upstream/main`.
+  Its older local `upstream-scan/genericagent-main` ref at `63c7c83c5` retains the April lineage.
 
 ## Current Mapping
 
@@ -24,10 +26,19 @@ memory, hooks, subagents, Dream, heartbeat, and admin surfaces.
 | Provider retry-delay safety | Shared `LLMProvider._run_with_retry` finite/persistent policy | `synced` |
 | Minimal autonomous loop | Richer Hahobot runtime surfaces remain first-class | `intentional_divergence` |
 
-The latest nine-commit range is confined to desktop/P2P behavior and urllib3 socket-cancellation
-internals. Those owners do not map cleanly to Hahobot's aiohttp gateway, channel adapters, provider
-pool, or explicit task cancellation, so no direct local port was needed. The previously adopted
-`7ffc95823` retry-delay boundary remains in the shared provider retry owner.
+The bundled `memory` skill adapts the admission guidance from `84bd38964` and `847981df8`.
+Explicit requests to remember information retain precedence. For discretionary writes, keep facts
+with a concrete future use, update an existing entry when it changes, and keep a source pointer for
+a volatile value when useful. One-off outcomes remain in history. Hahobot retains its existing
+archive and Dream retention policies.
+
+Gemini tool-call thought signatures (`509f518ad`) already round-trip through Hahobot's provider
+metadata and agent history. See `tests/agent/test_gemini_thought_signature.py`.
+GenericAgent's text-tail retry (`5d17ade1b`) belongs to its text tool protocol. Hahobot consumes
+structured tool-call fields and accepts a normal text reply that happens to end in an XML tag.
+Desktop/Harness packaging, multi-hub P2P routing, OCR and Conductor pagination remain outside the
+local gateway. Hahobot's per-connection WebUI queues isolate slow clients, so the upstream
+Streamlit unbounded-queue change (`a275570fc`) is an intentional divergence.
 
 ## Intentional Divergences
 

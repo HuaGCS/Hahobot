@@ -16,13 +16,38 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import regex
+
 _HEADER_RE = re.compile(r"^<!--\s*(?P<body>.*?)\s*-->\s*$")
 _TOKEN_RE = re.compile(r"(?P<key>ts|tag|src):(?P<value>\S+)")
 _LEGACY_TAG = "legacy"
 _UNKNOWN_SRC = "unknown"
-_UNSEGMENTED_SCRIPT_RE = re.compile(
-    r"[\u3040-\u30FF\u3100-\u318F\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]"
+_UNSEGMENTED_SCRIPTS = (
+    r"\p{Han}\p{Hiragana}\p{Katakana}\p{Bopomofo}\p{Hangul}"
+    r"\p{Thai}\p{Lao}\p{Myanmar}\p{Khmer}\u3040-\u30ff\uff66-\uff9f"
 )
+_UNSEGMENTED_SCRIPT_RE = regex.compile(f"[{_UNSEGMENTED_SCRIPTS}]")
+_SCRIPT_RUN_RE = regex.compile(f"[{_UNSEGMENTED_SCRIPTS}]+|[^{_UNSEGMENTED_SCRIPTS}]+")
+_WORD_RE = regex.compile(r"[\p{L}\p{M}\p{N}]+")
+_MAX_SUBSTRING_TERMS = 500
+
+
+def _substring_terms(query: str) -> list[str]:
+    terms: dict[str, None] = {}
+    for match in re.finditer(r"\S+", query):
+        word = match[0]
+        # Split SQLite队列, but keep filenames and punctuation-bearing terms literal.
+        runs = (
+            (part[0] for part in _SCRIPT_RUN_RE.finditer(word))
+            if _WORD_RE.fullmatch(word)
+            else (word,)
+        )
+        for term in runs:
+            terms[term] = None
+            if len(terms) > _MAX_SUBSTRING_TERMS:
+                # Keep all input constraints without exceeding SQLite's expression budget.
+                return [query.strip()]
+    return list(terms)
 
 
 @contextmanager
@@ -186,9 +211,9 @@ class MemoryFactsSQLiteIndex:
         tag: str | None,
     ) -> list[dict[str, Any]]:
         """Search scripts that SQLite FTS5 ``unicode61`` cannot segment."""
-        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        where = [r"fragment LIKE ? ESCAPE '\'"]
-        params: list[Any] = [f"%{escaped}%"]
+        terms = _substring_terms(query)
+        where = ["instr(lower(fragment), lower(?)) > 0"] * len(terms)
+        params: list[Any] = list(terms)
         if tag:
             where.append("tag = ?")
             params.append(tag)

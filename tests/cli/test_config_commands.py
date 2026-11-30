@@ -1,8 +1,11 @@
 """Tests for ``hahobot config set/get/unset`` (per-skill config in skills.json)."""
 
 import json
+import os
+import stat
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from hahobot.cli.commands import app
@@ -63,6 +66,56 @@ def test_config_set_updates_without_clobbering_siblings(tmp_path: Path) -> None:
     data = json.loads(skills_file.read_text(encoding="utf-8"))
     # sibling "enabled" is preserved, value is updated
     assert data["entries"]["today-task"] == {"enabled": True, "config": {"authCode": "new"}}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="checks POSIX mode bits")
+@pytest.mark.parametrize(
+    ("existing_mode", "expected"), [(None, 0o600), (0o644, 0o600), (0o400, 0o400)]
+)
+def test_skill_config_limits_permissions_at_creation_and_after_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_mode: int | None, expected: int
+) -> None:
+    config_path, workspace = _write_config(tmp_path)
+    skills_file = workspace / "skills.json"
+    if existing_mode is not None:
+        skills_file.write_text("{}", encoding="utf-8")
+        skills_file.chmod(existing_mode)
+
+    original_open = os.open
+    observed_modes = []
+
+    def observe_open(path, flags, mode=0o777, *, dir_fd=None):
+        fd = original_open(path, flags, mode, dir_fd=dir_fd)
+        if Path(path).name.startswith(".skills.json."):
+            observed_modes.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        return fd
+
+    monkeypatch.setattr(os, "open", observe_open)
+    result = _run(config_path, "set", "skills.entries.example.config.key", "value")
+    assert result.exit_code == 0, result.output
+    assert observed_modes == [expected]
+    assert stat.S_IMODE(skills_file.stat().st_mode) == expected
+
+
+def test_skill_config_preserves_file_on_failed_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, workspace = _write_config(tmp_path)
+    skills_file = workspace / "skills.json"
+    original = '{"entries":{"example":{"enabled":true}}}\n'
+    skills_file.write_text(original, encoding="utf-8")
+    original_replace = Path.replace
+
+    def fail_replace(source: Path, target: Path) -> Path:
+        if target == skills_file:
+            raise OSError("simulated replace failure")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    result = _run(config_path, "unset", "skills.entries.example.enabled")
+    assert isinstance(result.exception, OSError)
+    assert skills_file.read_text(encoding="utf-8") == original
+    assert not list(workspace.glob(".skills.json.*.tmp"))
 
 
 def test_config_set_value_defaults_to_string(tmp_path: Path) -> None:

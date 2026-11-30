@@ -278,14 +278,22 @@ def _write_text_atomic(
     content: str,
     *,
     replace_file: Callable[[Path, Path], None] | None = None,
+    mode_mask: int = 0o7777,
 ) -> None:
-    """Durably replace a text file without changing its existing POSIX mode."""
+    """Durably replace a text file, preserving existing permissions within mode_mask."""
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     existing_mode: int | None = None
     with suppress(OSError):
-        existing_mode = stat.S_IMODE(path.stat().st_mode)
+        existing_mode = stat.S_IMODE(path.stat().st_mode) & mode_mask
+
+    def open_temp(name: str, flags: int) -> int:
+        # Set permissions at creation, before the file can be opened by another reader.
+        mode = existing_mode if existing_mode is not None else 0o666 & mode_mask
+        return os.open(name, flags, mode)
+
+    handle = open(tmp, "x", encoding="utf-8", opener=open_temp)
     try:
-        with open(tmp, "w", encoding="utf-8") as handle:
+        with handle:
             if existing_mode is not None:
                 os.chmod(tmp, existing_mode)
             handle.write(content)

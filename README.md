@@ -164,7 +164,12 @@ timeouts, allowing healthy long reasoning to finish while still bounding trickle
 Provider-supplied retry delays are also bounded: hints through 60 seconds are honored, but standard
 finite retry returns the current transient error immediately for a larger or infinite hint so a
 provider pool can fail over instead of hanging. Explicit persistent retry keeps recovering with each
-wait capped at 60 seconds.
+wait capped at 60 seconds. Compound waits such as `1m30s` count as 90 seconds. A 429
+reporting insufficient credits ends rate-limit retries for that target.
+Responses API function arguments retain their optional fields unless the tool opts into strict
+mode. Streaming finishes at the completed or incomplete event, even if the connection stays open.
+When the provider filters a response, the turn ends with any text already delivered. An empty
+filtered segment gets an explanation in the session language.
 Provider keys loaded from config are passed directly to their SDK client and are never copied into
 process-global environment variables, so one configured provider cannot overwrite another or leak
 its credential into hooks and child processes through environment inheritance. Environment keys
@@ -238,7 +243,8 @@ Only `skills.*` paths are accepted. Values are stored as strings unless `--json`
 passed (so numeric-looking codes keep their type). A skill's secrets stay in this
 workspace file — they are never injected into the shell environment or into other
 skills' context; a skill reads its own `entries.<name>.config` at runtime via
-`read_file`. Do not commit `skills.json` if it holds secrets and the workspace is a git repo.
+`read_file`. CLI saves replace the file atomically. On POSIX, only the owner's read/write
+permissions are retained. Do not commit `skills.json` if it holds secrets and the workspace is a git repo.
 
 `openclaw` is a CLI alias for `hahobot` (identical subcommands), so the OpenClaw-style
 `openclaw config set skills.entries.today-task.config.authCode <value>` works verbatim.
@@ -486,9 +492,13 @@ It separates:
 
 `memory.user.backend` defaults to `sqlite`. Each persona's `memory/MEMORY.md` stays
 the source of truth; a derived `memory/facts.sqlite` (FTS5) is rebuilt automatically
-when the markdown file's mtime changes. Per turn, the inbound user text is used as a
-BM25 query and the top-K matching fragments are injected as the long-term memory
-block. If the query is empty the most recent fragments are returned instead.
+when the markdown file's mtime changes. Most queries use BM25. Queries containing CJK or
+Thai, Lao, Myanmar or Khmer text use literal matching. For example, `SQLite队列` finds
+fragments containing both `SQLite` and `队列` in either order. Punctuation stays literal. Above
+500 distinct terms, the whole query is matched as one substring. Literal searches return the most
+recent matches up to the configured limit. An empty query returns recent fragments. The bundled memory skill keeps reusable facts and source locations
+in long-term memory and leaves one-off results in history. Explicit requests to remember a
+fact still take precedence.
 
 Tunable under `memory.user.sqlite`:
 
@@ -680,8 +690,8 @@ structured chunks. Those archives can later be searched and expanded through too
 Set `memory.archive.indexBackend: "sqlite"` to enable an optional persona-local SQLite FTS index
 for faster archive lookup. The JSONL index and chunk files remain the source of truth;
 `hahobot memory index rebuild` can recreate `memory/archive/index.sqlite` at any time.
-Queries containing Han, Japanese, Hangul, or Bopomofo automatically use escaped literal substring
-matching, avoiding tokenization misses in SQLite FTS while preserving the same result limits.
+For `history_search`, `since` and `until` are inclusive UTC bounds on each entry's `timeEnd`. A date-only `until`
+includes the whole day. Invalid dates and reversed ranges return an error in either backend.
 
 This gives hahobot a lossless recall path without keeping every old turn in the active prompt.
 Subagent completion follow-ups are also persisted into session history before the next model call,
@@ -781,9 +791,14 @@ Recent upstream nanobot syncs already included here:
   process-deduplicated,
   and a mailbox `UIDVALIDITY` namespace change clears old UIDs so reuse cannot hide a new message.
   Stop/restart serializes an in-flight poll and shields the complete bus delivery of any batch whose
-  UID was already committed, including cancellation during publication.
+  UID was already committed, including cancellation during publication. Body extraction skips
+  MIME attachment subtrees and falls back to UTF-8 for unknown charsets. Attachments with
+  colliding filenames in one message receive separate names.
 - `read_file` can extract text from Office Open XML documents (`.docx`, `.xlsx`, `.pptx`) without
   adding a second document service, and rejects files over 100 MiB from metadata before loading.
+  An oversized text line shows a truncated prefix and pagination advances to the next line.
+  File writes preserve the supplied line endings. File and notebook edits require regular files
+  when a target already exists. Recursive listings apply ignore names below the requested folder.
 - Channel audio transcription can pass an optional `channels.transcriptionLanguage` ISO-639 hint to
   the configured Groq/OpenAI transcription backend, and transient Whisper upload failures now retry
   before the channel falls back to an empty transcription.
@@ -889,7 +904,10 @@ Notable gateway features:
   progress wins over cancellation; workspace rebinding drains old automated ticks before publishing
   the new store (delivery remains at-least-once across ambiguous crash/network boundaries)
 - cron creation requires exactly one schedule form; intervals must be positive, cron expressions
-  nonblank, and one-shot timestamps in the future
+  nonblank, and one-shot timestamps in the future. For a local `at` time skipped by a clock change,
+  choose an existing time. For a repeated hour, specify a numeric UTC offset.
+- a gateway restart preserves a pending interval run within the next interval. Rescheduling a
+  one-shot job during its callback preserves the new occurrence when the old callback finishes
 - that periodic wake interval is configurable through `gateway.cron.maxSleepMs`
 
 Admin and status routes are disabled by default and should be explicitly configured.
@@ -1177,7 +1195,8 @@ Legacy upstream runtime behaviors also kept in sync here include:
 - cross-channel unified-session routing is available through `agents.defaults.unifiedSession`
 - idle auto compact is available through `agents.defaults.idleCompactAfterMinutes`
 - `agents.defaults.disabledSkills` filters both main-agent and subagent skill summaries
-- MCP per-server tool filtering is available through `tools.mcpServers.<name>.enabledTools`
+- MCP loads all tool-list pages before applying `tools.mcpServers.<name>.enabledTools`. If a page
+  fails or repeats a cursor, the affected server contributes no tools and other servers stay usable
 - MCP transports use same-task owner lifecycles for safe shutdown and reconnect
 - streaming LLM calls use a wider finite wall-clock timeout than ordinary calls
 - the shell tool supports `tools.exec.allowedEnvKeys` for explicit env passthrough

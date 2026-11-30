@@ -11,6 +11,7 @@ from typing import Any
 from loguru import logger
 
 from hahobot.agent.hook import AgentHook, AgentHookContext
+from hahobot.agent.i18n import text
 from hahobot.agent.tools.registry import ToolRegistry
 from hahobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from hahobot.utils.helpers import (
@@ -88,6 +89,7 @@ class AgentRunSpec:
     progress_callback: Any | None = None
     checkpoint_callback: Any | None = None
     llm_timeout_s: float | None = None
+    language: str | None = None
 
 
 @dataclass(slots=True)
@@ -171,7 +173,7 @@ class AgentRunner:
             context.tool_calls = list(response.tool_calls)
             self._accumulate_usage(usage, raw_usage)
 
-            if response.has_tool_calls:
+            if response.has_tool_calls and response.finish_reason != "content_filter":
                 if hook.wants_streaming():
                     await hook.on_stream_end(context, resuming=True)
 
@@ -251,7 +253,11 @@ class AgentRunner:
             normalized = hook.normalize_content(context, response.content)
             clean = hook.finalize_content(context, normalized)
             stream_closed = False
-            if response.finish_reason not in {"error", "length"} and is_blank_text(clean):
+            if response.finish_reason not in {
+                "error",
+                "length",
+                "content_filter",
+            } and is_blank_text(clean):
                 empty_content_retries += 1
                 if empty_content_retries < _MAX_EMPTY_RETRIES:
                     logger.warning(
@@ -292,6 +298,17 @@ class AgentRunner:
                 original_content = response.content
                 normalized = hook.normalize_content(context, response.content)
                 clean = hook.finalize_content(context, normalized)
+
+            if response.finish_reason == "content_filter":
+                context.tool_calls = []
+                stop_reason = "content_filter"
+                error = text(spec.language, "response_content_filtered")
+                # A tool-free finalization retry can report the filter after
+                # the previous empty stream was closed. Deliver its final text.
+                stream_closed = False
+                if is_blank_text(clean):
+                    clean = ("\n\n" if any(length_recovery_parts) else "") + error
+                    normalized = original_content = clean
 
             if not is_blank_text(clean):
                 empty_content_retries = 0
@@ -386,6 +403,7 @@ class AgentRunner:
                 final_content = clean
             context.final_content = final_content
             context.stop_reason = stop_reason
+            context.error = error
             await hook.after_iteration(context)
             break
         else:

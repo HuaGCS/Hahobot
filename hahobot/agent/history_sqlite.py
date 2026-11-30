@@ -9,6 +9,8 @@ from typing import Any
 
 from loguru import logger
 
+from hahobot.agent.history_dates import entry_datetime, parse_search_bounds
+
 
 def _connect(db_path: Path) -> sqlite3.Connection:
     """Open a SQLite connection with concurrency-friendly pragmas.
@@ -61,6 +63,10 @@ class HistoryArchiveSQLiteIndex:
         if not self.db_path.exists():
             raise FileNotFoundError(self.db_path)
 
+        since_dt, until_dt = parse_search_bounds(since, until)
+        filtered_by_date = since_dt is not None or until_dt is not None
+        # Historical caches contain timestamps with mixed offsets and precisions.
+        time_column = "archive_utc(o.time_end)" if filtered_by_date else "o.time_end"
         where: list[str] = []
         params: list[Any] = []
         if query.strip():
@@ -69,12 +75,12 @@ class HistoryArchiveSQLiteIndex:
         if session_key:
             where.append("o.session_key = ?")
             params.append(session_key)
-        if since:
-            where.append("o.time_end >= ?")
-            params.append(since)
-        if until:
-            where.append("o.time_end <= ?")
-            params.append(until)
+        if since_dt is not None:
+            where.append(f"{time_column} >= ?")
+            params.append(since_dt.isoformat(timespec="microseconds"))
+        if until_dt is not None:
+            where.append(f"{time_column} <= ?")
+            params.append(until_dt.isoformat(timespec="microseconds"))
         if file:
             where.append("o.files_lc LIKE ?")
             params.append(f"%{file.lower()}%")
@@ -95,11 +101,18 @@ class HistoryArchiveSQLiteIndex:
             FROM observations_fts
             JOIN observations o ON observations_fts.rowid = o.rowid
             WHERE {where_sql}
-            ORDER BY ({preference_sql}) + {rank_sql} DESC, o.time_end DESC
+            ORDER BY ({preference_sql}) + {rank_sql} DESC, {time_column} DESC
             LIMIT ?
         """
         params.append(max(1, min(limit, 20)))
         with _connect(self.db_path) as conn:
+            if filtered_by_date:
+                conn.create_function(
+                    "archive_utc",
+                    1,
+                    lambda raw: entry_datetime(raw).isoformat(timespec="microseconds"),
+                    deterministic=True,
+                )
             conn.row_factory = sqlite3.Row
             rows = conn.execute(sql, params).fetchall()
         return [json.loads(row["payload"]) for row in rows]

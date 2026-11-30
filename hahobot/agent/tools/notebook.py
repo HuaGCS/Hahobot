@@ -104,7 +104,7 @@ class NotebookEditTool(_FsTool):
             if cell_type not in self._VALID_CELL_TYPES:
                 return f"Error: Invalid cell_type '{cell_type}'. Use one of: code, markdown."
 
-            notebook_path = self._resolve(path)
+            notebook_path = self._resolve_write_target(path)
             if not notebook_path.exists():
                 if edit_mode != "insert":
                     return f"Error: File not found: {path}"

@@ -240,6 +240,14 @@ def _compute_next_run(schedule: CronSchedule, now_ms: int) -> int | None:
     return None
 
 
+def _resume_next_run(schedule: CronSchedule, persisted: int | None, now: int) -> int | None:
+    """Preserve a pending interval deadline within the current interval on restart."""
+    if schedule.kind == "every" and schedule.every_ms and persisted is not None:
+        if now < persisted <= now + schedule.every_ms:
+            return persisted
+    return _compute_next_run(schedule, now)
+
+
 def _validate_schedule_for_add(schedule: CronSchedule) -> None:
     """Validate schedule fields that would otherwise create non-runnable jobs."""
     if schedule.tz and schedule.kind != "cron":
@@ -380,6 +388,7 @@ class CronService:
                         "lastError": j.state.last_error,
                         "runningToken": j.state.running_token,
                         "runningAtMs": j.state.running_at_ms,
+                        "scheduleRevision": j.state.schedule_revision,
                         "runHistory": [
                             {
                                 "runAtMs": r.run_at_ms,
@@ -634,7 +643,9 @@ class CronService:
                     job.state.running_at_ms = None
                     if job.state.next_run_at_ms is not None:
                         continue
-                job.state.next_run_at_ms = _compute_next_run(job.schedule, now)
+                job.state.next_run_at_ms = _resume_next_run(
+                    job.schedule, job.state.next_run_at_ms, now
+                )
 
     def _get_next_wake_ms(self) -> int | None:
         """Get the earliest next run time across all jobs."""
@@ -761,14 +772,14 @@ class CronService:
                 raise
 
             for job in list(pending_claims):
-                delete_after_run = await self._execute_job(job)
+                await self._execute_job(job)
                 # Once the callback returned, do not release this claim on a
                 # commit failure: an immediate retry could duplicate a side effect.
                 pending_claims.remove(job)
                 commit_task = asyncio.create_task(
                     self.run_store_io(
                         self._persist_execution_outcomes,
-                        [(job, delete_after_run)],
+                        [job],
                     )
                 )
                 try:
@@ -798,8 +809,8 @@ class CronService:
                 self._arm_timer(delay_override_ms=retry_delay_ms)
             _STORE_PATH_OVERRIDE.reset(store_token)
 
-    async def _execute_job(self, job: CronJob) -> bool:
-        """Execute one detached job and return whether it should be deleted."""
+    async def _execute_job(self, job: CronJob) -> None:
+        """Execute the claimed occurrence; scheduling is reconciled under the store lock."""
         start_ms = _now_ms()
         logger.info("Cron: executing job '{}' ({})", job.name, job.id)
 
@@ -830,30 +841,11 @@ class CronService:
         )
         job.state.run_history = job.state.run_history[-self._MAX_RUN_HISTORY :]
 
-        # Handle one-shot jobs
-        if job.schedule.kind == "at":
-            if job.delete_after_run:
-                return True
-            job.enabled = False
-            job.state.next_run_at_ms = None
-        else:
-            # Compute next run.  For "every" schedules, base the next run on
-            # last_run_at_ms to prevent cumulative drift from execution time.
-            base_ms = _now_ms()
-            if job.schedule.kind == "every" and job.state.last_run_at_ms:
-                candidate = job.state.last_run_at_ms + (job.schedule.every_ms or 0)
-                # Don't schedule in the past — clamp to now.
-                base_ms = max(candidate, base_ms)
-                job.state.next_run_at_ms = base_ms
-            else:
-                job.state.next_run_at_ms = _compute_next_run(job.schedule, base_ms)
-        return False
-
-    def _persist_execution_outcomes(self, outcomes: list[tuple[CronJob, bool]]) -> None:
+    def _persist_execution_outcomes(self, outcomes: list[CronJob]) -> None:
         """Merge detached execution state into the latest cross-process store."""
 
         def merge(store: CronStore) -> None:
-            for executed, delete_after_run in outcomes:
+            for executed in outcomes:
                 current = next((job for job in store.jobs if job.id == executed.id), None)
                 if current is None:
                     # Respect an operator deletion that happened while the job ran.
@@ -865,10 +857,6 @@ class CronService:
                     # A stale execution must not clear or overwrite a newer claim.
                     logger.warning("Cron: ignored stale execution outcome for job {}", executed.id)
                     continue
-                if delete_after_run:
-                    store.jobs = [job for job in store.jobs if job.id != executed.id]
-                    continue
-
                 current.state.last_run_at_ms = executed.state.last_run_at_ms
                 current.state.last_status = executed.state.last_status
                 current.state.last_error = executed.state.last_error
@@ -877,9 +865,30 @@ class CronService:
                     current.state.run_history = current.state.run_history[-self._MAX_RUN_HISTORY :]
                 current.state.running_token = None
                 current.state.running_at_ms = None
-                current.updated_at_ms = executed.updated_at_ms
+                current.updated_at_ms = max(current.updated_at_ms, executed.updated_at_ms)
 
+                if (
+                    current.state.schedule_revision != executed.state.schedule_revision
+                    or current.enabled != executed.enabled
+                    or current.state.next_run_at_ms != executed.state.next_run_at_ms
+                ):
+                    # Keep a deadline published by an operator during this callback.
+                    continue
+                if current.schedule != executed.schedule:
+                    # A direct store edit can change just the schedule, leaving the old deadline.
+                    if current.enabled:
+                        schedule = current.schedule
+                        # The replacement one-shot may already be due.
+                        current.state.next_run_at_ms = (
+                            schedule.at_ms
+                            if schedule.kind == "at"
+                            else _compute_next_run(schedule, _now_ms())
+                        )
+                    continue
                 if current.schedule.kind == "at":
+                    if current.delete_after_run:
+                        store.jobs.remove(current)
+                        continue
                     current.enabled = False
                     current.state.next_run_at_ms = None
                 elif current.enabled:
@@ -956,12 +965,28 @@ class CronService:
     def register_system_job(self, job: CronJob) -> CronJob:
         """Register an internal system job (idempotent on restart)."""
         now = _now_ms()
-        job.state = CronJobState(next_run_at_ms=_compute_next_run(job.schedule, now))
-        job.created_at_ms = now
-        job.updated_at_ms = now
 
         def register(store: CronStore) -> None:
-            store.jobs = [existing for existing in store.jobs if existing.id != job.id]
+            existing = next((item for item in store.jobs if item.id == job.id), None)
+            same_schedule = (
+                existing is not None and existing.enabled and existing.schedule == job.schedule
+            )
+            job.state = existing.state if existing else CronJobState()
+            if (
+                existing
+                and job.state.running_token
+                and (existing.schedule != job.schedule or existing.enabled != job.enabled)
+            ):
+                job.state.schedule_revision += 1
+            if not job.enabled:
+                job.state.next_run_at_ms = None
+            elif not (same_schedule and job.state.running_token):
+                persisted = job.state.next_run_at_ms if same_schedule else None
+                job.state.next_run_at_ms = _resume_next_run(job.schedule, persisted, now)
+            job.created_at_ms = existing.created_at_ms if existing else now
+            job.updated_at_ms = now
+            if existing:
+                store.jobs.remove(existing)
             store.jobs.append(job)
 
         self._mutate_store(register)
@@ -995,6 +1020,8 @@ class CronService:
         def update(store: CronStore) -> CronJob | None:
             for job in store.jobs:
                 if job.id == job_id:
+                    if job.state.running_token and job.enabled != enabled:
+                        job.state.schedule_revision += 1
                     job.enabled = enabled
                     job.updated_at_ms = _now_ms()
                     if enabled:
@@ -1032,12 +1059,12 @@ class CronService:
             if detached is None:
                 return False
 
-            delete_after_run = await self._execute_job(detached)
+            await self._execute_job(detached)
             execution_completed = True
             commit_task = asyncio.create_task(
                 self.run_store_io(
                     self._persist_execution_outcomes,
-                    [(detached, delete_after_run)],
+                    [detached],
                 )
             )
             try:

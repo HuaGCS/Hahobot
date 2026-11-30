@@ -20,14 +20,23 @@ FINISH_REASON_MAP = {
 }
 
 
-def map_finish_reason(status: str | None) -> str:
+def map_finish_reason(status: str | None, incomplete_details: Any = None) -> str:
     """Map a Responses API status string to a Chat-Completions-style finish_reason."""
+    if status == "incomplete":
+        reason = (
+            incomplete_details.get("reason")
+            if isinstance(incomplete_details, dict)
+            else getattr(incomplete_details, "reason", None)
+        )
+        if reason == "content_filter":
+            return reason
     return FINISH_REASON_MAP.get(status or "completed", "stop")
 
 
 async def iter_sse(response: httpx.Response) -> AsyncGenerator[dict[str, Any], None]:
     """Yield parsed JSON events from a Responses API SSE stream."""
     buffer: list[str] = []
+    first_line = True
 
     def _flush() -> dict[str, Any] | None:
         data_lines = [line[5:].strip() for line in buffer if line.startswith("data:")]
@@ -44,6 +53,9 @@ async def iter_sse(response: httpx.Response) -> AsyncGenerator[dict[str, Any], N
             return None
 
     async for line in response.aiter_lines():
+        if first_line:
+            line = line.removeprefix("\ufeff")
+            first_line = False
         if line == "":
             if buffer:
                 event = _flush()
@@ -121,9 +133,11 @@ async def consume_sse(
                         arguments=args,
                     )
                 )
-        elif event_type == "response.completed":
-            status = (event.get("response") or {}).get("status")
-            finish_reason = map_finish_reason(status)
+        elif event_type in {"response.completed", "response.incomplete"}:
+            resp = event.get("response") or {}
+            status = resp.get("status") or event_type.removeprefix("response.")
+            finish_reason = map_finish_reason(status, resp.get("incomplete_details"))
+            break
         elif event_type in {"error", "response.failed"}:
             detail = event.get("error") or event.get("message") or event
             raise RuntimeError(f"Response failed: {str(detail)[:500]}")
@@ -198,7 +212,7 @@ def parse_response_output(response: Any) -> LLMResponse:
         }
 
     status = response.get("status")
-    finish_reason = map_finish_reason(status)
+    finish_reason = map_finish_reason(status, response.get("incomplete_details"))
 
     return LLMResponse(
         content="".join(content_parts) or None,
@@ -273,10 +287,11 @@ async def consume_sdk_stream(
                         arguments=args,
                     )
                 )
-        elif event_type == "response.completed":
+        elif event_type in {"response.completed", "response.incomplete"}:
             resp = getattr(event, "response", None)
-            status = getattr(resp, "status", None) if resp else None
-            finish_reason = map_finish_reason(status)
+            status = getattr(resp, "status", None) or event_type.removeprefix("response.")
+            details = getattr(resp, "incomplete_details", None)
+            finish_reason = map_finish_reason(status, details)
             if resp:
                 usage_obj = getattr(resp, "usage", None)
                 if usage_obj:
@@ -292,6 +307,7 @@ async def consume_sdk_stream(
                                 text = getattr(s, "text", None)
                                 if text:
                                     reasoning_content = (reasoning_content or "") + text
+            break
         elif event_type in {"error", "response.failed"}:
             detail = getattr(event, "error", None) or getattr(event, "message", None) or event
             raise RuntimeError(f"Response failed: {str(detail)[:500]}")

@@ -54,4 +54,7 @@ cron(action="remove", job_id="abc123")
 
 ## Timezone
 
-Use `tz` with `cron_expr` to schedule in a specific IANA timezone. Without `tz`, the server's local timezone is used.
+Use `tz` with `cron_expr` to schedule in a specific IANA timezone. The tool's configured
+timezone applies to expressions without `tz` and one-time `at` values without a UTC offset.
+If a clock change skips the requested time, choose a valid time. If it occurs twice,
+include the intended offset in `at`, for example `2026-11-01T01:30:00-05:00`.

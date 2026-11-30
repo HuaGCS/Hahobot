@@ -273,6 +273,21 @@ class _MCPWrapperBase(Tool):
 # ── Per-server connection coordinator ──────────────────────────────────────────
 
 
+async def _list_all_tools(session: Any) -> list[Any]:
+    from mcp import types
+
+    page = await session.list_tools()
+    tools = list(page.tools)
+    seen: set[str] = set()
+    while (cursor := page.nextCursor) is not None:
+        if cursor in seen:
+            raise ValueError("MCP tools/list returned a repeated pagination cursor")
+        seen.add(cursor)
+        page = await session.list_tools(params=types.PaginatedRequestParams(cursor=cursor))
+        tools.extend(page.tools)
+    return tools
+
+
 class _MCPConnectionOwner:
     """Keep one MCP connection generation inside its owning asyncio task.
 
@@ -299,7 +314,7 @@ class _MCPConnectionOwner:
                 # recreate the cross-task AnyIO cancel-scope bug on timeout.
                 async with asyncio.timeout(self.cfg.connect_timeout):
                     session = await _open_session(self.name, self.cfg, local)
-                    tools = await session.list_tools() if self._discover_tools else None
+                    tools = await _list_all_tools(session) if self._discover_tools else None
 
                 if not self._ready.done():
                     self._ready.set_result((session, tools))
@@ -938,16 +953,16 @@ async def connect_mcp_servers(
             enabled_tools = set(cfg.enabled_tools)
             allow_all_tools = "*" in enabled_tools
             matched_enabled_tools: set[str] = set()
-            available_raw_names = [tool_def.name for tool_def in tools.tools]
+            available_raw_names = [tool_def.name for tool_def in tools]
             available_wrapped_names = [
-                _limit_tool_name(f"mcp_{name}_{tool_def.name}") for tool_def in tools.tools
+                _limit_tool_name(f"mcp_{name}_{tool_def.name}") for tool_def in tools
             ]
             registered_count = 0
 
             # Collect wrappers for this server before registering, so the
             # coordinator can track them all for session-reconnect broadcasts.
             wrappers: list[_MCPWrapperBase] = []
-            for tool_def in tools.tools:
+            for tool_def in tools:
                 wrapped_name = _limit_tool_name(f"mcp_{name}_{tool_def.name}")
                 if (
                     not allow_all_tools

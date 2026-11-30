@@ -38,10 +38,11 @@ Content inside `<persona-private>...</persona-private>` remains in the current p
 
 ## When to Update MEMORY.md
 
-Write important facts immediately using `edit_file` or `write_file`:
-- User preferences ("I prefer dark mode")
-- Project context ("The API uses OAuth2")
-- Relationships ("Alice is the project lead")
+Honor explicit requests to remember information, using the privacy rules above.
+When choosing what to retain yourself, ask which future task will need the fact.
+Record durable preferences, project decisions, and relationships that will help with that task.
+Update the existing entry when a fact changes. For a value that changes often, keep the
+source location if it will help you check the current value later. One-off results belong in history.
 
 ## Auto-consolidation
 

@@ -107,6 +107,8 @@ def convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "name": name,
                 "description": fn.get("description") or "",
                 "parameters": params if isinstance(params, dict) else {},
+                # Responses may otherwise make optional function arguments required.
+                "strict": fn.get("strict") is True,
             }
         )
     return converted

@@ -42,7 +42,8 @@ _cron_chat_id: ContextVar[str] = ContextVar("cron_chat_id", default="")
         ),
         at=StringSchema(
             "ISO datetime for one-time execution (e.g. '2026-02-12T10:30:00'). "
-            "Naive values use the tool's default timezone."
+            "Naive values use the tool's default timezone. Use an explicit UTC offset "
+            "for a local time that occurs twice during a clock change."
         ),
         deliver=BooleanSchema(
             description="Whether to deliver the execution result to the user channel (default true)",
@@ -192,6 +193,18 @@ class CronTool(Tool):
                 if err := self._validate_timezone(self._default_timezone):
                     return err
                 dt = dt.replace(tzinfo=ZoneInfo(self._default_timezone))
+                # ZoneInfo exposes the offsets before and after a clock change via fold.
+                before = dt.utcoffset()
+                after = dt.replace(fold=1).utcoffset()
+                if before != after:
+                    if after > before:
+                        return (
+                            f"Error: local time '{at}' does not exist in {self._default_timezone}"
+                        )
+                    return (
+                        f"Error: local time '{at}' occurs twice in {self._default_timezone}. "
+                        "Specify a UTC offset to choose the intended time."
+                    )
             at_ms = int(dt.timestamp() * 1000)
             if at_ms <= int(time.time() * 1000):
                 return (

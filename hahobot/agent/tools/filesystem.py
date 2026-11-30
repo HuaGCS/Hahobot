@@ -2,6 +2,7 @@
 
 import difflib
 import mimetypes
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,16 @@ class _FsTool(Tool):
 
     def _resolve(self, path: str) -> Path:
         return _resolve_path(path, self._workspace, self._allowed_dir, self._extra_allowed_dirs)
+
+    def _resolve_write_target(self, path: str) -> Path:
+        target = self._resolve(path)
+        try:
+            mode = target.stat().st_mode
+        except FileNotFoundError:
+            return target
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"Not a regular file: {path}")
+        return target
 
 
 # ---------------------------------------------------------------------------
@@ -152,18 +163,24 @@ class ReadFileTool(_FsTool):
 
             start = offset - 1
             end = min(start + (limit or self._DEFAULT_LIMIT), total)
-            numbered = [f"{start + i + 1}| {line}" for i, line in enumerate(all_lines[start:end])]
+            numbered: list[str] = []
+            remaining = self._MAX_CHARS
+            truncated = False
+            for index in range(start, end):
+                prefix = f"{index + 1}| "
+                line = all_lines[index]
+                cost = len(prefix) + len(line) + (1 if numbered else 0)
+                if cost > remaining:
+                    if not numbered:
+                        numbered.append((prefix + line[:remaining])[:remaining])
+                        truncated = True
+                    break
+                numbered.append(prefix + line)
+                remaining -= cost
+            end = start + len(numbered)
             result = "\n".join(numbered)
-
-            if len(result) > self._MAX_CHARS:
-                trimmed, chars = [], 0
-                for line in numbered:
-                    chars += len(line) + 1
-                    if chars > self._MAX_CHARS:
-                        break
-                    trimmed.append(line)
-                end = start + len(trimmed)
-                result = "\n".join(trimmed)
+            if truncated:
+                result += f"\n\n(Line {offset} truncated. Remaining characters omitted.)"
 
             if end < total:
                 result += f"\n\n(Showing lines {offset}-{end} of {total}. Use offset={end + 1} to continue.)"
@@ -225,9 +242,9 @@ class WriteFileTool(_FsTool):
                 raise ValueError("Unknown path")
             if content is None:
                 raise ValueError("Unknown content")
-            fp = self._resolve(path)
+            fp = self._resolve_write_target(path)
             fp.parent.mkdir(parents=True, exist_ok=True)
-            fp.write_text(content, encoding="utf-8")
+            fp.write_text(content, encoding="utf-8", newline="")
             return f"Successfully wrote {len(content)} characters to {fp}"
         except PermissionError as e:
             return f"Error: {e}"
@@ -307,7 +324,7 @@ class EditFileTool(_FsTool):
             if new_text is None:
                 raise ValueError("Unknown new_text")
 
-            fp = self._resolve(path)
+            fp = self._resolve_write_target(path)
             if not fp.exists():
                 return f"Error: File not found: {path}"
             if old_text == new_text:
@@ -451,11 +468,11 @@ class ListDirTool(_FsTool):
 
             if recursive:
                 for item in sorted(dp.rglob("*")):
-                    if any(p in self._IGNORE_DIRS for p in item.parts):
+                    rel = item.relative_to(dp)
+                    if any(p in self._IGNORE_DIRS for p in rel.parts):
                         continue
                     total += 1
                     if len(items) < cap:
-                        rel = item.relative_to(dp)
                         items.append(f"{rel}/" if item.is_dir() else str(rel))
             else:
                 for item in sorted(dp.iterdir()):
