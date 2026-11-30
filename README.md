@@ -856,18 +856,20 @@ Notable gateway features:
   its "Settings" area (`/app/settings`: runtime + last-turn token usage, the active persona's
   memory-layer summary, and links to every admin section). Chat is scoped to `webui:*` sessions, so it
   never writes into a live channel conversation. It includes:
-    - streaming replies and a conversation sidebar over a WebSocket (`/app/ws`)
+    - streaming replies over `/app/ws` and a conversation sidebar. Browser WebSocket connections
+      must use the same origin. Admin and chat forms include a session-bound CSRF token
     - process-local temporary chats that never write session JSONL, Dream/history archives,
       shared-memory commits, or skill-usage metadata; they cannot own scheduled jobs, disappear on
       gateway restart/close, and can be deliberately converted into a persisted conversation with
       **Save copy** (tool-created files and external side effects remain explicit durable actions)
-    - inline media (images served from `workspace/out` via `/app/media/...`), restored from
-      persisted history after refresh even when a message contains media but no text
+    - inline PNG, JPEG, GIF, WebP and BMP images from `workspace/out` via `/app/media/...`.
+      Other local files, including SVG, are downloads. Media-only messages survive refresh
     - an in-chat persona selector, a live working-checkpoint panel, and conversation forking
     - resilient connection recovery: per-session drafts stay in browser session storage, sending is
       disabled while offline/reconnecting, reconnects use bounded exponential backoff, and a
       request-id receipt reattaches to an in-flight turn without submitting it twice
-    - voice input (mic → `/app/transcribe`, using the configured transcription provider)
+    - voice input via `/app/transcribe` using the configured transcription provider. Uploads require
+      a login session and accept up to 25 MiB of multipart field data per request
     - proactive/scheduled delivery: cron, heartbeat, and the `message` tool push into an open
       conversation (and persist so they show on reload) — ask the agent to "remind me in 10 minutes"
       or use the composer's reminder form
@@ -893,8 +895,12 @@ Notable gateway features:
   used when the current process started, lists the exact changed paths, and offers a one-click
   restart for the current gateway. `api.*` / `a2a.*` changes are kept separate and show the
   corresponding `hahobot serve --config ...` command because they belong to another process
-- config and admin saves use a mode-preserving atomic replace, so an interrupted write cannot leave
-  a truncated active `config.json`
+- config, admin and onboarding saves replace `config.json` atomically. POSIX permissions are
+  capped at `0600`, preserving narrower owner permissions
+- with `tools.restrictToWorkspace`, file tools can read incoming media and write workspace files.
+  The incoming media directory is read-only even inside the workspace. Setting
+  `tools.exec.sandbox` to `"bwrap"` on Linux also isolates PID and IPC namespaces and starts
+  commands with a minimal environment
 - built-in slash-command reference in the admin page
 - localized rejection and nearest-command suggestions for unknown slash commands, so mistyped
   commands never fall through to the model

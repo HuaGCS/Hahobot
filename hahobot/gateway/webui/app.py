@@ -12,16 +12,16 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import os
 import re
 import secrets
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from aiohttp import WSMsgType, web
+from aiohttp import BodyPartReader, WSMsgType, web
 from loguru import logger
 
 from hahobot.agent.memory_metadata import load_persona_memory_layer_status
@@ -39,6 +39,7 @@ from hahobot.gateway.admin.base import (
     _set_lang_cookie,
     _t,
 )
+from hahobot.gateway.admin.security import _csrf_field, _csrf_token, _require_same_origin
 from hahobot.gateway.webui.broadcast import WebUIBroadcaster, WebUIConnection
 from hahobot.session.temporary import (
     TEMPORARY_WEBUI_CHAT_PREFIX,
@@ -55,6 +56,7 @@ _WEBUI_CRON_KEY = web.AppKey("webui_cron_service", object)
 _WEBUI_SESSION_PREFIX = "webui:"
 _DEFAULT_WEBUI_SESSION = "webui:default"
 _MAX_WS_MSG_BYTES = 4 * 1024 * 1024
+_MAX_TRANSCRIPTION_BYTES = 25 * 1024 * 1024
 _SESSION_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -74,10 +76,14 @@ def _require_webui(request: web.Request) -> None:
         raise web.HTTPNotFound()
 
 
-def _require_webui_auth(request: web.Request) -> None:
+def _require_webui_auth(request: web.Request, *, api: bool = False) -> None:
     _require_webui(request)
     if _is_authenticated(request):
         return
+    if api:
+        raise web.HTTPUnauthorized(
+            text='{"error": "unauthorized"}', content_type="application/json"
+        )
     destination = quote(str(request.rel_url), safe="/?=&")
     raise _redirect(request, f"/admin/login?next={destination}")
 
@@ -214,7 +220,7 @@ def _media_urls(media: list[str] | None, root: Path) -> list[str]:
     return urls
 
 
-_IMAGE_MEDIA_RE = re.compile(r"\.(?:png|jpe?g|gif|webp|bmp|svg)$", re.IGNORECASE)
+_IMAGE_MEDIA_RE = re.compile(r"\.(?:png|jpe?g|gif|webp|bmp)$", re.IGNORECASE)
 
 
 def _media_view_items(media: list[str] | None, root: Path) -> list[dict[str, Any]]:
@@ -249,7 +255,11 @@ async def webui_media(request: web.Request) -> web.StreamResponse:
         raise web.HTTPNotFound() from None
     if not target.is_file():
         raise web.HTTPNotFound()
-    return web.FileResponse(target)
+    headers = {}
+    if not _IMAGE_MEDIA_RE.search(target.name):
+        headers["Content-Disposition"] = "attachment"
+        headers["Content-Type"] = "application/octet-stream"
+    return web.FileResponse(target, headers=headers)
 
 
 # --- voice input (transcription) ------------------------------------------
@@ -273,46 +283,64 @@ def _transcription_settings(request: web.Request) -> tuple[str, str, str | None]
     return provider, api_key, language
 
 
+async def _read_audio_upload(request: web.Request, directory: Path) -> Path | None:
+    """Count all multipart field bytes while saving only the first audio field."""
+    audio = None
+    received = 0
+    reader = await request.multipart()
+    async for field in reader:
+        if not isinstance(field, BodyPartReader):
+            raise ValueError("Expected an audio form field")
+        output = None
+        if audio is None and field.name == "audio":
+            suffix = Path(field.filename or "").suffix
+            if not re.fullmatch(r"\.[a-zA-Z0-9]{1,12}", suffix):
+                suffix = ".webm"
+            audio = directory / f"audio{suffix}"
+            output = audio.open("wb")
+        with output or nullcontext() as handle:
+            while chunk := await field.read_chunk():
+                received += len(chunk)
+                if received > _MAX_TRANSCRIPTION_BYTES:
+                    raise web.HTTPRequestEntityTooLarge(
+                        max_size=_MAX_TRANSCRIPTION_BYTES, actual_size=received
+                    )
+                if handle is not None:
+                    handle.write(chunk)
+    return audio
+
+
 async def webui_transcribe(request: web.Request) -> web.Response:
-    _require_webui_auth(request)
+    _require_webui_auth(request, api=True)
     provider, api_key, language = _transcription_settings(request)
     if not api_key:
         return web.json_response({"error": "transcription_not_configured"}, status=503)
-
-    reader = await request.multipart()
-    field = await reader.next()
-    while field is not None and field.name != "audio":
-        field = await reader.next()
-    if field is None:
+    if request.content_type != "multipart/form-data":
         return web.json_response({"error": "no_audio"}, status=400)
 
-    suffix = os.path.splitext(field.filename or "")[1] or ".webm"
-    tmp_path = None
-    try:
-        fd, tmp_path = tempfile.mkstemp(suffix=suffix)
-        with os.fdopen(fd, "wb") as out:
-            while True:
-                chunk = await field.read_chunk()
-                if not chunk:
-                    break
-                out.write(chunk)
+    with tempfile.TemporaryDirectory() as directory:
+        try:
+            audio = await _read_audio_upload(request, Path(directory))
+        except web.HTTPRequestEntityTooLarge:
+            return web.json_response({"error": "upload_too_large"}, status=413)
+        except ValueError:
+            return web.json_response({"error": "invalid_multipart"}, status=400)
+        if audio is None:
+            return web.json_response({"error": "no_audio"}, status=400)
 
-        if provider == "openai":
-            from hahobot.providers.transcription import OpenAITranscriptionProvider
+        try:
+            if provider == "openai":
+                from hahobot.providers.transcription import OpenAITranscriptionProvider
 
-            engine = OpenAITranscriptionProvider(api_key=api_key, language=language)
-        else:
-            from hahobot.providers.transcription import GroqTranscriptionProvider
+                engine = OpenAITranscriptionProvider(api_key=api_key, language=language)
+            else:
+                from hahobot.providers.transcription import GroqTranscriptionProvider
 
-            engine = GroqTranscriptionProvider(api_key=api_key, language=language)
-        text = await engine.transcribe(tmp_path)
-    except Exception as exc:  # noqa: BLE001 - report failure to the client
-        logger.warning("webui transcription failed: {}", exc)
-        return web.json_response({"error": "transcription_failed"}, status=502)
-    finally:
-        if tmp_path:
-            Path(tmp_path).unlink(missing_ok=True)
-
+                engine = GroqTranscriptionProvider(api_key=api_key, language=language)
+            text = await engine.transcribe(audio)
+        except Exception as exc:  # noqa: BLE001 - report failure to the client
+            logger.warning("webui transcription failed: {}", exc)
+            return web.json_response({"error": "transcription_failed"}, status=502)
     return web.json_response({"text": text or ""})
 
 
@@ -333,6 +361,7 @@ async def webui_index(request: web.Request) -> web.Response:
     html = render_html_template(
         "gateway/webui/shell.html",
         lang=_admin_language(request),
+        csrf_field=_csrf_field(request),
         title=cfg.gateway.webui.title or "Hahobot",
         brand=_t(request, "webui_brand"),
         nav_chat_label=_t(request, "webui_nav_chat"),
@@ -344,6 +373,7 @@ async def webui_index(request: web.Request) -> web.Response:
         active_session=session_key,
         sessions=sessions,
         messages=messages,
+        image_media_pattern=_IMAGE_MEDIA_RE.pattern,
         personas=personas,
         current_persona=current_persona,
         persona_label=_t(request, "webui_persona_label"),
@@ -352,6 +382,7 @@ async def webui_index(request: web.Request) -> web.Response:
         checkpoint_goal_label=_t(request, "webui_checkpoint_goal"),
         checkpoint_current_label=_t(request, "webui_checkpoint_current"),
         checkpoint_next_label=_t(request, "webui_checkpoint_next"),
+        csrf_token=_csrf_token(request),
         mic_label=_t(request, "webui_mic_label"),
         mic_recording=_t(request, "webui_mic_recording"),
         mic_transcribing=_t(request, "webui_mic_transcribing"),
@@ -432,6 +463,7 @@ async def webui_settings(request: web.Request) -> web.Response:
     html = render_html_template(
         "gateway/webui/settings.html",
         lang=_admin_language(request),
+        csrf_field=_csrf_field(request),
         title=cfg.gateway.webui.title or "Hahobot",
         nav_chat_label=_t(request, "webui_nav_chat"),
         nav_settings_label=_t(request, "webui_nav_settings"),
@@ -588,6 +620,7 @@ async def webui_schedule(request: web.Request) -> web.Response:
 
 async def webui_chat_ws(request: web.Request) -> web.WebSocketResponse:
     _require_webui(request)
+    _require_same_origin(request)
     if not _is_authenticated(request):
         raise web.HTTPUnauthorized()
     agent = _agent(request)

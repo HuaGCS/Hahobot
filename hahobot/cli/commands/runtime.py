@@ -11,6 +11,7 @@ from loguru import logger
 from hahobot.cli.commands.interactive import console
 from hahobot.config.paths import get_workspace_path as get_workspace_path
 from hahobot.config.schema import Config
+from hahobot.utils.helpers import _write_text_atomic
 from hahobot.utils.helpers import sync_workspace_templates as sync_workspace_templates
 
 
@@ -74,8 +75,9 @@ def _onboard_plugins(config_path: Path) -> None:
         else:
             channels[name] = _merge_missing_defaults(channels[name], payload)
 
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    _write_text_atomic(
+        config_path.resolve(), json.dumps(data, indent=2, ensure_ascii=False), mode_mask=0o600
+    )
 
 
 def _make_single_provider(

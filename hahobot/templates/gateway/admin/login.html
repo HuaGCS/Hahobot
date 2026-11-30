@@ -4,6 +4,7 @@
 <div class="card"><p class="muted">{{ missing_key_body_html }}</p></div>
 {% elif form_only %}
 <form method="post" action="/admin/login" class="card stack">
+  {{ csrf_field }}
   <input type="hidden" name="next" value="{{ next_path }}">
   <label class="field">
     <span class="label">{{ auth_key_label }}</span>
@@ -23,6 +24,7 @@
     </ul>
   </section>
   <form method="post" action="/admin/login" class="card stack">
+    {{ csrf_field }}
     <input type="hidden" name="next" value="{{ next_path }}">
     <label class="field">
       <span class="label">{{ auth_key_label }}</span>

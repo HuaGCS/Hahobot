@@ -18,10 +18,12 @@
           <span>{{ sessions_heading }}</span>
         </div>
         <form method="post" action="/app/session/new" class="new-session">
+          {{ csrf_field }}
           <input type="text" name="name" placeholder="{{ new_session_placeholder }}" autocomplete="off">
           <button type="submit">{{ new_session_label }}</button>
         </form>
         <form method="post" action="/app/session/new-temporary" class="temporary-session-form">
+          {{ csrf_field }}
           <button type="submit" class="ghost">{{ temporary_new_label }}</button>
         </form>
         <ul class="session-list">
@@ -33,7 +35,8 @@
               <span class="session-time">{% if s.temporary %}{{ temporary_label }} · {% endif %}{{ s.updated_at[:19] if s.updated_at else '' }}</span>
             </a>
             <form method="post" action="/app/session/delete" class="session-delete"
-                  onsubmit="return confirm('{{ delete_confirm }}');">
+                  onsubmit='return confirm({{ delete_confirm | tojson }});'>
+              {{ csrf_field }}
               <input type="hidden" name="session" value="{{ s.key }}">
               <input type="hidden" name="current" value="{{ active_session }}">
               <button type="submit" class="session-delete-btn" title="{{ delete_label }}"
@@ -85,6 +88,7 @@
         <details class="schedule">
           <summary>{{ schedule_label }}</summary>
           <form method="post" action="/app/schedule" class="schedule-form">
+            {{ csrf_field }}
             <input type="hidden" name="session" value="{{ active_session }}">
             <input type="number" name="delay" min="0.1" step="0.1" value="10"
                    title="{{ schedule_delay_label }}" aria-label="{{ schedule_delay_label }}">
@@ -97,17 +101,20 @@
 
         <div class="composer">
           <form method="post" action="/app/session/fork" class="clear-form">
+            {{ csrf_field }}
             <input type="hidden" name="session" value="{{ active_session }}">
             <button type="submit" class="ghost" title="{% if temporary %}{{ temporary_save_label }}{% else %}{{ fork_label }}{% endif %}">{% if temporary %}{{ temporary_save_label }}{% else %}{{ fork_label }}{% endif %}</button>
           </form>
           {% if temporary %}
           <form method="post" action="/app/session/delete" class="clear-form">
+            {{ csrf_field }}
             <input type="hidden" name="session" value="{{ active_session }}">
             <input type="hidden" name="current" value="{{ active_session }}">
             <button type="submit" class="ghost" title="{{ temporary_close_label }}">{{ temporary_close_label }}</button>
           </form>
           {% endif %}
           <form method="post" action="/app/session/clear" class="clear-form">
+            {{ csrf_field }}
             <input type="hidden" name="session" value="{{ active_session }}">
             <button type="submit" class="ghost" title="{{ clear_label }}">{{ clear_label }}</button>
           </form>
@@ -146,7 +153,7 @@
       const OFFLINE = {{ offline_label | tojson }};
       const BUSY = {{ busy_label | tojson }};
       const PROCESSING = {{ processing_label | tojson }};
-      const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
+      const IMAGE_RE = new RegExp({{ image_media_pattern | tojson }}, "i");
       const DRAFT_KEY = "hahobot:webui:draft:" + sessionKey;
       const PENDING_KEY = "hahobot:webui:pending:" + sessionKey;
       const PENDING_TEXT_KEY = PENDING_KEY + ":text";
@@ -511,7 +518,9 @@
         const fd = new FormData();
         fd.append("audio", blob, "voice.webm");
         try {
-          const resp = await fetch("/app/transcribe", { method: "POST", body: fd });
+          const resp = await fetch("/app/transcribe", {
+            method: "POST", body: fd, headers: { "X-CSRF-Token": {{ csrf_token | tojson }} }
+          });
           if (!resp.ok) { statusLine.textContent = micBtn.dataset.error; return; }
           const data = await resp.json();
           if (data.text) {

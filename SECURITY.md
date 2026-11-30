@@ -28,7 +28,9 @@ chmod 600 ~/.hahobot/config.json
 ```
 
 **Recommendations:**
-- Store API keys in `~/.hahobot/config.json` with file permissions set to `0600`
+- Store API keys in `~/.hahobot/config.json`. Config saves, including plugin onboarding and
+  admin edits, apply a POSIX mode mask of `0600` to the temporary file before atomic replacement.
+  Existing owner-only modes such as `0400` survive replacement.
 - Consider using environment variables for sensitive keys
 - Keys loaded from provider config are passed directly to the selected SDK client; Hahobot does
   not publish them into process-global environment variables for other providers or child processes
@@ -111,9 +113,14 @@ The `exec` tool can execute shell commands. While dangerous command patterns are
 On Linux, set `"tools.exec.sandbox": "bwrap"` to wrap every shell command in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox. This uses Linux kernel namespaces to restrict what the process can see:
 
 - Workspace directory → **read-write** (agent works normally)
-- Media directory → **read-only** (can read uploaded attachments)
+- Media directory → **read-only** for sandbox commands and workspace-restricted file tools,
+  including when the operator places it inside the workspace
 - System directories (`/usr`, `/bin`, `/lib`) → **read-only** (commands still work)
-- Config files and API keys (`~/.hahobot/config.json`) → **hidden** (masked by tmpfs)
+- The normal workspace's sibling `config.json` stays outside the sandbox's filesystem view.
+  Set the writable workspace to a dedicated directory below the filesystem root.
+- Hahobot launches bubblewrap directly, isolates PID and IPC, clears the environment and sets
+  the sandbox's home, system path, locale and terminal. Explicit `tools.exec.allowedEnvKeys`
+  and `pathAppend` still apply inside the sandbox. Network access remains available.
 
 Requires `bwrap` installed (`apt install bubblewrap`). Pre-installed in the official Docker image. **Not available on macOS or Windows** — bubblewrap depends on Linux kernel namespaces.
 
@@ -171,6 +178,21 @@ File operations have path traversal protection, but:
   unreachable (`404`) unless `gateway.admin` is enabled with a non-empty `authKey`; the WebUI shares
   the admin login session (there is no separate WebUI credential) and its chat WebSocket (`/app/ws`)
   rejects unauthenticated connections with `401`.
+- Admin and WebUI POST forms require a signed `csrf_token` bound to the session. The public
+  login form binds its token to a separate browser nonce. Clients submitting multipart audio
+  send the page token in `X-CSRF-Token`. Browser POST and WebSocket requests with an `Origin`
+  header must match the public scheme, host and port. A loopback TLS proxy must preserve the
+  external `Host` and overwrite `X-Forwarded-Proto` with `https`; direct TLS also sets Secure cookies.
+  Login issues `hahobot_*` cookies and expires the legacy `nanobot_*` names.
+- Admin, WebUI and browser status responses set `nosniff`, deny framing and use a same-origin
+  referrer policy. Local chat media also receives a sandboxed content policy. Only PNG, JPEG,
+  GIF, WebP and BMP render inline. SVG, HTML and other local artifacts are downloads.
+- Voice transcription counts multipart field bytes as they arrive. A request over 25 MiB
+  returns `413`, discards staged audio and skips the upstream provider. An unauthenticated
+  request returns JSON with `401`.
+- The persona editor validates all inputs before replacing files and restores earlier edits
+  if a subsequent file operation fails. Correcting an invalid scene template incurs no additional
+  image-generation call.
 - The config page's model picker (`GET /admin/config/models`, admin-authenticated) fetches the model
   list from a **configured** provider's `/models` endpoint. The target host comes from the
   operator-set provider `apiBase` (never from request input — the request only selects *which*
@@ -222,7 +244,7 @@ npm audit fix
 ```
 
 **Important Notes:**
-- Keep `litellm` updated to the latest version for security fixes
+- Keep the configured provider SDKs and HTTP clients up to date with security fixes
 - We've updated `ws` to `>=8.17.1` to fix DoS vulnerability
 - Run `pip-audit` or `npm audit` regularly
 - Subscribe to security advisories for hahobot and its dependencies
@@ -355,11 +377,11 @@ Before deploying hahobot:
 
 ## Updates
 
-**Last Updated**: 2026-04-05
+**Last Updated**: 2026-11-30
 
 For the latest security updates and announcements, check:
-- GitHub Security Advisories: https://github.com/HKUDS/nanobot/security/advisories
-- Release Notes: https://github.com/HKUDS/nanobot/releases
+- [Hahobot security advisories](https://github.com/HuaGCS/Hahobot/security/advisories)
+- [Hahobot releases](https://github.com/HuaGCS/Hahobot/releases)
 
 ## License
 

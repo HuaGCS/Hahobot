@@ -106,7 +106,7 @@ def save_config(config: Config, config_path: Path | None = None) -> None:
 
     data = config.model_dump(mode="json", by_alias=True)
 
-    _write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False))
+    _write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False), mode_mask=0o600)
 
 
 def resolve_config_env_vars(config: Config) -> Config:

@@ -18,6 +18,7 @@
 {{ scene_preview_card_html }}
 {{ metadata_card_html }}
 <form method="post" action="/admin/personas/{{ persona_name }}" class="stack" id="persona-form">
+  {{ csrf_field }}
   <div class="editor-grid">
     {{ primary_editor_cards_html }}
   </div>

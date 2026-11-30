@@ -52,6 +52,7 @@ from hahobot.gateway.admin.field_specs import (
     _PROVIDER_POOL_CONFIG_FIELD_NAMES,
     ConfigFieldSpec,
 )
+from hahobot.gateway.admin.security import _csrf_field
 
 # Field kinds whose render value can be derived generically from the config
 # model by walking ``ConfigFieldSpec.path``. Everything else (provider pool
@@ -638,6 +639,7 @@ def _render_restart_card(request: web.Request) -> str:
             parts.extend(
                 [
                     '<form method="post" action="/admin/restart" class="actions">',
+                    _csrf_field(request),
                     f'<button type="submit">{escape(_t(request, "admin_config_restart_gateway_button"))}</button>',
                     "</form>",
                 ]
@@ -1391,6 +1393,7 @@ def _render_memory_migrate_card(request: web.Request) -> str:
         f"<h2>{escape(_t(request, 'admin_memory_migration_title'))}</h2>"
         f'<p class="muted">{_th(request, "admin_memory_migration_desc")}</p>'
         '<form method="post" action="/admin/memory/migrate-legacy" class="actions">'
+        f"{_csrf_field(request)}"
         f'<button type="submit" class="ghost">{escape(_t(request, "admin_memory_migration_button"))}</button>'
         "</form>"
         "</div>"

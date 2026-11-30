@@ -34,6 +34,7 @@
   <div class="stack">
     {{ restart_card_html }}
     <form method="post" action="/admin/config" class="stack">
+      {{ csrf_field }}
       <input type="hidden" name="mode" value="visual">
       {{ sections_html }}
       <div class="card actions">
@@ -45,6 +46,7 @@
       <summary>{{ advanced_title }}</summary>
       <p class="muted">{{ advanced_desc_html }}</p>
       <form method="post" action="/admin/config" class="stack">
+        {{ csrf_field }}
         <input type="hidden" name="mode" value="raw">
         <label class="field full">
           <span class="label">{{ raw_label }}</span>

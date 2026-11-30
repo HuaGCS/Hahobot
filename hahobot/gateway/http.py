@@ -15,8 +15,11 @@ from hahobot.agent.memory_metadata import load_persona_memory_layer_status
 from hahobot.agent.personas import DEFAULT_PERSONA
 from hahobot.config.loader import load_config
 from hahobot.gateway.admin import register_admin_routes, update_admin_runtime_workspace
+from hahobot.gateway.admin.base import _require_admin_auth, _require_admin_enabled
+from hahobot.gateway.admin.security import _require_csrf
 from hahobot.gateway.runtime_status import GatewayRuntimeStatusTracker
 from hahobot.gateway.webui import register_webui_routes
+from hahobot.gateway.webui.app import _require_webui_auth
 from hahobot.heartbeat.service import HeartbeatService, HeartbeatStatusSnapshot
 from hahobot.star_office import StarOfficeStatusTracker
 from hahobot.utils.html_templates import render_html_template
@@ -200,6 +203,34 @@ def _render_status_page(
     )
 
 
+@web.middleware
+async def _protect_browser_posts(request: web.Request, handler) -> web.StreamResponse:
+    if request.method == "POST" and request.match_info.http_exception is None:
+        path = request.path
+        if path.startswith("/admin/"):
+            if path == "/admin/login":
+                _require_admin_enabled(request)
+            else:
+                _require_admin_auth(request)
+            await _require_csrf(request, login=path == "/admin/login")
+        elif path.startswith("/app/"):
+            upload = path == "/app/transcribe"
+            _require_webui_auth(request, api=upload)
+            await _require_csrf(request, header_only=upload)
+    return await handler(request)
+
+
+async def _browser_response_headers(request: web.Request, response: web.StreamResponse) -> None:
+    # on_response_prepare also runs for HTTP exceptions, files and WS upgrades.
+    path = request.path
+    if path in {"/app", "/admin", "/status"} or path.startswith(("/admin/", "/app/")):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "same-origin"
+    if path.startswith("/app/media/"):
+        response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+
+
 def create_http_app(
     *,
     config_path: Path | None = None,
@@ -216,7 +247,8 @@ def create_http_app(
     webui_cron_service: object | None = None,
 ) -> web.Application:
     """Create the gateway HTTP app."""
-    app = web.Application()
+    app = web.Application(middlewares=[_protect_browser_posts])
+    app.on_response_prepare.append(_browser_response_headers)
     if config_path is not None and star_office_tracker is None:
         star_office_tracker = StarOfficeStatusTracker()
     if config_path is not None and runtime_status_tracker is None:

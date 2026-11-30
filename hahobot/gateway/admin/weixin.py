@@ -30,6 +30,7 @@ from hahobot.gateway.admin.constants import (
     _ADMIN_WEIXIN_LOGIN_SESSIONS_KEY,
     _WEIXIN_ADMIN_SESSION_TTL_S,
 )
+from hahobot.gateway.admin.security import _csrf_field
 
 
 @dataclass
@@ -309,6 +310,7 @@ def _render_weixin_page(
             actions = f"""
               <div class="inline-actions">
                 <form method="post" action="/admin/weixin/cancel" class="inline-form">
+                  {_csrf_field(request)}
                   <input type="hidden" name="session" value="{escape(session.session_id)}">
                   <button type="submit" class="ghost">{escape(_t(request, "admin_weixin_cancel"))}</button>
                 </form>

@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
 import secrets
-import time
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -30,6 +28,14 @@ from hahobot.gateway.admin.constants import (
     _DEFAULT_ADMIN_LANG,
     _LEGACY_ADMIN_COOKIE,
     _LEGACY_ADMIN_LANG_COOKIE,
+)
+from hahobot.gateway.admin.security import (
+    _LOGIN_CSRF_COOKIE,
+    _admin_auth_key,
+    _build_session_cookie,
+    _csrf_field,
+    _is_authenticated,
+    _request_is_https,
 )
 from hahobot.utils.helpers import _write_text_atomic
 from hahobot.utils.html_templates import render_html_template
@@ -61,7 +67,7 @@ def _save_raw_config_data(request: web.Request, data: dict[str, Any]) -> None:
     path = _current_config_path(request)
     path.parent.mkdir(parents=True, exist_ok=True)
     content = _pretty_json(data) + "\n"
-    _write_text_atomic(path, content)
+    _write_text_atomic(path, content, mode_mask=0o600)
 
 
 def _admin_enabled(request: web.Request) -> bool:
@@ -71,50 +77,9 @@ def _admin_enabled(request: web.Request) -> bool:
         return False
 
 
-def _admin_auth_key(request: web.Request) -> str:
-    try:
-        return (_load_current_config(request).gateway.admin.auth_key or "").strip()
-    except Exception:
-        return ""
-
-
 def _require_admin_enabled(request: web.Request) -> None:
     if not _admin_enabled(request):
         raise web.HTTPNotFound()
-
-
-def _session_signature(auth_key: str, expires_at: int, nonce: str) -> str:
-    payload = f"{expires_at}:{nonce}".encode()
-    return hmac.new(auth_key.encode("utf-8"), payload, hashlib.sha256).hexdigest()
-
-
-def _build_session_cookie(auth_key: str) -> str:
-    expires_at = int(time.time()) + _ADMIN_COOKIE_TTL_S
-    nonce = secrets.token_hex(12)
-    signature = _session_signature(auth_key, expires_at, nonce)
-    return f"{expires_at}:{nonce}:{signature}"
-
-
-def _is_authenticated(request: web.Request) -> bool:
-    auth_key = _admin_auth_key(request)
-    if not auth_key:
-        return False
-
-    raw = request.cookies.get(_ADMIN_COOKIE) or request.cookies.get(_LEGACY_ADMIN_COOKIE, "")
-    parts = raw.split(":", 2)
-    if len(parts) != 3:
-        return False
-
-    expires_at_raw, nonce, signature = parts
-    try:
-        expires_at = int(expires_at_raw)
-    except ValueError:
-        return False
-    if expires_at < int(time.time()):
-        return False
-
-    expected = _session_signature(auth_key, expires_at, nonce)
-    return hmac.compare_digest(signature, expected)
 
 
 def _normalize_next_path(value: str | None) -> str:
@@ -157,13 +122,15 @@ def _language_switch_label(code: str, ui_language: str) -> str:
 
 
 def _set_lang_cookie(response: web.StreamResponse, request: web.Request) -> web.StreamResponse:
-    for cookie_name in (_ADMIN_LANG_COOKIE, _LEGACY_ADMIN_LANG_COOKIE):
-        response.set_cookie(
-            cookie_name,
-            _admin_language(request),
-            max_age=_ADMIN_LANG_COOKIE_TTL_S,
-            samesite="Lax",
-        )
+    response.set_cookie(
+        _ADMIN_LANG_COOKIE,
+        _admin_language(request),
+        max_age=_ADMIN_LANG_COOKIE_TTL_S,
+        secure=_request_is_https(request),
+        samesite="Lax",
+    )
+    response.del_cookie(_LEGACY_ADMIN_LANG_COOKIE)
+    response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -265,6 +232,7 @@ def _page(
             if webui_enabled
             else (
                 '<form method="post" action="/admin/logout" class="inline-form">'
+                f"{_csrf_field(request)}"
                 f'<button type="submit" class="ghost nav-link nav-link-button">'
                 f"{escape(_t(request, 'admin_nav_logout'))}</button>"
                 "</form>"
@@ -306,6 +274,7 @@ def _page(
         template_name,
         title=title,
         brand=_t(request, "admin_brand"),
+        csrf_field=_csrf_field(request),
         heading_text=heading_text,
         lang=lang,
         config_path=str(_current_config_path(request)),
@@ -410,7 +379,10 @@ def _render_login_page(
             )
         )
     )
-    return _page(
+    # Bind even the public login form to the browser that fetched it.
+    nonce = request.cookies.get(_LOGIN_CSRF_COOKIE) or secrets.token_urlsafe(32)
+    request["login_csrf_nonce"] = nonce
+    response = _page(
         template_name="gateway/admin/login.html",
         title=_t(request, "admin_login_title"),
         heading=_t(request, "admin_login_heading"),
@@ -424,6 +396,15 @@ def _render_login_page(
         submit_label=_t(request, "admin_login_submit"),
         login_feature_items_html=feature_items_html,
     )
+    response.set_cookie(
+        _LOGIN_CSRF_COOKIE,
+        nonce,
+        max_age=_ADMIN_COOKIE_TTL_S,
+        httponly=True,
+        secure=_request_is_https(request),
+        samesite="Strict",
+    )
+    return response
 
 
 async def _admin_login_page(request: web.Request) -> web.Response:
@@ -469,14 +450,16 @@ async def _admin_login_submit(request: web.Request) -> web.Response:
 
     response = _redirect(request, next_path)
     cookie_value = _build_session_cookie(auth_key)
-    for cookie_name in (_ADMIN_COOKIE, _LEGACY_ADMIN_COOKIE):
-        response.set_cookie(
-            cookie_name,
-            cookie_value,
-            max_age=_ADMIN_COOKIE_TTL_S,
-            httponly=True,
-            samesite="Strict",
-        )
+    response.set_cookie(
+        _ADMIN_COOKIE,
+        cookie_value,
+        max_age=_ADMIN_COOKIE_TTL_S,
+        httponly=True,
+        secure=_request_is_https(request),
+        samesite="Strict",
+    )
+    response.del_cookie(_LEGACY_ADMIN_COOKIE)
+    response.del_cookie(_LOGIN_CSRF_COOKIE)
     raise response
 
 

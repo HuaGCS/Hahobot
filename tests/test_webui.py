@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
+from html import unescape
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote
@@ -121,6 +124,25 @@ def _auth_cookies() -> dict[str, str]:
     return {"hahobot_admin_session": _build_session_cookie(AUTH_KEY), "hahobot_admin_lang": "en"}
 
 
+def _page_token(html: str) -> str:
+    match = re.search(r'name="csrf_token" value="([^"]+)"', html)
+    assert match is not None
+    return match[1]
+
+
+async def _browser_post(client, path, *, data=None, **kwargs):
+    cookies = _auth_cookies()
+    page = await client.get("/app", cookies=cookies)
+    token = _page_token(await page.text())
+    if path == "/app/transcribe":
+        return await client.post(
+            path, data=data, headers={"X-CSRF-Token": token}, cookies=cookies, **kwargs
+        )
+    return await client.post(
+        path, data={**(data or {}), "csrf_token": token}, cookies=cookies, **kwargs
+    )
+
+
 def _set_checkpoint(tmp_path: Path, session_key: str, cp: dict) -> None:
     sm = SessionManager(tmp_path / "workspace")
     session = sm.get_or_create(session_key)
@@ -161,6 +183,131 @@ async def client_factory():
     finally:
         for client in clients:
             await client.close()
+
+
+@pytest.mark.parametrize("proxy_https", [False, True])
+async def test_browser_login_requires_origin_and_nonce_bound_token(
+    tmp_path: Path, client_factory, proxy_https
+):
+    client = await client_factory(_make_app(tmp_path, webui_enabled=True))
+    url = client.make_url("/")
+    headers = {"X-Forwarded-Proto": "https"} if proxy_https else {}
+    origin = str(url.with_scheme("https" if proxy_https else "http").origin())
+    page = await client.get("/admin/login", headers=headers)
+    nonce = page.cookies["hahobot_login_nonce"]
+    assert bool(nonce["secure"]) is proxy_https
+    token = _page_token(await page.text())
+    form = {"csrf_token": token, "auth_key": AUTH_KEY}
+    for fields, cookies, source in (
+        ({"auth_key": AUTH_KEY}, {}, origin),
+        (form, {"hahobot_login_nonce": "unrelated"}, origin),
+        (form, {}, "https://other.example"),
+    ):
+        denied = await client.post(
+            "/admin/login",
+            data=fields,
+            cookies={"hahobot_login_nonce": nonce.value, **cookies},
+            headers={**headers, "Origin": source},
+            allow_redirects=False,
+        )
+        assert denied.status == 403
+        assert "hahobot_admin_session" not in denied.cookies
+
+    accepted = await client.post(
+        "/admin/login",
+        data=form,
+        cookies={"hahobot_login_nonce": nonce.value},
+        headers={**headers, "Origin": origin},
+        allow_redirects=False,
+    )
+    assert accepted.status == 302
+    session = accepted.cookies["hahobot_admin_session"]
+    assert session["httponly"] and session["samesite"] == "Strict"
+    assert bool(session["secure"]) is proxy_https
+    assert bool(accepted.cookies["hahobot_admin_lang"]["secure"]) is proxy_https
+    assert all(
+        accepted.cookies[name]["max-age"] == "0"
+        for name in ("hahobot_login_nonce", "nanobot_admin_session", "nanobot_admin_lang")
+    )
+
+
+async def test_admin_and_webui_post_guard_precedes_route_actions(tmp_path: Path, client_factory):
+    cron = _FakeCron()
+    client = await client_factory(_make_app(tmp_path, webui_enabled=True, cron_service=cron))
+    original = (tmp_path / "config.json").read_bytes()
+    cookies = _auth_cookies()
+    page = await client.get("/app", cookies=cookies)
+    token = _page_token(await page.text())
+    for path in (
+        "/admin/config",
+        "/admin/restart",
+        "/admin/logout",
+        "/admin/personas/new",
+        "/admin/subagents/task/cancel",
+        "/admin/skills/proposed/skill/approve",
+        "/app/session/new",
+        "/app/schedule",
+        "/app/transcribe",
+    ):
+        response = await client.post(path, cookies=cookies, allow_redirects=False)
+        assert response.status == 403, path
+    field_only_upload = await client.post(
+        "/app/transcribe", data={"csrf_token": token}, cookies=cookies
+    )
+    assert field_only_upload.status == 403
+    path = "/app/schedule"
+    data = {"csrf_token": token, "session": "webui:default", "message": "reminder", "delay": "5"}
+    origin = str(client.make_url("/").origin())
+    for source, session in (("https://other.example", cookies), (origin, _auth_cookies())):
+        response = await client.post(
+            path, data=data, cookies=session, headers={"Origin": source}, allow_redirects=False
+        )
+        assert response.status == 403
+    assert cron.jobs == []
+    assert (tmp_path / "config.json").read_bytes() == original
+    response = await client.post(
+        path, data=data, cookies=cookies, headers={"Origin": origin}, allow_redirects=False
+    )
+    assert response.status == 302
+    assert [job["message"] for job in cron.jobs] == ["reminder"]
+    page = await client.get("/admin", cookies=cookies)
+    logout = await client.post(
+        "/admin/logout",
+        data={"csrf_token": _page_token(await page.text())},
+        cookies=cookies,
+        headers={"Origin": origin},
+        allow_redirects=False,
+    )
+    assert logout.status == 302
+    assert logout.cookies["hahobot_admin_session"]["max-age"] == "0"
+
+
+async def test_browser_headers_cover_status_pages_and_errors(tmp_path: Path, client_factory):
+    client = await client_factory(_make_app(tmp_path, webui_enabled=True, status_enabled=True))
+    for path, status in (
+        ("/admin", 302),
+        ("/app/settings", 302),
+        ("/status", 200),
+        ("/app/missing", 404),
+    ):
+        resp = await client.get(path, allow_redirects=False)
+        assert resp.status == status
+        assert resp.headers["X-Content-Type-Options"] == "nosniff"
+        assert resp.headers["X-Frame-Options"] == "DENY"
+        assert resp.headers["Referrer-Policy"] == "same-origin"
+
+
+async def test_webui_ws_checks_origin_before_upgrade(tmp_path: Path, client_factory):
+    client = await client_factory(_make_app(tmp_path, webui_enabled=True, agent=_StreamingAgent()))
+    headers = {"Cookie": _cookie_header()}
+    origin = str(client.make_url("/").origin())
+    for invalid in ("https://other.example", "null", origin.replace("http:", "https:")):
+        with pytest.raises(WSServerHandshakeError) as rejected:
+            await client.ws_connect("/app/ws", origin=invalid, headers=headers)
+        assert rejected.value.status == 403
+        assert rejected.value.headers["X-Frame-Options"] == "DENY"
+    async with client.ws_connect("/app/ws", origin=origin, headers=headers) as ws:
+        assert (await ws.receive_json())["event"] == "ready"
 
 
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
@@ -274,10 +421,10 @@ async def test_webui_settings_usage_empty(tmp_path: Path, client_factory) -> Non
 async def test_webui_new_session_redirects_with_webui_key(tmp_path: Path, client_factory) -> None:
     app = _make_app(tmp_path, webui_enabled=True)
     client = await client_factory(app)
-    resp = await client.post(
+    resp = await _browser_post(
+        client,
         "/app/session/new",
         data={"name": "My Chat"},
-        cookies=_auth_cookies(),
         allow_redirects=False,
     )
     assert resp.status == 302
@@ -301,9 +448,9 @@ async def test_webui_temporary_chat_is_process_local_and_can_save_copy(
         cron_service=cron,
     )
     client = await client_factory(app)
-    created = await client.post(
+    created = await _browser_post(
+        client,
         "/app/session/new-temporary",
-        cookies=_auth_cookies(),
         allow_redirects=False,
     )
     assert created.status == 302
@@ -323,10 +470,10 @@ async def test_webui_temporary_chat_is_process_local_and_can_save_copy(
     sm.save(temporary)
     assert sm._get_session_path(key).exists() is False
 
-    saved = await client.post(
+    saved = await _browser_post(
+        client,
         "/app/session/fork",
         data={"session": key},
-        cookies=_auth_cookies(),
         allow_redirects=False,
     )
     saved_key = unquote(saved.headers["Location"].split("session=", 1)[1])
@@ -334,10 +481,10 @@ async def test_webui_temporary_chat_is_process_local_and_can_save_copy(
     assert sm._get_session_path(saved_key).exists()
     assert sm.get_or_create(saved_key).messages[0]["content"] == "scratch"
 
-    closed = await client.post(
+    closed = await _browser_post(
+        client,
         "/app/session/delete",
         data={"session": key, "current": key},
-        cookies=_auth_cookies(),
         allow_redirects=False,
     )
     assert closed.status == 302
@@ -356,14 +503,14 @@ async def test_webui_temporary_chat_rejects_schedule_post(tmp_path: Path, client
     )
     client = await client_factory(app)
 
-    response = await client.post(
+    response = await _browser_post(
+        client,
         "/app/schedule",
         data={
             "session": "webui:__temporary__-manual",
             "delay": "5",
             "message": "must not persist",
         },
-        cookies=_auth_cookies(),
         allow_redirects=False,
     )
 
@@ -657,10 +804,10 @@ async def test_webui_fork_copies_conversation(tmp_path: Path, client_factory) ->
 
     app = _make_app(tmp_path, webui_enabled=True, agent=_StreamingAgent())
     client = await client_factory(app)
-    resp = await client.post(
+    resp = await _browser_post(
+        client,
         "/app/session/fork",
         data={"session": "webui:default"},
-        cookies=_auth_cookies(),
         allow_redirects=False,
     )
     assert resp.status == 302
@@ -691,6 +838,25 @@ async def test_webui_chat_renders_fork_button(tmp_path: Path, client_factory) ->
     assert 'id="scroll-latest"' in body
 
 
+async def test_webui_delete_confirmation_quotes_localized_text(
+    tmp_path, client_factory, monkeypatch
+):
+    from hahobot.gateway.webui import app as webui
+
+    app = _make_app(tmp_path, webui_enabled=True)
+    sm = SessionManager(tmp_path / "workspace")
+    sm.save(sm.get_or_create("webui:example"))
+    original = webui._t
+    label = """Delete the team's "notes"?"""
+    monkeypatch.setattr(
+        webui, "_t", lambda req, key: label if key == "webui_delete_confirm" else original(req, key)
+    )
+    client = await client_factory(app)
+    page = await client.get("/app", cookies=_auth_cookies())
+    match = re.search(r"""onsubmit='return confirm\((.*?)\);'""", await page.text())
+    assert match and json.loads(unescape(match[1])) == label
+
+
 # --- Phase 4b: voice input (transcription) --------------------------------
 
 
@@ -703,7 +869,7 @@ async def test_webui_transcribe_not_configured(tmp_path: Path, client_factory) -
 
     form = FormData()
     form.add_field("audio", b"fakeaudio", filename="v.webm", content_type="audio/webm")
-    resp = await client.post("/app/transcribe", data=form, cookies=_auth_cookies())
+    resp = await _browser_post(client, "/app/transcribe", data=form)
     assert resp.status == 503
     body = await resp.json()
     assert body["error"] == "transcription_not_configured"
@@ -711,8 +877,28 @@ async def test_webui_transcribe_not_configured(tmp_path: Path, client_factory) -
 
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
 @pytest.mark.asyncio
-async def test_webui_transcribe_success(tmp_path: Path, client_factory, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "audio_size, trailing, expected_status", [(8192, "", 200), (8193, "", 413), (8192, "x", 413)]
+)
+async def test_webui_transcribe_size_limit(
+    tmp_path: Path,
+    client_factory,
+    monkeypatch,
+    audio_size: int,
+    trailing: str,
+    expected_status: int,
+) -> None:
+    from hahobot.gateway.webui import app as webui
+
+    audio = b"a" * audio_size
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    monkeypatch.setattr(webui, "_MAX_TRANSCRIPTION_BYTES", 8192)
+    monkeypatch.setattr(webui.tempfile, "tempdir", str(uploads))
+    transcribed = []
+
     async def _fake_transcribe(self, file_path):
+        transcribed.append(Path(file_path).read_bytes())
         return "hello from voice"
 
     monkeypatch.setattr(
@@ -724,11 +910,18 @@ async def test_webui_transcribe_success(tmp_path: Path, client_factory, monkeypa
     from aiohttp import FormData
 
     form = FormData()
-    form.add_field("audio", b"fakeaudio", filename="v.webm", content_type="audio/webm")
-    resp = await client.post("/app/transcribe", data=form, cookies=_auth_cookies())
-    assert resp.status == 200
-    body = await resp.json()
-    assert body["text"] == "hello from voice"
+    form.add_field("audio", audio, filename="v.webm", content_type="audio/webm")
+    if trailing:
+        form.add_field("note", trailing)
+    resp = await _browser_post(client, "/app/transcribe", data=form)
+    assert resp.status == expected_status
+    assert list(uploads.iterdir()) == []
+    if expected_status == 200:
+        assert await resp.json() == {"text": "hello from voice"}
+        assert transcribed == [audio]
+    else:
+        assert await resp.json() == {"error": "upload_too_large"}
+        assert transcribed == []
 
 
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
@@ -737,8 +930,8 @@ async def test_webui_transcribe_requires_auth(tmp_path: Path, client_factory) ->
     app = _make_app(tmp_path, webui_enabled=True, agent=_StreamingAgent())
     client = await client_factory(app)
     resp = await client.post("/app/transcribe", data={"x": "1"}, allow_redirects=False)
-    assert resp.status == 302
-    assert resp.headers["Location"].startswith("/admin/login")
+    assert resp.status == 401
+    assert await resp.json() == {"error": "unauthorized"}
 
 
 # --- admin chrome unified with the WebUI topbar ---------------------------
@@ -853,6 +1046,7 @@ async def test_webui_refresh_renders_persisted_media(tmp_path: Path, client_fact
         media=[
             str(image),
             str(document),
+            str(workspace / "out" / "diagram.svg"),
             "https://cdn.example.com/remote.webp?sig=1",
             "https://cdn.example.com/archive.zip",
             str(outside),
@@ -871,6 +1065,8 @@ async def test_webui_refresh_renders_persisted_media(tmp_path: Path, client_fact
     assert 'src="https://cdn.example.com/remote.webp?sig=1"' in body
     assert 'href="/app/media/reports/result.pdf"' in body
     assert ">result.pdf</a>" in body
+    assert 'href="/app/media/diagram.svg"' in body
+    assert 'src="/app/media/diagram.svg"' not in body
     assert 'href="https://cdn.example.com/archive.zip"' in body
     assert ">archive.zip</a>" in body
     assert "secret.png" not in body
@@ -890,9 +1086,25 @@ async def test_webui_media_serves_and_guards(tmp_path: Path, client_factory) -> 
     ok = await client.get("/app/media/pic.png", cookies=_auth_cookies())
     assert ok.status == 200
     assert await ok.read() == b"imgdata"
+    assert ok.content_type == "image/png"
+    assert "Content-Disposition" not in ok.headers
+    assert ok.headers["Content-Security-Policy"] == "default-src 'none'; sandbox"
+    assert ok.headers["X-Content-Type-Options"] == "nosniff"
+
+    for extension in ("SVG", "html", "htm", "xml", "js", "pdf"):
+        name = f"example.{extension}"
+        (workspace / "out" / name).write_bytes(b"ordinary fixture")
+        download = await client.get(f"/app/media/{name}", cookies=_auth_cookies())
+        assert download.status == 200
+        assert await download.read() == b"ordinary fixture"
+        assert download.headers["Content-Disposition"] == "attachment"
+        assert download.content_type == "application/octet-stream"
+        assert download.headers["Content-Security-Policy"] == ok.headers["Content-Security-Policy"]
+        assert download.headers["X-Content-Type-Options"] == "nosniff"
 
     missing = await client.get("/app/media/nope.png", cookies=_auth_cookies())
     assert missing.status == 404
+    assert missing.headers["Content-Security-Policy"] == ok.headers["Content-Security-Policy"]
 
     # path traversal outside workspace/out is rejected
     traversal = await client.get("/app/media/../secret.txt", cookies=_auth_cookies())
@@ -1098,10 +1310,10 @@ async def test_webui_schedule_creates_bound_reminder(tmp_path: Path, client_fact
     body = await (await client.get("/app", cookies=_auth_cookies())).text()
     assert 'action="/app/schedule"' in body
 
-    resp = await client.post(
+    resp = await _browser_post(
+        client,
         "/app/schedule",
         data={"session": "webui:default", "delay": "5", "message": "stand up"},
-        cookies=_auth_cookies(),
         allow_redirects=False,
     )
     assert resp.status == 302
@@ -1127,9 +1339,7 @@ async def test_webui_schedule_ignores_bad_input(tmp_path: Path, client_factory) 
         {"session": "webui:default", "delay": "5", "message": ""},
         {"session": "webui:default", "delay": "0", "message": "x"},
     ):
-        resp = await client.post(
-            "/app/schedule", data=data, cookies=_auth_cookies(), allow_redirects=False
-        )
+        resp = await _browser_post(client, "/app/schedule", data=data, allow_redirects=False)
         assert resp.status == 302
     assert cron.jobs == []
 
@@ -1147,10 +1357,10 @@ async def test_webui_session_delete_removes_and_stays_on_current(
 
     app = _make_app(tmp_path, webui_enabled=True, agent=_StreamingAgent())
     client = await client_factory(app)
-    resp = await client.post(
+    resp = await _browser_post(
+        client,
         "/app/session/delete",
         data={"session": "webui:other", "current": "webui:default"},
-        cookies=_auth_cookies(),
         allow_redirects=False,
     )
     assert resp.status == 302
@@ -1177,10 +1387,10 @@ async def test_webui_session_delete_current_falls_back_to_default(
 
     app = _make_app(tmp_path, webui_enabled=True, agent=_StreamingAgent())
     client = await client_factory(app)
-    resp = await client.post(
+    resp = await _browser_post(
+        client,
         "/app/session/delete",
         data={"session": "webui:foo", "current": "webui:foo"},
-        cookies=_auth_cookies(),
         allow_redirects=False,
     )
     assert resp.status == 302

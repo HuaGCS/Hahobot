@@ -35,6 +35,7 @@
       </div>
       {% if ready %}
       <form method="post" action="/admin/memory/shared/preview" class="stack">
+        {{ csrf_field }}
         <input type="hidden" name="form_token" value="{{ preview_token }}">
         <label class="field">
           <span class="label">{{ persona_label }}</span>
@@ -125,6 +126,7 @@
 
       {% if allow_apply %}
       <form method="post" action="/admin/memory/shared/apply" class="actions" data-confirm="{{ apply_confirm }}">
+        {{ csrf_field }}
         <input type="hidden" name="form_token" value="{{ apply_token }}">
         <input type="hidden" name="persona" value="{{ selected_persona }}">
         <input type="hidden" name="plan_fingerprint" value="{{ plan_fingerprint }}">

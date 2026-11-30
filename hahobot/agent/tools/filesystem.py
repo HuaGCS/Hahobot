@@ -22,6 +22,8 @@ def _resolve_path(
     workspace: Path | None = None,
     allowed_dir: Path | None = None,
     extra_allowed_dirs: list[Path] | None = None,
+    *,
+    for_write: bool = False,
 ) -> Path:
     """Resolve path against workspace (if relative) and enforce directory restriction."""
     p = Path(path).expanduser()
@@ -30,7 +32,12 @@ def _resolve_path(
     resolved = p.resolve()
     if allowed_dir:
         media_path = get_media_dir().resolve()
-        all_dirs = [allowed_dir] + [media_path] + (extra_allowed_dirs or [])
+        all_dirs = [allowed_dir]
+        if for_write:
+            if resolved.is_relative_to(media_path):
+                raise PermissionError(f"Media directory is read-only: {path}")
+        else:
+            all_dirs.extend([media_path, *(extra_allowed_dirs or [])])
         if not any(_is_under(resolved, d) for d in all_dirs):
             raise PermissionError(f"Path {path} is outside allowed directory {allowed_dir}")
     return resolved
@@ -61,7 +68,7 @@ class _FsTool(Tool):
         return _resolve_path(path, self._workspace, self._allowed_dir, self._extra_allowed_dirs)
 
     def _resolve_write_target(self, path: str) -> Path:
-        target = self._resolve(path)
+        target = _resolve_path(path, self._workspace, self._allowed_dir, for_write=True)
         try:
             mode = target.stat().st_mode
         except FileNotFoundError:

@@ -1515,7 +1515,8 @@ NAS 场景建议通过 Tailscale 私网地址配合 HTTPS 暴露服务（或使�
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
-| `tools.restrictToWorkspace` | `false` | 把 shell、读写文件、列目录等工具限制在 workspace 内 |
+| `tools.restrictToWorkspace` | `false` | 文件工具可写 workspace，可读入站媒体。即使入站媒体目录在 workspace 内，它仍然只读 |
+| `tools.exec.sandbox` | `""` | Linux 下设为 `"bwrap"` 后直接启动沙箱，隔离 PID 和 IPC，并以最小环境执行命令 |
 | `tools.exec.enable` | `true` | 关闭后不注册 shell 工具 |
 | `tools.exec.confirmationMode` | `"model"` | shell 确认策略：`always` 每步确认、`model` 由模型逐条判断、`allow` 全部允许 |
 | `tools.exec.pathAppend` | `""` | 给 shell 额外追加 PATH |
@@ -1552,6 +1553,7 @@ allowlist、SSRF 检查、workspace 边界、超时或 sandbox；真正执行前
 - 页面路径是同一个 gateway 进程下的 `/admin`
 - `gateway.admin.enabled=false` 时，`/admin` 直接返回 `404`
 - 开启后必须输入 `authKey` 才能进入
+- Admin 和聊天页的表单均携带 CSRF 令牌，浏览器的 WebSocket 连接需与页面同源
 - 页面默认中文，可切换英文，并且会自动跟随系统亮/暗主题
 - 在 admin 配置页保存后，当前实例会立即强制重载支持热更新的运行时配置
 - admin 页面处理的是当前实例自己的 `config.json` 和当前运行 workspace 下的 persona 文件
@@ -1567,11 +1569,12 @@ allowlist、SSRF 检查、workspace 边界、超时或 sandbox；真正执行前
 - **与 admin 共用登录态**：必须先开启 `gateway.admin` 并设置 `authKey` 才可访问，没有单独的 WebUI 密钥；
   未登录时跳转到 `/admin/login`
 - 聊天仅限 `webui:*` 会话键，绝不会把消息写进某个真实渠道（如 Telegram）的会话
-- 支持内联媒体：生成的图片经 `/app/media/...` 从 `workspace/out` 提供并在气泡内展示；刷新后会从
+- PNG、JPEG、GIF、WebP 和 BMP 经 `/app/media/...` 从 `workspace/out` 提供并在气泡内展示，SVG 等其他本地文件以附件下载。刷新后会从
   持久化历史恢复图片/文件以及只有媒体没有文本的消息，同时继续拒绝工作区外路径和非 HTTP(S) URL；聊天区带人格选择器，
   切换时通过 WS 发送 `/persona set <name>`（复用既有命令路由）
 - 带实时工作检查点面板（读取会话 `working_checkpoint`），以及语音输入（麦克风 → `/app/transcribe`，
-  复用已配置的转写 provider：`channels.transcriptionProvider` + `providers.openai`/`groq` 的 key）
+  复用已配置的转写 provider：`channels.transcriptionProvider` + `providers.openai`/`groq` 的 key）。
+  转写需要登录，每次上传的 multipart 字段内容合计上限为 25 MiB
 - 支持会话分叉（`/app/session/fork` 复制当前会话为新分支）、回到最新按钮与移动端自适应布局
 - 支持断线恢复：按会话把输入草稿保存在浏览器 session storage 中，离线/重连期间禁用发送，使用有界
   指数退避重连，并通过 request-id 回执重新附着到仍在执行的 turn，避免重复提交同一条消息
@@ -1615,8 +1618,7 @@ allowlist、SSRF 检查、workspace 边界、超时或 sandbox；真正执行前
 - 保存后，admin 会把“需重启”字段与当前进程启动时的配置基线比较，列出真正发生变化的字段路径；
   gateway / agent / provider / channel 类变更可直接点击“重启当前 gateway”，而 `api.*` / `a2a.*`
   会单独显示 `hahobot serve --config ...` 命令，避免误重启错误的进程；将字段改回启动值后提示会自动消失
-- 主配置与 admin 保存都通过保留权限的临时文件 + fsync + 原子替换完成，中断写入不会留下被截断的
-  `config.json`
+- 主配置、Admin 和插件初始化都通过临时文件、fsync 和原子替换保存 `config.json`。POSIX 文件权限上限为 `0600`，保留已有的更严所有者权限
 - 编辑当前 runtime workspace 下 persona 的 `SOUL.md`、`USER.md`、可选 `PROFILE.md`、可选 `INSIGHTS.md`、`STYLE.md`、`LORE.md`
 - 编辑 persona 的 `VOICE.json`
 - 可视化编辑 persona 的 companion scene 字段，例如 `/scene` 的默认参考图、分场景参考图、prompt 覆盖和配文覆盖

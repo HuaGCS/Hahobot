@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import hmac
-import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -23,7 +21,6 @@ from hahobot.agent.memory_shared_backfill import (
 from hahobot.agent.personas import list_personas, resolve_persona_name
 from hahobot.config.schema import SharedMemoryConfig
 from hahobot.gateway.admin.base import (
-    _admin_auth_key,
     _current_config_path,
     _load_current_config,
     _page,
@@ -31,10 +28,8 @@ from hahobot.gateway.admin.base import (
     _runtime_workspace,
     _t,
 )
-from hahobot.gateway.admin.constants import _ADMIN_COOKIE, _LEGACY_ADMIN_COOKIE
+from hahobot.gateway.admin.security import _build_form_token, _is_valid_form_token
 
-_FORM_TOKEN_TTL_SECONDS = 15 * 60
-_FORM_TOKEN_CLOCK_SKEW_SECONDS = 5
 _PREVIEW_TOKEN_PURPOSE = "shared-memory-backfill-preview"
 _APPLY_TOKEN_PURPOSE = "shared-memory-backfill-apply"
 
@@ -60,77 +55,6 @@ _RESULT_KEYS = {
     "partial": "admin_memory_shared_result_partial",
     "queued": "admin_memory_shared_result_queued",
 }
-
-
-def _session_cookie(request: web.Request) -> str:
-    return request.cookies.get(_ADMIN_COOKIE) or request.cookies.get(_LEGACY_ADMIN_COOKIE, "")
-
-
-def _form_token_payload(
-    request: web.Request,
-    *,
-    purpose: str,
-    binding: str,
-    expires_at: int,
-) -> bytes:
-    return (
-        f"hahobot-admin-form-v1\0{purpose}\0{binding}\0{expires_at}\0{_session_cookie(request)}"
-    ).encode()
-
-
-def _build_form_token(
-    request: web.Request,
-    *,
-    purpose: str,
-    binding: str = "",
-) -> str:
-    """Build a short-lived action token tied to the authenticated admin session."""
-    expires_at = int(time.time()) + _FORM_TOKEN_TTL_SECONDS
-    signature = hmac.new(
-        _admin_auth_key(request).encode("utf-8"),
-        _form_token_payload(
-            request,
-            purpose=purpose,
-            binding=binding,
-            expires_at=expires_at,
-        ),
-        hashlib.sha256,
-    ).hexdigest()
-    return f"{expires_at}.{signature}"
-
-
-def _is_valid_form_token(
-    request: web.Request,
-    token: str,
-    *,
-    purpose: str,
-    binding: str = "",
-) -> bool:
-    """Validate one action-scoped form token without server-side token storage."""
-    expires_raw, separator, signature = token.partition(".")
-    if not separator or not signature:
-        return False
-    try:
-        expires_at = int(expires_raw)
-    except ValueError:
-        return False
-    now = int(time.time())
-    if (
-        expires_at < now
-        or expires_at > now + _FORM_TOKEN_TTL_SECONDS + _FORM_TOKEN_CLOCK_SKEW_SECONDS
-    ):
-        return False
-    expected = hmac.new(
-        _admin_auth_key(request).encode("utf-8"),
-        _form_token_payload(
-            request,
-            purpose=purpose,
-            binding=binding,
-            expires_at=expires_at,
-        ),
-        hashlib.sha256,
-    ).hexdigest()
-    return hmac.compare_digest(signature, expected)
 
 
 def _backfill_ready(config: SharedMemoryConfig) -> bool:

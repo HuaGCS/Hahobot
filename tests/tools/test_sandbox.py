@@ -21,6 +21,9 @@ class TestBwrapBackend:
         assert tokens[0] == "bwrap"
         assert "--new-session" in tokens
         assert "--die-with-parent" in tokens
+        assert "--clearenv" in tokens
+        assert "--unshare-pid" in tokens
+        assert "--unshare-ipc" in tokens
         assert "--ro-bind" in tokens
         assert "--proc" in tokens
         assert "--dev" in tokens
@@ -45,6 +48,16 @@ class TestBwrapBackend:
         tmpfs_indices = [i for i, t in enumerate(tokens) if t == "--tmpfs"]
         tmpfs_targets = {tokens[i + 1] for i in tmpfs_indices}
         assert str(ws.parent) in tmpfs_targets
+
+    def test_top_level_workspace_does_not_mask_root(self):
+        tokens = _parse(wrap_command("bwrap", "pwd", "/workspace", "/workspace"))
+        assert "/" not in [tokens[i + 1] for i, token in enumerate(tokens) if token == "--tmpfs"]
+        index = tokens.index("--bind")
+        assert tokens[index + 1 : index + 3] == ["/workspace", "/workspace"]
+
+    def test_root_is_not_a_workspace(self):
+        with pytest.raises(ValueError, match="filesystem root"):
+            wrap_command("bwrap", "pwd", "/", "/")
 
     def test_cwd_inside_workspace(self, tmp_path):
         ws = tmp_path / "project"
@@ -104,9 +117,12 @@ class TestBwrapBackend:
         result = wrap_command("bwrap", "ls", ws, ws)
         tokens = _parse(result)
 
-        try_indices = [i for i, t in enumerate(tokens) if t == "--ro-bind-try"]
-        try_pairs = {(tokens[i + 1], tokens[i + 2]) for i in try_indices}
-        assert (str(fake_media), str(fake_media)) in try_pairs
+        ro_indices = [i for i, t in enumerate(tokens) if t == "--ro-bind"]
+        assert any(
+            tokens[i + 1 : i + 3] == [str(fake_media), str(fake_media)]
+            and i > tokens.index("--bind")
+            for i in ro_indices
+        )
 
 
 class TestUnknownBackend:

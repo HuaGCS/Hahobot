@@ -14,6 +14,7 @@ from multidict import MultiDict, MultiDictProxy
 from hahobot.config.loader import save_config
 from hahobot.config.schema import Config, SharedMemoryConfig
 from hahobot.gateway.admin import memory as memory_admin
+from hahobot.gateway.admin import security
 from hahobot.gateway.http import create_http_app
 
 
@@ -413,23 +414,23 @@ def test_shared_memory_admin_form_token_is_session_action_binding_and_expiry_sco
         headers={"Cookie": "hahobot_admin_session=session-a"},
         app=app,
     )
-    monkeypatch.setattr(memory_admin, "_admin_auth_key", lambda _request: "admin-secret")
-    monkeypatch.setattr(memory_admin.time, "time", lambda: 1_000.0)
-    token = memory_admin._build_form_token(request, purpose="apply", binding="default\0digest")
+    monkeypatch.setattr(security, "_admin_auth_key", lambda _request: "admin-secret")
+    monkeypatch.setattr(security.time, "time", lambda: 1_000.0)
+    token = security._build_form_token(request, purpose="apply", binding="default\0digest")
 
-    assert memory_admin._is_valid_form_token(
+    assert security._is_valid_form_token(
         request,
         token,
         purpose="apply",
         binding="default\0digest",
     )
-    assert not memory_admin._is_valid_form_token(
+    assert not security._is_valid_form_token(
         request,
         token,
         purpose="preview",
         binding="default\0digest",
     )
-    assert not memory_admin._is_valid_form_token(
+    assert not security._is_valid_form_token(
         request,
         token,
         purpose="apply",
@@ -441,14 +442,14 @@ def test_shared_memory_admin_form_token_is_session_action_binding_and_expiry_sco
         headers={"Cookie": "hahobot_admin_session=session-b"},
         app=app,
     )
-    assert not memory_admin._is_valid_form_token(
+    assert not security._is_valid_form_token(
         other_session,
         token,
         purpose="apply",
         binding="default\0digest",
     )
-    monkeypatch.setattr(memory_admin.time, "time", lambda: 2_000.0)
-    assert not memory_admin._is_valid_form_token(
+    monkeypatch.setattr(security.time, "time", lambda: 2_000.0)
+    assert not security._is_valid_form_token(
         request,
         token,
         purpose="apply",

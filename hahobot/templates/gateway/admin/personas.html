@@ -11,6 +11,7 @@
     <strong>{{ create_persona_title }}</strong>
     <p class="muted">{{ create_persona_desc_html }}</p>
     <form method="post" action="/admin/personas/new" class="stack">
+      {{ csrf_field }}
       <label class="field">
         <span class="label">{{ persona_name_label }}</span>
         <input type="text" name="name" placeholder="Aria" required>

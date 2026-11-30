@@ -6,6 +6,7 @@ platform-specific binaries (all subprocess calls are mocked).
 """
 
 import asyncio
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -281,26 +282,67 @@ class TestSandboxPlatform:
         assert "bwrap" not in spawned_cmd
 
     @pytest.mark.asyncio
-    async def test_bwrap_applied_on_unix(self):
-        """On Unix, sandbox wrapping should still happen normally."""
+    async def test_bwrap_applied_on_unix(self, tmp_path, monkeypatch):
         mock_proc = AsyncMock()
         mock_proc.communicate.return_value = (b"sandboxed", b"")
         mock_proc.returncode = 0
+        media = tmp_path / "media"
+        media.mkdir()
+        monkeypatch.setattr("hahobot.agent.tools.sandbox.get_media_dir", lambda: media)
+        monkeypatch.setenv("HOME", "/fixture/home")
+        monkeypatch.setenv("PATH", "/fixture/bin")
+        monkeypatch.setenv("EXAMPLE_ALLOWED", "sample value")
+        monkeypatch.setenv("EXAMPLE_UNLISTED", "other value")
+        guest = {}
+
+        async def capture(*args, **kwargs):
+            assert args[0] == "bwrap"
+            assert kwargs["env"] == {"PATH": "/usr/local/bin:/usr/bin:/bin"}
+            assert kwargs["cwd"] == str(tmp_path)
+            assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
+            assert kwargs["start_new_session"] is True
+            assert args.index("--clearenv") < args.index("--args")
+            assert "sample value" not in args
+            assert "/fixture/bin" not in args
+            assert args[args.index("--") + 1 :] == (
+                "sh",
+                "-c",
+                'export PATH="$PATH:$HAHOBOT_PATH_APPEND"; ls',
+            )
+            fd = int(args[args.index("--args") + 1])
+            assert kwargs["pass_fds"] == (fd,)
+            with os.fdopen(os.dup(fd), "rb") as options:
+                fields = options.read().decode().split("\x00")[:-1]
+            for start in range(0, len(fields), 3):
+                flag, key, value = fields[start : start + 3]
+                assert flag == "--setenv"
+                guest[key] = value
+            return mock_proc
 
         with (
             patch("hahobot.agent.tools.shell._IS_WINDOWS", False),
-            patch(
-                "hahobot.agent.tools.shell.wrap_command", return_value="bwrap -- sh -c ls"
-            ) as mock_wrap,
-            patch.object(ExecTool, "_spawn", return_value=mock_proc) as mock_spawn,
-            patch.object(ExecTool, "_guard_command", return_value=None),
+            patch("asyncio.create_subprocess_exec", side_effect=capture),
         ):
-            tool = ExecTool(sandbox="bwrap", working_dir="/workspace")
-            await tool.execute(command="ls")
+            tool = ExecTool(
+                sandbox="bwrap",
+                working_dir=str(tmp_path),
+                allowed_env_keys=["EXAMPLE_ALLOWED"],
+                path_append="/workspace/bin with spaces",
+            )
+            assert "sandboxed" in await tool.execute(command="ls")
 
-        mock_wrap.assert_called_once()
-        spawned_cmd = mock_spawn.call_args[0][0]
-        assert "bwrap" in spawned_cmd
+        assert set(guest) == {
+            "PATH",
+            "HOME",
+            "LANG",
+            "TERM",
+            "EXAMPLE_ALLOWED",
+            "HAHOBOT_PATH_APPEND",
+        }
+        assert guest["HOME"] == "/tmp"
+        assert guest["PATH"] == "/usr/local/bin:/usr/bin:/bin"
+        assert guest["EXAMPLE_ALLOWED"] == "sample value"
+        assert guest["HAHOBOT_PATH_APPEND"] == "/workspace/bin with spaces"
 
 
 # ---------------------------------------------------------------------------

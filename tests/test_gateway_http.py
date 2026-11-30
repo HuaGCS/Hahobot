@@ -1,8 +1,9 @@
 import json
 import re
+import sys
 import time
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import web
@@ -12,10 +13,37 @@ from multidict import MultiDict, MultiDictProxy
 import hahobot.gateway.admin as admin_mod
 from hahobot.config.loader import save_config
 from hahobot.config.schema import Config
+from hahobot.gateway.admin.security import _request_is_https, _require_same_origin
 from hahobot.gateway.http import create_http_app
 from hahobot.gateway.runtime_status import GatewayRuntimeStatusTracker
 from hahobot.heartbeat.service import HeartbeatService
 from hahobot.session.manager import SessionManager
+
+
+@pytest.mark.parametrize(
+    ("scheme", "peer", "forwarded", "secure"),
+    [
+        ("https", "192.0.2.1", None, True),
+        ("http", "127.0.0.1", "https", True),
+        ("http", "::1", "https", True),
+        ("http", "::1", "https,http", False),
+        ("http", "192.0.2.1", "https", False),
+        ("http", "127.0.0.1", None, False),
+    ],
+)
+def test_browser_external_scheme_uses_tls_or_local_proxy(scheme, peer, forwarded, secure):
+    headers = {"Host": "dashboard.example:443", "Origin": "https://DASHBOARD.example"}
+    if forwarded:
+        headers["X-Forwarded-Proto"] = forwarded
+    request = make_mocked_request("GET", "/admin", headers=headers).clone(
+        scheme=scheme, remote=peer
+    )
+    assert _request_is_https(request) is secure
+    if secure:
+        _require_same_origin(request)
+    else:
+        with pytest.raises(web.HTTPForbidden):
+            _require_same_origin(request)
 
 
 def test_gateway_admin_config_parses_camel_case() -> None:
@@ -823,7 +851,9 @@ async def test_gateway_admin_hermes_style_pages_render_sessions_skills_and_cron(
 
 
 @pytest.mark.asyncio
-async def test_gateway_admin_login_sets_hahobot_and_legacy_cookie_names(tmp_path: Path) -> None:
+async def test_gateway_admin_login_sets_hahobot_and_expires_legacy_cookie_names(
+    tmp_path: Path,
+) -> None:
     config_path = tmp_path / "config.json"
     workspace = tmp_path / "workspace"
     config = Config()
@@ -842,7 +872,7 @@ async def test_gateway_admin_login_sets_hahobot_and_legacy_cookie_names(tmp_path
 
     assert login.status == 302
     assert login.cookies["hahobot_admin_session"].value
-    assert login.cookies["nanobot_admin_session"].value
+    assert login.cookies["nanobot_admin_session"]["max-age"] == "0"
 
 
 @pytest.mark.asyncio
@@ -1002,7 +1032,7 @@ async def test_gateway_admin_accepts_legacy_cookie_names(tmp_path: Path) -> None
     app = create_http_app(config_path=config_path, workspace=workspace)
 
     login_page = await _call_route(app, "GET", "/admin/login?lang=en")
-    assert login_page.cookies["nanobot_admin_lang"].value == "en"
+    assert login_page.cookies["nanobot_admin_lang"]["max-age"] == "0"
 
     login = await _call_route(
         app,
@@ -1011,7 +1041,7 @@ async def test_gateway_admin_accepts_legacy_cookie_names(tmp_path: Path) -> None
         cookies={"nanobot_admin_lang": "en"},
         data={"auth_key": "secret-key", "next": "/admin"},
     )
-    session_cookie = login.cookies["nanobot_admin_session"].value
+    session_cookie = login.cookies["hahobot_admin_session"].value
 
     config_page = await _call_route(
         app,
@@ -1764,6 +1794,65 @@ async def test_gateway_admin_persona_editor_updates_files(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_gateway_admin_persona_invalid_voice_preserves_all_files(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    config_path = tmp_path / "config.json"
+    config = Config()
+    config.gateway.admin.enabled = True
+    config.gateway.admin.auth_key = "test-key"
+    save_config(config, config_path)
+    app = create_http_app(config_path=config_path, workspace=workspace)
+    login = await _call_route(app, "POST", "/admin/login", data={"auth_key": "test-key"})
+    workspace.mkdir(exist_ok=True)
+    (workspace / "SOUL.md").write_bytes(b"keep original\r\n")
+    (workspace / "STYLE.md").write_bytes(b"keep optional\n")
+
+    resp = await _call_route(
+        app,
+        "POST",
+        "/admin/personas/default",
+        cookies={"hahobot_admin_session": login.cookies["hahobot_admin_session"].value},
+        data={"soul_md": "changed soul", "voice_json": "[]"},
+    )
+
+    assert resp.status == 200
+    assert "changed soul" in resp.text
+    assert (workspace / "SOUL.md").read_bytes() == b"keep original\r\n"
+    assert (workspace / "STYLE.md").read_bytes() == b"keep optional\n"
+    assert not (workspace / "USER.md").exists()
+    assert not (workspace / "VOICE.json").exists()
+
+
+def test_persona_file_changes_roll_back_replacements_creations_and_deletions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hahobot.gateway.admin.personas import _save_persona_files
+
+    soul = tmp_path / "SOUL.md"
+    soul.write_bytes(b"original\r\n")
+    style = tmp_path / "STYLE.md"
+    style.write_text("retained style", encoding="utf-8")
+    style.chmod(0o600)
+    voice = tmp_path / "VOICE.json"
+    replace = Path.replace
+
+    def fail_voice_replace(self: Path, target: Path):
+        if target == voice:
+            raise OSError("simulated write failure")
+        return replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_voice_replace)
+    with pytest.raises(OSError, match="simulated write failure"):
+        _save_persona_files(tmp_path, {soul: "new soul", style: "", voice: "{}"})
+
+    assert set(tmp_path.iterdir()) == {soul, style}
+    assert soul.read_bytes() == b"original\r\n"
+    assert style.read_text(encoding="utf-8") == "retained style"
+    if sys.platform != "win32":
+        assert style.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.asyncio
 async def test_gateway_admin_persona_scene_editor_shows_validation_error_and_preserves_input(
     tmp_path: Path,
 ) -> None:
@@ -1974,12 +2063,8 @@ async def test_gateway_admin_persona_scene_template_save_invalid_name_preserves_
     config.tools.image_gen.api_key = "preview-key"
     save_config(config, config_path)
 
-    async def _fake_execute(self, **kwargs):
-        path = self._default_output_dir() / "admin_preview.png"
-        path.write_bytes(b"\x89PNG\r\n\x1a\npreview")
-        return f"Image generated successfully.\nFile path: {path}\n\nNext step: send it."
-
-    monkeypatch.setattr(admin_mod.ImageGenTool, "execute", _fake_execute)
+    generate = AsyncMock()
+    monkeypatch.setattr(admin_mod.ImageGenTool, "execute", generate)
 
     app = create_http_app(config_path=config_path, workspace=workspace)
     login = await _call_route(
@@ -2021,7 +2106,7 @@ async def test_gateway_admin_persona_scene_template_save_invalid_name_preserves_
     assert 'name="scene_name" value="bad name!"' in save_resp.text
     assert "Keep it close and quiet." in save_resp.text
     assert "{persona} stayed nearby." in save_resp.text
-    assert "admin_preview.png" in save_resp.text
+    generate.assert_not_awaited()
 
 
 @pytest.mark.asyncio

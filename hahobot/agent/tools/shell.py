@@ -20,7 +20,7 @@ from hahobot.agent.tools.exec_approval import (
     ExecApprovalStore,
     PendingExecRequest,
 )
-from hahobot.agent.tools.sandbox import wrap_command
+from hahobot.agent.tools.sandbox import SANDBOX_SYSTEM_PATH, spawn_sandbox
 from hahobot.agent.tools.schema import (
     BooleanSchema,
     IntegerSchema,
@@ -382,17 +382,6 @@ class ExecTool(Tool):
         cwd: str,
         timeout: int | None,
     ) -> str:
-        if self.sandbox:
-            if _IS_WINDOWS:
-                logger.warning(
-                    "Sandbox '{}' is not supported on Windows; running unsandboxed",
-                    self.sandbox,
-                )
-            else:
-                workspace = self.working_dir or cwd
-                command = wrap_command(self.sandbox, command, workspace, cwd)
-                cwd = str(Path(workspace).resolve())
-
         effective_timeout = min(timeout or self.timeout, self._MAX_TIMEOUT)
         env = self._build_env()
 
@@ -405,7 +394,17 @@ class ExecTool(Tool):
 
         process: asyncio.subprocess.Process | None = None
         try:
-            process = await self._spawn(command, cwd, env)
+            if self.sandbox and not _IS_WINDOWS:
+                process = await spawn_sandbox(
+                    self.sandbox, command, self.working_dir or cwd, cwd, env
+                )
+            else:
+                if self.sandbox:
+                    logger.warning(
+                        "Sandbox '{}' is not supported on Windows; running unsandboxed",
+                        self.sandbox,
+                    )
+                process = await self._spawn(command, cwd, env)
 
             try:
                 stdout, stderr = await asyncio.wait_for(
@@ -630,8 +629,9 @@ class ExecTool(Tool):
     def _build_env(self) -> dict[str, str]:
         """Build a minimal environment for subprocess execution.
 
-        On Unix, only HOME/LANG/TERM are passed; ``bash -l`` sources the
-        user's profile which sets PATH and other essentials.
+        Ordinary Unix exec starts a login shell with HOME/LANG/TERM/PATH.
+        Sandboxed exec uses a private temporary HOME and system PATH by
+        default. Only explicitly configured extra variables are forwarded.
 
         On Windows, ``cmd.exe`` has no login-profile mechanism, so a curated
         set of system variables (including PATH) is forwarded.  API keys and
@@ -661,14 +661,15 @@ class ExecTool(Tool):
                 if value is not None:
                     env[key] = value
             return env
-        home = os.environ.get("HOME", "/tmp")
         env = {
-            "HOME": home,
+            "HOME": "/tmp" if self.sandbox else os.environ.get("HOME", "/tmp"),
             "LANG": os.environ.get("LANG", "C.UTF-8"),
             "TERM": os.environ.get("TERM", "dumb"),
             # Provide a fallback PATH for minimal/container environments where
             # bash -l may not source a profile that sets PATH.
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "PATH": SANDBOX_SYSTEM_PATH
+            if self.sandbox
+            else os.environ.get("PATH", SANDBOX_SYSTEM_PATH),
         }
         for key in self.allowed_env_keys:
             value = os.environ.get(key)

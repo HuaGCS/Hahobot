@@ -26,6 +26,7 @@
       <div class="muted"><code>{{ col_session_label }}: {{ row.session_key }}</code></div>
       <div class="muted"><code>{{ col_model_label }}: {{ row.model }}</code></div>
       <form method="post" action="/admin/subagents/{{ row.task_id }}/inject" class="stack">
+        {{ csrf_field }}
         <label class="field full">
           <span class="label">{{ col_inject_label }}</span>
           <textarea name="content" rows="3" placeholder="{{ inject_placeholder }}" required></textarea>
@@ -35,6 +36,7 @@
         </div>
       </form>
       <form method="post" action="/admin/subagents/{{ row.task_id }}/cancel" class="actions" onsubmit="return confirm('{{ cancel_confirm_label }}');">
+        {{ csrf_field }}
         <button type="submit" class="ghost">{{ cancel_button_label }}</button>
       </form>
     </article>

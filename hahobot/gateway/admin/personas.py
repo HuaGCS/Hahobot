@@ -5,10 +5,13 @@ from __future__ import annotations
 import base64
 import json
 import re
+import shutil
+from contextlib import ExitStack
 from dataclasses import dataclass
 from html import escape
 from importlib.resources import files as pkg_files
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import quote
 
@@ -55,7 +58,8 @@ from hahobot.gateway.admin.constants import (
     _LEGACY_USER_RELATIONSHIP_SECTION_TITLES,
     _SCENE_NAME_RE,
 )
-from hahobot.utils.helpers import detect_image_mime, ensure_dir
+from hahobot.gateway.admin.security import _csrf_field
+from hahobot.utils.helpers import _write_text_atomic, detect_image_mime
 
 
 @dataclass(frozen=True)
@@ -162,7 +166,7 @@ def _save_persona_scene_template(
         manifest.pop("scene_captions", None)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_pretty_json(manifest) + "\n" if manifest else "", encoding="utf-8")
+    _write_text_atomic(path, _pretty_json(manifest) + "\n" if manifest else "")
 
 
 async def _generate_persona_scene_preview(
@@ -220,15 +224,6 @@ async def _generate_persona_scene_preview(
         image_path=output_path,
         image_data_url=_scene_preview_image_data_url(output_path),
     )
-
-
-def _write_text_file(path: Path, content: str, *, optional: bool = False) -> None:
-    if optional and not content.strip():
-        if path.exists():
-            path.unlink()
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content.rstrip() + "\n" if content else "", encoding="utf-8")
 
 
 def _normalize_markdown_title(title: str) -> str:
@@ -393,24 +388,6 @@ def _migrate_legacy_user_sections(
         len(moved_profile),
         len(moved_insights),
     )
-
-
-def _write_json_file(
-    path: Path,
-    raw: str,
-    *,
-    object_required_message: str,
-    optional: bool = True,
-) -> None:
-    if optional and not raw.strip():
-        if path.exists():
-            path.unlink()
-        return
-    data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise ValueError(object_required_message)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_pretty_json(data) + "\n", encoding="utf-8")
 
 
 _PERSONA_MANIFEST_KNOWN_KEYS = (
@@ -615,20 +592,41 @@ def _persona_file_map(workspace: Path, persona: str) -> dict[str, Path]:
     }
 
 
-def _ensure_persona_scaffold(workspace: Path, persona: str) -> Path:
-    root = workspace if persona == DEFAULT_PERSONA else personas_root(workspace) / persona
-    ensure_dir(root)
-    ensure_dir(root / "memory")
-    ensure_dir(root / PERSONA_METADATA_DIRNAME)
-    for filename in ("SOUL.md", "USER.md"):
-        target = root / filename
-        if not target.exists():
-            target.write_text("", encoding="utf-8")
-    for filename in ("MEMORY.md", "HISTORY.md"):
-        target = root / "memory" / filename
-        if not target.exists():
-            target.write_text("", encoding="utf-8")
-    return root
+def _save_persona_files(root: Path, values: dict[Path, str]) -> None:
+    """Commit validated editor values, restoring earlier files if a later change fails."""
+    required = (root / "SOUL.md", root / "USER.md")
+    scaffold = (*required, root / "memory/MEMORY.md", root / "memory/HISTORY.md")
+    contents: dict[Path, str | None] = {path: "" for path in scaffold if not path.exists()}
+    for path, value in values.items():
+        if path in required or value.strip():
+            contents[path] = value.rstrip() + "\n" if value else ""
+        else:
+            contents[path] = None  # An empty optional field deletes its file.
+
+    with ExitStack() as scratch, ExitStack() as rollback:
+        for directory in (root, root / "memory", root / PERSONA_METADATA_DIRNAME):
+            if not directory.exists():
+                directory.mkdir(parents=True)
+                rollback.callback(directory.rmdir)
+        for path, content in contents.items():
+            backup = None
+            if path.exists() or path.is_symlink():
+                # A private sibling directory keeps rollback on the same filesystem and
+                # retains the original bytes, permissions and symlink on replacement.
+                backup_dir = scratch.enter_context(TemporaryDirectory(dir=path.parent))
+                backup = Path(backup_dir) / path.name
+                shutil.copy2(path, backup, follow_symlinks=False)
+            if content is None:
+                if backup is None:
+                    continue
+                path.unlink()
+            else:
+                _write_text_atomic(path, content)
+            if backup is None:
+                rollback.callback(path.unlink, missing_ok=True)
+            else:
+                rollback.callback(backup.replace, path)
+        rollback.pop_all()
 
 
 def _render_personas_page(
@@ -696,7 +694,7 @@ async def _admin_persona_create(request: web.Request) -> web.Response:
     if persona_dir.exists():
         raise _redirect(request, f"/admin/personas/{quote(normalized, safe='')}")
 
-    _ensure_persona_scaffold(_runtime_workspace(request), normalized)
+    _save_persona_files(persona_dir, {})
     raise _redirect(request, f"/admin/personas/{quote(normalized, safe='')}?saved=created")
 
 
@@ -866,6 +864,7 @@ def _render_persona_detail_page(
     def _scene_template_form_html() -> str:
         return f"""
           <form method="post" action="/admin/personas/{escape(persona)}/scene-template-save" class="stack">
+            {_csrf_field(request)}
             <input type="hidden" name="preview_scene_name" value="{escape(preview_form.get("scene_name", ""))}">
             <input type="hidden" name="preview_scene_brief" value="{escape(preview_form.get("scene_brief", ""))}">
             <div class="field-grid">
@@ -941,6 +940,7 @@ def _render_persona_detail_page(
               <div class="muted">{_th(request, "admin_persona_scene_preview_desc")}</div>
             </div>
             <form method="post" action="/admin/personas/{escape(persona)}/scene-preview" class="stack">
+              {_csrf_field(request)}
               <div class="field-grid">
                 <label class="field">
                   <span class="label">{escape(_t(request, "admin_persona_scene_preview_scene_label"))}</span>
@@ -1037,6 +1037,7 @@ def _render_persona_detail_page(
             </div>
             <div class="actions">
               <form method="post" action="/admin/personas/{escape(persona)}/migrate-user" class="inline-form">
+                {_csrf_field(request)}
                 <button type="submit" class="ghost">{escape(_t(request, "admin_button_migrate_persona_user"))}</button>
               </form>
             </div>
@@ -1258,23 +1259,12 @@ async def _admin_persona_scene_template_save(request: web.Request) -> web.Respon
             scene_prompt=template_form["scene_prompt"],
             scene_caption=template_form["scene_caption"],
         )
-    except ValueError as exc:
-        preview: PersonaScenePreview | None = None
-        try:
-            preview = await _generate_persona_scene_preview(
-                request,
-                persona=persona,
-                scene_name=preview_form["scene_name"],
-                scene_brief=preview_form["scene_brief"],
-            )
-        except Exception:
-            preview = None
+    except (ValueError, OSError) as exc:
         return _render_persona_detail_page(
             request,
             persona=persona,
             values=values,
             scene_preview_form=preview_form,
-            scene_preview=preview,
             scene_template_form=template_form,
             scene_template_error=_t(request, "admin_persona_scene_template_save_failed", error=exc),
             migration_preview=_legacy_user_migration_preview(
@@ -1323,24 +1313,14 @@ async def _admin_persona_submit(request: web.Request) -> web.Response:
                 line="{line}",
             ),
         )
-        _ensure_persona_scaffold(_runtime_workspace(request), persona)
-        _write_text_file(files["SOUL.md"], values["SOUL.md"], optional=False)
-        _write_text_file(files["USER.md"], values["USER.md"], optional=False)
-        _write_text_file(files["PROFILE.md"], values["PROFILE.md"], optional=True)
-        _write_text_file(files["INSIGHTS.md"], values["INSIGHTS.md"], optional=True)
-        _write_text_file(files["STYLE.md"], values["STYLE.md"], optional=True)
-        _write_text_file(files["LORE.md"], values["LORE.md"], optional=True)
-        _write_json_file(
-            files["VOICE.json"],
-            values["VOICE.json"],
-            optional=True,
-            object_required_message=_t(request, "admin_json_object_required"),
-        )
-        _write_json_file(
-            files["st_manifest.json"],
-            values["st_manifest.json"],
-            optional=True,
-            object_required_message=_t(request, "admin_json_object_required"),
+        if values["VOICE.json"].strip():
+            voice = _parse_json_object_text(
+                values["VOICE.json"],
+                object_required_message=_t(request, "admin_json_object_required"),
+            )
+            values["VOICE.json"] = _pretty_json(voice)
+        _save_persona_files(
+            files["SOUL.md"].parent, {files[key]: value for key, value in values.items()}
         )
     except Exception as exc:
         return _render_persona_detail_page(
@@ -1370,7 +1350,6 @@ async def _admin_persona_migrate_user(request: web.Request) -> web.Response:
     }
 
     try:
-        _ensure_persona_scaffold(_runtime_workspace(request), persona)
         user_md, profile_md, insights_md, moved_profile, moved_insights = (
             _migrate_legacy_user_sections(
                 values["USER.md"],
@@ -1381,9 +1360,14 @@ async def _admin_persona_migrate_user(request: web.Request) -> web.Response:
         if moved_profile == 0 and moved_insights == 0:
             raise _redirect(request, f"/admin/personas/{quote(persona, safe='')}?migrated=none")
 
-        _write_text_file(files["USER.md"], user_md, optional=False)
-        _write_text_file(files["PROFILE.md"], profile_md, optional=True)
-        _write_text_file(files["INSIGHTS.md"], insights_md, optional=True)
+        _save_persona_files(
+            files["USER.md"].parent,
+            {
+                files["USER.md"]: user_md,
+                files["PROFILE.md"]: profile_md,
+                files["INSIGHTS.md"]: insights_md,
+            },
+        )
     except web.HTTPFound:
         raise
     except Exception as exc:

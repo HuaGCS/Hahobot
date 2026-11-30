@@ -516,6 +516,44 @@ class TestWorkspaceRestriction:
         assert "shared media" in result
         assert "Error" not in result
 
+    @pytest.mark.parametrize("nested", [False, True], ids=["external", "in-workspace"])
+    async def test_media_read_only_for_all_mutation_tools(self, tmp_path, monkeypatch, nested):
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        media = (workspace if nested else tmp_path) / "media"
+        media.mkdir()
+        monkeypatch.setattr("hahobot.agent.tools.filesystem.get_media_dir", lambda: media)
+        attachment = media / "notes.txt"
+        attachment.write_text("original", encoding="utf-8")
+        scopes = {"workspace": workspace, "allowed_dir": workspace}
+        assert "original" in await ReadFileTool(**scopes).execute(path=str(attachment))
+
+        write = WriteFileTool(**scopes)
+        assert "read-only" in await write.execute(path=str(attachment), content="replacement")
+        assert "read-only" in await EditFileTool(**scopes).execute(
+            path=str(attachment), old_text="original", new_text="updated"
+        )
+        notebook = media / "new.ipynb"
+        assert "read-only" in await NotebookEditTool(**scopes).execute(
+            path=str(notebook), edit_mode="insert", new_source="hello"
+        )
+        assert attachment.read_text(encoding="utf-8") == "original"
+        assert not notebook.exists()
+
+        assert "Successfully" in await write.execute(path="notes.txt", content="local")
+        assert (workspace / "notes.txt").read_text(encoding="utf-8") == "local"
+
+    async def test_workspace_link_resolves_to_read_only_media(self, tmp_path, monkeypatch):
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        media = tmp_path / "media"
+        media.mkdir()
+        monkeypatch.setattr("hahobot.agent.tools.filesystem.get_media_dir", lambda: media)
+        (workspace / "attachments").symlink_to(media, target_is_directory=True)
+        write = WriteFileTool(workspace=workspace, allowed_dir=workspace)
+        assert "read-only" in await write.execute(path="attachments/notes.txt", content="local")
+        assert not (media / "notes.txt").exists()
+
     @pytest.mark.asyncio
     async def test_extra_dirs_does_not_widen_write(self, tmp_path):
         from hahobot.agent.tools.filesystem import WriteFileTool
@@ -525,7 +563,9 @@ class TestWorkspaceRestriction:
         outside = tmp_path / "outside"
         outside.mkdir()
 
-        tool = WriteFileTool(workspace=workspace, allowed_dir=workspace)
+        tool = WriteFileTool(
+            workspace=workspace, allowed_dir=workspace, extra_allowed_dirs=[outside]
+        )
         result = await tool.execute(path=str(outside / "hack.txt"), content="pwned")
         assert "Error" in result
         assert "outside" in result.lower()
