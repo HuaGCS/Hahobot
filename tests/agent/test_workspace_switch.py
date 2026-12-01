@@ -357,14 +357,20 @@ async def test_failed_switch_retains_previous_direct_runtime(tmp_path, monkeypat
     await loop.close_mcp()
 
 
-async def test_old_subagent_with_full_inbound_bus_keeps_result_in_original_workspace(tmp_path):
+@pytest.mark.parametrize("global_full", [True, False])
+async def test_old_subagent_with_full_inbound_bus_keeps_result_in_original_workspace(
+    tmp_path, global_full
+):
     root = tmp_path / "a"
     config_path = tmp_path / "config.json"
     provider = MagicMock()
     provider.generation = GenerationSettings()
-    bus = MessageBus(inbound_maxsize=1)
+    bus = MessageBus(inbound_maxsize=1 if global_full else 2)
     loop = build_agent_loop(_settings(config_path, root), bus=bus, provider=provider)
-    await bus.publish_inbound(InboundMessage("test", "user", "busy", "queued"))
+    await bus.publish_inbound(
+        InboundMessage("test", "user", "busy" if global_full else "same", "queued")
+    )
+    assert bus.inbound.full() == global_full
     captured = asyncio.Event()
     original = loop.subagents.record_result
 

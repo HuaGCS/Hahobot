@@ -62,6 +62,11 @@ class DispatchRuntimeManager:
             return self.loop._turn_runtime._system_session_key(msg)
         return key
 
+    def admission_key(self, msg: InboundMessage) -> str:
+        """Charge the same logical session the dispatcher would select at publication."""
+        routed = self.loop._normalize_session_message(msg)
+        return self.turn_key(routed, routed.session_key)
+
     async def run(self) -> None:
         """Run the agent loop, dispatching messages as tasks to stay responsive to /stop."""
         self.loop._running = True

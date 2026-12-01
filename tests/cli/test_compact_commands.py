@@ -1,10 +1,12 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from typer.testing import CliRunner
 
+from hahobot.bus.queue import MessageBus
 from hahobot.cli.commands import app
 from hahobot.cli.commands import interactive as commands
 from hahobot.config.schema import Config
@@ -88,6 +90,8 @@ def test_sessions_compact_json_compacts_saved_session(tmp_path: Path, monkeypatc
 
     provider = _FakeCompactProvider()
     monkeypatch.setattr("hahobot.cli.commands.runtime._make_provider", lambda _config: provider)
+    make_bus = Mock(wraps=MessageBus)
+    monkeypatch.setattr("hahobot.bus.queue.MessageBus", make_bus)
 
     result = runner.invoke(
         app,
@@ -95,6 +99,7 @@ def test_sessions_compact_json_compacts_saved_session(tmp_path: Path, monkeypatc
     )
 
     assert result.exit_code == 0
+    make_bus.assert_called_once_with(outbound_enabled=False)
     payload = json.loads(result.stdout)
     assert payload["key"] == "cli:alpha"
     assert payload["status"] == "compacted"

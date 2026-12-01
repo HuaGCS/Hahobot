@@ -356,7 +356,7 @@ class DiscordChannel(BaseChannel):
     async def send(self, msg: OutboundMessage) -> None:
         """Send a message through Discord using discord.py."""
         client = self._ready_client()
-        is_progress = bool((msg.metadata or {}).get("_progress"))
+        metadata = msg.metadata or {}
 
         try:
             await client.send_outbound(msg)
@@ -364,7 +364,7 @@ class DiscordChannel(BaseChannel):
             logger.error("Error sending Discord message: {}", e)
             raise
         finally:
-            if not is_progress:
+            if not metadata.get("_progress") and not metadata.get("_inbound_busy"):
                 await self._stop_typing(msg.chat_id)
                 await self._clear_reactions(msg.chat_id)
 
@@ -440,13 +440,31 @@ class DiscordChannel(BaseChannel):
         full_content = self._compose_inbound_content(content, attachment_markers)
         metadata = self._build_inbound_metadata(message)
 
+        accepted = await self._handle_message(
+            sender_id=sender_id,
+            chat_id=channel_id,
+            content=full_content,
+            media=media_paths,
+            metadata=metadata,
+        )
+        if not accepted:
+            return
         await self._start_typing(message.channel)
 
+        self._pending_reactions[channel_id] = message
         try:
             await message.add_reaction(self.config.read_receipt_emoji)
-            self._pending_reactions[channel_id] = message
         except Exception as e:
             logger.debug("Failed to add read receipt reaction: {}", e)
+
+        if self._pending_reactions.get(channel_id) is not message:
+            # A final reply or a newer message took ownership during the API call.
+            if self._client and self._client.user:
+                try:
+                    await message.remove_reaction(self.config.read_receipt_emoji, self._client.user)
+                except Exception:
+                    pass
+            return
 
         async def _delayed_working_emoji() -> None:
             await asyncio.sleep(self.config.working_emoji_delay)
@@ -455,21 +473,10 @@ class DiscordChannel(BaseChannel):
             except Exception:
                 pass
 
+        previous = self._working_emoji_tasks.get(channel_id)
+        if previous:
+            previous.cancel()
         self._working_emoji_tasks[channel_id] = asyncio.create_task(_delayed_working_emoji())
-
-        accepted = False
-        try:
-            accepted = await self._handle_message(
-                sender_id=sender_id,
-                chat_id=channel_id,
-                content=full_content,
-                media=media_paths,
-                metadata=metadata,
-            )
-        finally:
-            if accepted is False:
-                await self._clear_reactions(channel_id)
-                await self._stop_typing(channel_id)
 
     async def _on_message(self, message: discord.Message) -> None:
         """Backward-compatible alias for legacy tests/callers."""
@@ -606,7 +613,8 @@ class DiscordChannel(BaseChannel):
     async def _start_typing(self, channel: Messageable) -> None:
         """Start periodic typing indicator for a channel."""
         channel_id = self._channel_key(channel)
-        await self._stop_typing(channel_id)
+        if (task := self._typing_tasks.get(channel_id)) is not None and not task.done():
+            return
 
         async def typing_loop() -> None:
             while self._running:

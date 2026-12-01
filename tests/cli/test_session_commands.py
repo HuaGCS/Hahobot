@@ -224,7 +224,6 @@ def test_agent_continue_uses_latest_cli_session(tmp_path: Path, monkeypatch) -> 
     monkeypatch.setattr("hahobot.config.loader.resolve_config_env_vars", lambda loaded: loaded)
     monkeypatch.setattr("hahobot.cli.commands.runtime.sync_workspace_templates", lambda _path: None)
     monkeypatch.setattr("hahobot.cli.commands.runtime._make_provider", lambda _config: object())
-    monkeypatch.setattr("hahobot.bus.queue.MessageBus", lambda: object())
     monkeypatch.setattr(
         "hahobot.cron.service.CronService",
         lambda _store, **_kwargs: object(),
@@ -300,7 +299,6 @@ def test_agent_pick_session_uses_selected_cli_session(tmp_path: Path, monkeypatc
     monkeypatch.setattr("hahobot.config.loader.resolve_config_env_vars", lambda loaded: loaded)
     monkeypatch.setattr("hahobot.cli.commands.runtime.sync_workspace_templates", lambda _path: None)
     monkeypatch.setattr("hahobot.cli.commands.runtime._make_provider", lambda _config: object())
-    monkeypatch.setattr("hahobot.bus.queue.MessageBus", lambda: object())
     monkeypatch.setattr(
         "hahobot.cron.service.CronService",
         lambda _store, **_kwargs: object(),

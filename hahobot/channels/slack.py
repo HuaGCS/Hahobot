@@ -82,7 +82,8 @@ class SlackChannel(BaseChannel):
             logger.warning("Slack client not running")
             return
         try:
-            slack_meta = msg.metadata.get("slack", {}) if msg.metadata else {}
+            metadata = msg.metadata or {}
+            slack_meta = metadata.get("slack", {})
             thread_ts = slack_meta.get("thread_ts")
             channel_type = slack_meta.get("channel_type")
             # Slack DMs don't use threads; channel/group replies may keep thread_ts.
@@ -112,7 +113,7 @@ class SlackChannel(BaseChannel):
                     logger.error("Failed to upload file {}: {}", media_path, e)
 
             # Update reaction emoji when the final (non-progress) response is sent
-            if not (msg.metadata or {}).get("_progress"):
+            if not metadata.get("_progress") and not metadata.get("_inbound_busy"):
                 event = slack_meta.get("event", {})
                 await self._update_react_emoji(msg.chat_id, event.get("ts"))
 
@@ -181,22 +182,11 @@ class SlackChannel(BaseChannel):
         thread_ts = event.get("thread_ts")
         if self.config.reply_in_thread and not thread_ts:
             thread_ts = event.get("ts")
-        # Add :eyes: reaction to the triggering message (best-effort)
-        try:
-            if self._web_client and event.get("ts"):
-                await self._web_client.reactions_add(
-                    channel=chat_id,
-                    name=self.config.react_emoji,
-                    timestamp=event.get("ts"),
-                )
-        except Exception as e:
-            logger.debug("Slack reactions_add failed: {}", e)
-
         # Thread-scoped session key for channel/group messages
         session_key = f"slack:{chat_id}:{thread_ts}" if thread_ts and channel_type != "im" else None
 
         try:
-            await self._handle_message(
+            accepted = await self._handle_message(
                 sender_id=sender_id,
                 chat_id=chat_id,
                 content=text,
@@ -211,6 +201,15 @@ class SlackChannel(BaseChannel):
             )
         except Exception:
             logger.exception("Error handling Slack message from {}", sender_id)
+            return
+
+        if accepted and self._web_client and event.get("ts"):
+            try:
+                await self._web_client.reactions_add(
+                    channel=chat_id, name=self.config.react_emoji, timestamp=event["ts"]
+                )
+            except Exception as e:
+                logger.debug("Slack reactions_add failed: {}", e)
 
     async def _update_react_emoji(self, chat_id: str, ts: str | None) -> None:
         """Remove the in-progress reaction and optionally add a done reaction."""

@@ -111,7 +111,7 @@ def agent(
         else:
             session_id = "cli:direct"
 
-    bus = MessageBus()
+    bus = MessageBus(outbound_enabled=not bool(message))
     provider = runtime._make_provider(config)
 
     # Preserve existing single-workspace installs, but keep custom workspaces clean.

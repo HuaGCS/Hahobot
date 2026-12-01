@@ -689,10 +689,14 @@ class SessionManager:
             created_at=source.created_at,
             metadata={k: v for k, v in source.metadata.items() if k not in discarded},
         )
-        cleared._requires_full_save = True
-        self.save(cleared)
-        self._retire_transcript(key)
-        self._bind(cleared)
+        self.replace_session(cleared)
+
+    def replace_session(self, replacement: Session) -> None:
+        """Save the new transcript before retiring handles to the previous one."""
+        replacement._requires_full_save = True
+        self.save(replacement)
+        self._retire_transcript(replacement.key)
+        self._bind(replacement)
 
     def fork_session(self, source_key: str, fork_key: str) -> None:
         """Persist an independent snapshot without giving the copy a pending turn."""

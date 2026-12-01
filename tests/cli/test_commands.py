@@ -642,6 +642,41 @@ def test_agent_uses_default_config_when_no_workspace_or_config_flags(mock_agent_
     )
 
 
+@pytest.mark.parametrize("command", ["/stop", "send a notice"])
+def test_one_shot_cli_returns_replies_without_channel_delivery(tmp_path, monkeypatch, command):
+    from hahobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
+
+    tool_results = []
+
+    class LocalProvider(LLMProvider):
+        def get_default_model(self):
+            return "cli-test"
+
+        async def chat(self, messages, **kwargs):
+            assert command != "/stop"
+            if messages[-1]["role"] == "tool":
+                tool_results.append(messages[-1]["content"])
+                return LLMResponse(content="Here is the final reply.")
+            return LLMResponse(
+                content=None,
+                tool_calls=[ToolCallRequest("notify", "message", {"content": "notice"})],
+            )
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config_path = _write_instance_config(tmp_path)
+    monkeypatch.setattr("hahobot.config.loader._current_config_path", config_path)
+    monkeypatch.setattr("loguru.logger.disable", lambda _: None)
+    monkeypatch.setattr("hahobot.cli.commands.runtime._make_provider", lambda _: LocalProvider())
+    result = runner.invoke(app, ["agent", "-c", str(config_path), "--no-markdown", "-m", command])
+    assert result.exit_code == 0, result.exception
+    if command == "/stop":
+        assert "No active task to stop." in result.stdout
+    else:
+        assert len(tool_results) == 1
+        assert tool_results[0].splitlines()[0] == "Error: Message sending not configured"
+        assert "Here is the final reply." in result.stdout
+
+
 def test_agent_uses_explicit_config_path(mock_agent_runtime, tmp_path: Path):
     config_path = tmp_path / "agent-config.json"
     config_path.write_text("{}")
@@ -667,7 +702,6 @@ def test_agent_config_sets_active_path(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr("hahobot.config.loader.load_config", lambda _path=None: config)
     monkeypatch.setattr("hahobot.cli.commands.runtime.sync_workspace_templates", lambda _path: None)
     monkeypatch.setattr("hahobot.cli.commands.runtime._make_provider", lambda _config: object())
-    monkeypatch.setattr("hahobot.bus.queue.MessageBus", lambda: object())
     monkeypatch.setattr(
         "hahobot.cron.service.CronService",
         lambda _store, **_kwargs: object(),
@@ -711,7 +745,6 @@ def test_agent_uses_workspace_directory_for_cron_store(monkeypatch, tmp_path: Pa
     monkeypatch.setattr("hahobot.config.loader.load_config", lambda _path=None: config)
     monkeypatch.setattr("hahobot.cli.commands.runtime.sync_workspace_templates", lambda _path: None)
     monkeypatch.setattr("hahobot.cli.commands.runtime._make_provider", lambda _config: object())
-    monkeypatch.setattr("hahobot.bus.queue.MessageBus", lambda: object())
 
     class _FakeCron:
         def __init__(self, store_path: Path, max_sleep_ms: int = 300_000) -> None:
@@ -759,7 +792,6 @@ def test_agent_workspace_override_does_not_migrate_legacy_cron(monkeypatch, tmp_
     monkeypatch.setattr("hahobot.config.loader.load_config", lambda _path=None: config)
     monkeypatch.setattr("hahobot.cli.commands.runtime.sync_workspace_templates", lambda _path: None)
     monkeypatch.setattr("hahobot.cli.commands.runtime._make_provider", lambda _config: object())
-    monkeypatch.setattr("hahobot.bus.queue.MessageBus", lambda: object())
     monkeypatch.setattr("hahobot.config.paths.get_cron_dir", lambda: legacy_dir)
 
     class _FakeCron:
@@ -814,7 +846,6 @@ def test_agent_custom_config_workspace_does_not_migrate_legacy_cron(
     monkeypatch.setattr("hahobot.config.loader.load_config", lambda _path=None: config)
     monkeypatch.setattr("hahobot.cli.commands.runtime.sync_workspace_templates", lambda _path: None)
     monkeypatch.setattr("hahobot.cli.commands.runtime._make_provider", lambda _config: object())
-    monkeypatch.setattr("hahobot.bus.queue.MessageBus", lambda: object())
     monkeypatch.setattr("hahobot.config.paths.get_cron_dir", lambda: legacy_dir)
 
     class _FakeCron:

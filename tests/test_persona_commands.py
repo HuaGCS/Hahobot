@@ -39,6 +39,31 @@ def _make_persona(workspace: Path, name: str, soul: str) -> None:
 
 
 class TestPersonaCommands:
+    async def test_failed_persona_save_keeps_original_session_and_defers_archival(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        _make_persona(tmp_path, "coder", "You are coder.")
+        loop, _ = _make_loop(tmp_path)
+        session = loop.sessions.get_or_create("cli:direct")
+        session.add_message("user", "original")
+        loop.sessions.save(session)
+        generation = loop.exec_approval_store.session_generation(session.key)
+        loop.memory_consolidator.archive_unconsolidated = AsyncMock(return_value=True)
+        with monkeypatch.context() as m:
+            m.setattr(
+                loop.sessions, "_rewrite_session_file", MagicMock(side_effect=OSError("full"))
+            )
+            with pytest.raises(OSError, match="full"):
+                await loop._process_message(
+                    InboundMessage("cli", "user", "direct", "/persona set coder")
+                )
+        await _drain_background(loop)
+        loop.memory_consolidator.archive_unconsolidated.assert_not_awaited()
+        assert loop.exec_approval_store.session_generation(session.key) == generation
+        assert loop.sessions.get_or_create(session.key) is session
+        assert loop._get_session_persona(session) == "default"
+        assert [message["content"] for message in session.messages] == ["original"]
+
     @pytest.mark.asyncio
     async def test_persona_switch_clears_session_and_persists_selection(
         self, tmp_path: Path

@@ -164,7 +164,7 @@ def sessions_compact(
     runtime_config_path = Path(config).expanduser().resolve() if config else get_config_path()
     loop = build_agent_loop(
         loaded,
-        bus=MessageBus(),
+        bus=MessageBus(outbound_enabled=False),
         provider=provider,
         config_path=runtime_config_path,
         session_manager=manager,

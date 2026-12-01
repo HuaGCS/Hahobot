@@ -232,6 +232,10 @@ One-shot prompt:
 hahobot agent -m "Summarize this repository."
 ```
 
+One-shot mode prints its reply directly, including the acknowledgement for `-m "/stop"`.
+It has no outbound channel consumer. A model requesting the `message` tool gets a delivery
+error and can return its answer on stdout.
+
 ### 4. Start other surfaces
 
 Gateway:
@@ -816,12 +820,13 @@ before sending downloaded voice notes to the configured transcription provider.
 Xiaoyi WSS endpoints need a trusted certificate valid for the configured hostname or IP address.
 Weixin media uploads require `pycryptodome` or `cryptography`.
 
-The gateway admits up to 1,000 ordinary waiting messages by default, including messages already
-dequeued that are waiting for a session lock or an execution slot. An exact `/stop` has its own
-admission slot and cancels earlier work for that conversation. When the ordinary quota is full,
-interactive channels decline the new message and try to send a busy notice so the sender can
-retry. If outbound capacity is also full, feedback is best effort. Committed email batches and
-internal bus publishers wait for capacity.
+The gateway admits up to 1,000 ordinary waiting messages, with a default limit of 32 per logical
+session. Messages waiting for a session lock or execution slot still count. Exact `/status` and
+`/restart` requests share 16 reserved slots, up to two per session. Exact `/stop` requests have
+16 separate slots, one per session. Accepted messages retain FIFO order, so a stop can cancel
+earlier work for its conversation. When a quota is full, interactive channels decline the new
+message and try to send a busy notice. If outbound capacity is also full, the notice may not
+arrive. Committed email batches and internal publishers wait for space.
 
 Outbound publishers wait for capacity on their own channel instance. Each instance delivers in
 FIFO order and coalesces adjacent matching text deltas while its transport is busy. Telegram,
@@ -918,7 +923,8 @@ Notable gateway features:
 
 - `/status` endpoint for machine-readable or browser-readable runtime state; the browser view also
   shows the latest task's current step, next step, response preview, and the recent persona's
-  `PROFILE.md` / `INSIGHTS.md` memory-layer summary
+  `PROFILE.md` / `INSIGHTS.md` memory-layer summary when a workspace is bound. A status-only HTTP app
+  can serve HTML without a workspace and still enforces its configured Bearer key
 - optional status push integration for Star-Office-UI style dashboards
 - optional built-in admin UI at `/admin`
 - optional built-in **chat WebUI** at `/app` (enable with `gateway.webui.enabled`): a nanobot-style,

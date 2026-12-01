@@ -393,7 +393,7 @@ class SubagentManager:
             msg.metadata["_subagent_generation"] = context.generation
         if self.record_result is not None:
             self.record_result(msg)
-            if self.workspace_gate is not None and self.bus.inbound.full():
+            if self.workspace_gate is not None and not self.bus.inbound.can_accept(msg):
                 # The durable result remains in A. Never hold its workspace lease
                 # while an SDK without an inbound consumer is trying to switch.
                 queued = asyncio.create_task(self.bus.publish_inbound(msg))

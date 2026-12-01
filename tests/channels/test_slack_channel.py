@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
 # Check optional Slack dependencies before running tests
@@ -159,6 +162,28 @@ async def test_send_updates_reaction_when_final_response_sent() -> None:
     assert fake_web.reactions_add_calls == [
         {"channel": "C123", "name": "white_check_mark", "timestamp": "1700000000.000100"}
     ]
+
+
+async def test_overload_keeps_socket_ack_but_only_reacts_to_accepted_message():
+    bus = MessageBus(inbound_maxsize=1)
+    channel = SlackChannel(SlackConfig(enabled=True, allow_from=["*"]), bus)
+    web = channel._web_client = _FakeAsyncWebClient()
+    socket = SimpleNamespace(send_socket_mode_response=AsyncMock())
+
+    async def react_after_admission(**kwargs):
+        assert bus.inbound_size == 1
+        web.reactions_add_calls.append(kwargs)
+
+    web.reactions_add = react_after_admission
+    for ts in ("1.1", "1.2"):
+        event = {"type": "app_mention", "user": "U1", "channel": "C1", "ts": ts, "text": "hi"}
+        req = SimpleNamespace(type="events_api", envelope_id=ts, payload={"event": event})
+        await channel._on_socket_request(socket, req)
+    assert socket.send_socket_mode_response.await_count == 2
+    assert [item["timestamp"] for item in web.reactions_add_calls] == ["1.1"]
+    await channel.send(bus.outbound.get_nowait())
+    assert [item["timestamp"] for item in web.reactions_add_calls] == ["1.1"]
+    assert not web.reactions_remove_calls
 
 
 def test_to_mrkdwn_keeps_fenced_markdown_tables_intact() -> None:

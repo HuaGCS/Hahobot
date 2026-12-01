@@ -576,7 +576,7 @@ class MatrixChannel(BaseChannel):
         text = msg.content or ""
         candidates = self._collect_outbound_media_candidates(msg.media)
         relates_to = self._build_thread_relates_to(msg.metadata)
-        is_progress = bool((msg.metadata or {}).get("_progress"))
+        metadata = msg.metadata or {}
         try:
             failures: list[str] = []
             if candidates:
@@ -602,7 +602,7 @@ class MatrixChannel(BaseChannel):
                 response = await self._send_room_content(msg.chat_id, content)
                 self._raise_for_room_send_error(response, operation="message")
         finally:
-            if not is_progress:
+            if not metadata.get("_progress") and not metadata.get("_inbound_busy"):
                 await self._stop_typing_keepalive(msg.chat_id, clear_typing=True)
 
     async def send_delta(
@@ -704,19 +704,22 @@ class MatrixChannel(BaseChannel):
 
     async def _start_typing_keepalive(self, room_id: str) -> None:
         """Start periodic typing refresh (spec-recommended keepalive)."""
-        await self._stop_typing_keepalive(room_id, clear_typing=False)
-        await self._set_typing(room_id, True)
+        if (task := self._typing_tasks.get(room_id)) is not None and not task.done():
+            return
         if not self._running:
+            await self._set_typing(room_id, True)
             return
 
         async def loop() -> None:
             try:
                 while self._running:
-                    await asyncio.sleep(TYPING_KEEPALIVE_INTERVAL_MS / 1000)
                     await self._set_typing(room_id, True)
+                    await asyncio.sleep(TYPING_KEEPALIVE_INTERVAL_MS / 1000)
             except asyncio.CancelledError:
                 pass
 
+        # Track the initial request too: finishing this turn can cancel an outstanding
+        # typing update before clearing it, without leaving a late keepalive.
         self._typing_tasks[room_id] = asyncio.create_task(loop())
 
     async def _stop_typing_keepalive(self, room_id: str, *, clear_typing: bool) -> None:
@@ -1011,19 +1014,15 @@ class MatrixChannel(BaseChannel):
     async def _on_message(self, room: MatrixRoom, event: RoomMessageText) -> None:
         if event.sender == self.config.user_id or not self._should_process_message(room, event):
             return
-        await self._start_typing_keepalive(room.room_id)
-        accepted = False
-        try:
-            accepted = await self._handle_message(
-                sender_id=event.sender,
-                chat_id=room.room_id,
-                content=event.body,
-                metadata=self._base_metadata(room, event),
-                session_key=self._thread_session_key(room.room_id, event),
-            )
-        finally:
-            if accepted is False:
-                await self._stop_typing_keepalive(room.room_id, clear_typing=True)
+        accepted = await self._handle_message(
+            sender_id=event.sender,
+            chat_id=room.room_id,
+            content=event.body,
+            metadata=self._base_metadata(room, event),
+            session_key=self._thread_session_key(room.room_id, event),
+        )
+        if accepted:
+            await self._start_typing_keepalive(room.room_id)
 
     async def _on_media_message(self, room: MatrixRoom, event: MatrixMediaEvent) -> None:
         if event.sender == self.config.user_id or not self._should_process_message(room, event):
@@ -1042,21 +1041,15 @@ class MatrixChannel(BaseChannel):
         elif marker:
             parts.append(marker)
 
-        await self._start_typing_keepalive(room.room_id)
-        accepted = False
-        try:
-            meta = self._base_metadata(room, event)
-            meta["attachments"] = []
-            if attachment:
-                meta["attachments"] = [attachment]
-            accepted = await self._handle_message(
-                sender_id=event.sender,
-                chat_id=room.room_id,
-                content="\n".join(parts),
-                media=[attachment["path"]] if attachment else [],
-                metadata=meta,
-                session_key=self._thread_session_key(room.room_id, event),
-            )
-        finally:
-            if accepted is False:
-                await self._stop_typing_keepalive(room.room_id, clear_typing=True)
+        meta = self._base_metadata(room, event)
+        meta["attachments"] = [attachment] if attachment else []
+        accepted = await self._handle_message(
+            sender_id=event.sender,
+            chat_id=room.room_id,
+            content="\n".join(parts),
+            media=[attachment["path"]] if attachment else [],
+            metadata=meta,
+            session_key=self._thread_session_key(room.room_id, event),
+        )
+        if accepted:
+            await self._start_typing_keepalive(room.room_id)

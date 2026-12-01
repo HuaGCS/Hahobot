@@ -54,6 +54,75 @@ async def test_inbound_stop_reserve_and_claimed_slots():
     assert bus.inbound.can_accept(normal)
 
 
+async def test_full_global_queue_does_not_leak_slot_when_publisher_is_cancelled():
+    bus = MessageBus(inbound_maxsize=2)
+    first, other, waiting = (InboundMessage("cli", "member", k, "hi") for k in ("a", "b", "c"))
+    for msg in (first, other):
+        bus.inbound.put_nowait(msg)
+    with pytest.raises(asyncio.QueueFull):
+        bus.inbound.put_nowait(waiting)
+    publish = asyncio.create_task(bus.publish_inbound(waiting))
+    await asyncio.sleep(0)
+    assert not publish.done()
+    publish.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await publish
+    assert await bus.consume_inbound() is first
+    bus.inbound.task_done()
+    assert bus.inbound.can_accept(waiting)
+    bus.inbound.put_nowait(waiting)
+    for expected in (other, waiting):
+        assert await bus.consume_inbound() is expected
+        bus.inbound.task_done()
+    await asyncio.wait_for(bus.inbound.join(), 1)
+
+
+async def test_waiting_publisher_rechecks_changed_route_before_admission():
+    bus = MessageBus(inbound_maxsize=2)
+    routes = {}
+    bus.inbound.session_key_for = lambda msg: routes.get(msg.session_key, msg.session_key)
+    first, hot, routed = (InboundMessage("cli", "u", key, "hi") for key in ("a", "b", "alias"))
+    bus.inbound.put_nowait(first)
+    bus.inbound.put_nowait(hot)
+    task = asyncio.create_task(bus.publish_inbound(routed))
+    try:
+        await asyncio.sleep(0)
+        assert not task.done()
+        routes[routed.session_key] = hot.session_key
+        assert await bus.consume_inbound() is first
+        bus.inbound.task_done()
+        await asyncio.sleep(0)
+        assert not task.done()  # One global slot is free, but the new target is full.
+        assert await bus.consume_inbound() is hot
+        bus.inbound.task_done()
+        await asyncio.wait_for(task, 1)
+        assert bus.inbound.get_nowait() is routed
+        bus.inbound.task_done()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_concurrent_stops_and_operator_commands_have_bounded_independent_reserves():
+    bus = MessageBus(inbound_maxsize=1)
+    put = bus.inbound.put_nowait
+    put(InboundMessage("test", "a", "room", "ordinary"))
+    for i in range(16):
+        put(InboundMessage("test", "a", str(i), "/stop"))
+    assert not bus.inbound.can_accept(InboundMessage("test", "a", "another", "/STOP"))
+    for command in ("/status", "/restart"):
+        put(InboundMessage("test", "a", "room", command))
+    assert not bus.inbound.can_accept(InboundMessage("test", "a", "room", "/status"))
+    assert bus.inbound.can_accept(InboundMessage("test", "a", "another", " /STATUS "))
+    for i in range(7):
+        for command in ("/status", "/restart"):
+            put(InboundMessage("test", "a", str(i), command))
+    assert not bus.inbound.can_accept(InboundMessage("test", "a", "another", "/status"))
+    for content in ("/status more", "/restart now"):
+        assert not bus.inbound.can_accept(InboundMessage("test", "a", "another", content))
+    assert not bus.inbound.can_accept(InboundMessage("system", "agent", "another", "/status"))
+
+
 @pytest.mark.asyncio
 async def test_publish_outbound_waits_for_capacity() -> None:
     bus = MessageBus(outbound_maxsize=1)

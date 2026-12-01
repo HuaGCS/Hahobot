@@ -3,7 +3,7 @@ import logging
 import time
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -291,6 +291,36 @@ async def test_buffered_album_rechecks_acl_before_forwarding_or_typing() -> None
     assert channel.bus.inbound_size == 0
     assert not channel._media_group_tasks and not channel._media_group_buffers
     assert not channel._typing_tasks
+
+
+@pytest.mark.parametrize("album", [False, True])
+async def test_ack_only_after_successful_admission(album):
+    bus = MessageBus(inbound_maxsize=1)
+    channel = TelegramChannel(TelegramConfig(allow_from=["alice"]), bus)
+    _set_ready_app(channel)
+    channel._start_typing = Mock()
+    acks = []
+
+    async def ack(_chat_id, message_id, _emoji):
+        assert bus.inbound_size == 1
+        acks.append(message_id)
+
+    channel._add_reaction = ack
+    for msg_id in (1, 2):
+        update = _make_telegram_update(chat_type="private", text="hello")
+        update.message.message_id = msg_id
+        if album:
+            update.message.media_group_id = str(msg_id)
+        await channel._on_message(update, None)
+        await asyncio.gather(*channel._media_group_tasks.values())
+    assert acks == [1]
+    channel._start_typing.assert_called_once()
+    notice = bus.outbound.get_nowait()
+    channel._stop_typing = Mock()
+    channel._remove_reaction = AsyncMock()
+    await channel.send(notice)
+    channel._stop_typing.assert_not_called()
+    channel._remove_reaction.assert_not_awaited()
 
 
 async def test_send_only_uploads_permitted_local_file_and_preserves_caption(tmp_path) -> None:
@@ -1234,6 +1264,25 @@ async def test_callback_query_forwards_button_label() -> None:
     query.message.edit_reply_markup.assert_awaited_once_with(reply_markup=None)
     assert handled[0]["content"] == "Yes"
     assert handled[0]["metadata"]["is_callback"] is True
+
+
+async def test_overloaded_callback_uses_user_language():
+    from hahobot.agent.i18n import text
+
+    bus = MessageBus(inbound_maxsize=1)
+    channel = TelegramChannel(TelegramConfig(allow_from=["*"]), bus)
+    _set_ready_app(channel)
+    update = _make_telegram_update(chat_type="private", text="/help")
+    await channel._forward_command(update, None)
+    update.effective_user.language_code = "zh-CN"
+    update.message.edit_reply_markup = AsyncMock()
+    update.callback_query = SimpleNamespace(
+        id="cb", message=update.message, data="yes", answer=AsyncMock()
+    )
+    await channel._on_callback_query(update, None)
+    notice = bus.outbound.get_nowait()
+    assert notice.content == text("zh", "channel_inbound_busy")
+    assert notice.metadata["language_code"] == "zh-CN"
 
 
 @pytest.mark.asyncio

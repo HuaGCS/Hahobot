@@ -1041,6 +1041,50 @@ async def test_webui_workspace_change_expires_old_scope(tmp_path, client_factory
     assert not cron.jobs and not sm.list_temporary_sessions()
 
 
+async def test_webui_new_session_waits_for_workspace_before_validating_scope(
+    tmp_path, client_factory
+):
+    from contextlib import asynccontextmanager
+
+    from hahobot.gateway.admin import update_admin_runtime_workspace
+
+    a, b = tmp_path / "workspace", tmp_path / "new-workspace"
+    sm = SessionManager(a)
+    entered = asyncio.Event()
+
+    class ObservedAgent(_StreamingAgent):
+        @asynccontextmanager
+        async def workspace_operation(self):
+            entered.set()
+            async with sm.workspace_gate.use():
+                yield
+
+    app = _make_app(tmp_path, webui_enabled=True, agent=ObservedAgent(), session_manager=sm)
+    client = await client_factory(app)
+    cookies = _auth_cookies()
+    token = _page_token(await (await client.get("/app", cookies=cookies)).text())
+    entered.clear()
+    async with asyncio.timeout(3):
+        async with sm.workspace_gate.switch():
+            sm.rebind_workspace(b)
+            create = asyncio.create_task(
+                client.post(
+                    "/app/session/new",
+                    data={
+                        "name": "old-view",
+                        "workspace": _workspace_scope(a),
+                        "csrf_token": token,
+                    },
+                    cookies=cookies,
+                    allow_redirects=False,
+                )
+            )
+            await entered.wait()
+            assert not create.done()
+            update_admin_runtime_workspace(app, b)
+        assert (await create).status == 409
+
+
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
 @pytest.mark.asyncio
 async def test_webui_fork_copies_conversation(tmp_path: Path, client_factory) -> None:

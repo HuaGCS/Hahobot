@@ -19,7 +19,6 @@ from hahobot.gateway.admin.base import (
     _admin_language,
     _require_admin_auth,
     _require_admin_enabled,
-    _runtime_workspace,
     _set_lang_cookie,
 )
 from hahobot.gateway.admin.constants import _ADMIN_WORKSPACE_KEY
@@ -221,8 +220,9 @@ def create_http_app(
                 if _heartbeat_service(request.app) is not None
                 else _default_heartbeat_snapshot()
             )
+            holder = request.app.get(_ADMIN_WORKSPACE_KEY)
             html = _render_status_page(
-                workspace=_runtime_workspace(request),
+                workspace=holder.path if holder is not None else None,
                 runtime_snapshot=runtime_tracker.snapshot(star_snapshot),
                 heartbeat_snapshot=heartbeat_snapshot,
                 language=_admin_language(request),
@@ -302,12 +302,10 @@ class GatewayHttpServer:
     def update_runtime_workspace(self, workspace: Path) -> None:
         """Publish the new root and retire WebUI connections from the drained workspace."""
         previous = self._app.get(_ADMIN_WORKSPACE_KEY)
+        if previous is None:
+            return
         broadcaster = self._app.get(_WEBUI_BROADCASTER_KEY)
-        if (
-            broadcaster is not None
-            and previous is not None
-            and previous.path.resolve() != workspace.resolve()
-        ):
+        if broadcaster is not None and previous.path.resolve() != workspace.resolve():
             broadcaster.reset_workspace()
         update_admin_runtime_workspace(self._app, workspace)
 

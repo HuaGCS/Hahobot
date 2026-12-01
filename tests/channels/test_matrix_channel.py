@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import unquote
 
 import pytest
@@ -13,7 +14,7 @@ pytest.importorskip("mistune")
 from nio import JoinResponse, RoomSendResponse
 
 import hahobot.channels.matrix as matrix_module
-from hahobot.bus.events import InboundMessage, OutboundMessage
+from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.channels.matrix import (
     MATRIX_HTML_FORMAT,
@@ -60,6 +61,7 @@ class _FakeAsyncClient:
         self.rooms: dict[str, object] = {}
         self.room_send_calls: list[dict[str, object]] = []
         self.typing_calls: list[tuple[str, bool, int]] = []
+        self.typing_started = asyncio.Event()
         self.download_calls: list[dict[str, object]] = []
         self.upload_calls: list[dict[str, object]] = []
         self.download_response: object | None = None
@@ -123,6 +125,8 @@ class _FakeAsyncClient:
         timeout: int = 30_000,
     ) -> None:
         self.typing_calls.append((room_id, typing_state, timeout))
+        if typing_state:
+            self.typing_started.set()
         if self.raise_on_typing:
             raise RuntimeError("typing failed")
 
@@ -349,8 +353,9 @@ async def test_on_message_sets_typing_for_allowed_sender() -> None:
 
     handled: list[str] = []
 
-    async def _fake_handle_message(**kwargs) -> None:
+    async def _fake_handle_message(**kwargs) -> bool:
         handled.append(kwargs["sender_id"])
+        return True
 
     channel._handle_message = _fake_handle_message  # type: ignore[method-assign]
 
@@ -365,18 +370,67 @@ async def test_on_message_sets_typing_for_allowed_sender() -> None:
     ]
 
 
-async def test_saturated_inbound_releases_matrix_typing_owner():
+@pytest.mark.parametrize("media", [False, True])
+async def test_saturated_inbound_preserves_previous_matrix_typing_owner(media):
     bus = MessageBus(inbound_maxsize=1)
     channel = MatrixChannel(_make_config(), bus)
     channel.client = _FakeAsyncClient("", "", "", None)
     channel._running = True
     room = SimpleNamespace(room_id="!room:matrix.org", display_name="Test room")
-    event = SimpleNamespace(sender="@alice:matrix.org", body="overflow", source={})
-    await bus.publish_inbound(InboundMessage("matrix", event.sender, room.room_id, "first"))
-    await channel._on_message(room, event)
-    assert room.room_id not in channel._typing_tasks
-    assert channel.client.typing_calls[-1][1] is False
-    assert "/stop" in (await bus.consume_outbound()).content
+    first = SimpleNamespace(sender="@alice:matrix.org", body="first", source={})
+    second = SimpleNamespace(sender=first.sender, body="overflow", source={})
+    await channel._on_message(room, first)
+    try:
+        owner = channel._typing_tasks[room.room_id]
+        await asyncio.wait_for(channel.client.typing_started.wait(), 1)
+        if media:
+            channel._fetch_media_attachment = AsyncMock(return_value=(None, "[attachment]"))
+            await channel._on_media_message(room, second)
+        else:
+            await channel._on_message(room, second)
+        notice = bus.outbound.get_nowait()
+        assert "/stop" in notice.content
+        await channel.send(notice)
+        assert channel.client.room_send_calls
+        assert channel._typing_tasks[room.room_id] is owner
+        assert channel.client.typing_calls == [(room.room_id, True, TYPING_NOTICE_TIMEOUT_MS)]
+        await channel.send(OutboundMessage("matrix", room.room_id, "done"))
+        assert room.room_id not in channel._typing_tasks
+        assert channel.client.typing_calls[-1][1] is False
+    finally:
+        await channel._stop_typing_keepalive(room.room_id, clear_typing=False)
+
+
+async def test_final_reply_while_first_matrix_typing_request_is_pending():
+    channel = MatrixChannel(_make_config(), MessageBus())
+    channel.client = _FakeAsyncClient("", "", "", None)
+    channel._running = True
+    room = SimpleNamespace(room_id="!room:matrix.org", display_name="Test room")
+    event = SimpleNamespace(sender="@alice:matrix.org", body="first", source={})
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def set_typing(_room_id, typing):
+        if typing:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    channel._set_typing = set_typing
+    inbound = asyncio.create_task(channel._on_message(room, event))
+    try:
+        async with asyncio.timeout(2):
+            await started.wait()
+            await channel.send(OutboundMessage("matrix", room.room_id, "done"))
+            await inbound
+        assert cancelled.is_set() and not channel._typing_tasks
+    finally:
+        inbound.cancel()
+        await asyncio.gather(inbound, return_exceptions=True)
+        await channel._stop_typing_keepalive(room.room_id, clear_typing=False)
 
 
 @pytest.mark.asyncio
@@ -463,8 +517,9 @@ async def test_on_message_mention_policy_accepts_bot_user_mentions() -> None:
 
     handled: list[str] = []
 
-    async def _fake_handle_message(**kwargs) -> None:
+    async def _fake_handle_message(**kwargs) -> bool:
         handled.append(kwargs["sender_id"])
+        return True
 
     channel._handle_message = _fake_handle_message  # type: ignore[method-assign]
 
@@ -489,8 +544,9 @@ async def test_on_message_mention_policy_allows_direct_room_without_mentions() -
 
     handled: list[str] = []
 
-    async def _fake_handle_message(**kwargs) -> None:
+    async def _fake_handle_message(**kwargs) -> bool:
         handled.append(kwargs["sender_id"])
+        return True
 
     channel._handle_message = _fake_handle_message  # type: ignore[method-assign]
 
@@ -514,8 +570,9 @@ async def test_on_message_allowlist_policy_requires_room_id() -> None:
 
     handled: list[str] = []
 
-    async def _fake_handle_message(**kwargs) -> None:
+    async def _fake_handle_message(**kwargs) -> bool:
         handled.append(kwargs["chat_id"])
+        return True
 
     channel._handle_message = _fake_handle_message  # type: ignore[method-assign]
 
@@ -544,8 +601,9 @@ async def test_on_message_room_mention_requires_opt_in() -> None:
 
     handled: list[str] = []
 
-    async def _fake_handle_message(**kwargs) -> None:
+    async def _fake_handle_message(**kwargs) -> bool:
         handled.append(kwargs["sender_id"])
+        return True
 
     channel._handle_message = _fake_handle_message  # type: ignore[method-assign]
 
@@ -692,8 +750,9 @@ async def test_on_media_message_downloads_attachment_and_sets_metadata(
 
     handled: list[dict[str, object]] = []
 
-    async def _fake_handle_message(**kwargs) -> None:
+    async def _fake_handle_message(**kwargs) -> bool:
         handled.append(kwargs)
+        return True
 
     channel._handle_message = _fake_handle_message  # type: ignore[method-assign]
 
@@ -1282,6 +1341,7 @@ async def test_send_progress_keeps_typing_keepalive_running() -> None:
     channel._running = True
 
     await channel._start_typing_keepalive("!room:matrix.org")
+    await asyncio.wait_for(client.typing_started.wait(), 1)
     assert "!room:matrix.org" in channel._typing_tasks
 
     await channel.send(

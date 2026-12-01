@@ -559,7 +559,9 @@ Telegram 的 `/start` 和 `/help` 也使用同一名单。
 例如 `["/srv/bot/workspace/out"]`，然后重启 Bridge。小艺 WSS 端点需要可信且匹配所配域名或 IP 的证书。
 微信上传附件需要安装 `pycryptodome` 或 `cryptography`。
 
-网关默认最多接纳 1,000 条等待执行的普通消息，已出队但仍等会话锁或执行名额的消息也计入。精确的 `/stop` 有独立名额，可取消该会话先前已接纳的工作。配额已满时，交互渠道拒绝新消息并尽可能提示稍后重发；若出站也满，提示可能无法送达。已接收的邮件批次和内部总线发布者会等待空位。
+网关默认最多接纳 1,000 条等待执行的普通消息，每个逻辑会话最多占 32 条。已出队但仍等会话锁或执行名额的消息也计入。
+精确的 `/status` 和 `/restart` 共用 16 个预留名额，每会话最多 2 个；精确的 `/stop` 另有 16 个名额，每会话 1 个。
+已接纳的消息仍按入队顺序分发，停止命令可取消该会话先前已接纳的工作。交互渠道遇到配额已满时会拒绝这条新消息并尽可能提示稍后重发；若出站也满，提示可能无法送达。已接收的邮件批次和内部总线发布者会等待空位。
 
 发布出站消息时按渠道实例分配队列容量。实例按入队顺序发送，传输忙时会合并等待队列中相邻且上下文一致的文本增量。
 Telegram、Discord、飞书和 Matrix 每个实例最多保留 256 个未完成的流缓冲，下次访问时清理已空闲 30 分钟的条目。
@@ -1695,7 +1697,7 @@ hahobot 可以额外暴露一个很小的 HTTP 状态接口，方便接入
 行为规则：
 
 - 路径是当前 gateway 进程下的 `GET /status`
-- `gateway.status.enabled=false` 时，`/status` 返回 `404`
+- `gateway.status.enabled=false` 时，`/status` 返回 `404`。只注册状态路由且未绑定工作区时，HTML 状态页仍可显示运行信息，鉴权规则照常生效。
 - 如果 `gateway.status.authKey` 非空，请在请求头里带上 `Authorization: Bearer <authKey>`
 - 脚本/API 请求会继续返回 JSON，包含 `state`、`detail`、`updatedAt`、`activeRuns` 等稳定字段
 - 浏览器访问时会渲染内置状态页，展示 hahobot 是否正常运行、连续运行时间、最近一次处理任务的当前步骤 / 下一步 / 响应摘要、最近活跃 persona 的 `PROFILE.md` / `INSIGHTS.md` memory layer 摘要，以及当前 heartbeat / 模型检测状态
@@ -1801,7 +1803,7 @@ hahobot gateway --config ~/.hahobot-feishu/config.json --port 18792
 | `hahobot agent --continue` | 自动恢复最近一次本地 CLI 会话 |
 | `hahobot agent --pick-session` | 启动前交互式选择一个最近的本地 CLI 会话 |
 | `hahobot agent --multiline` | 开启多行输入模式，`Enter` 换行，`Ctrl+J` 发送 |
-| `hahobot agent -m "..."` | 单轮消息 |
+| `hahobot agent -m "..."` | 单轮回复直接输出到终端，含 `/stop` 确认；模型调用 `message` 工具时会得到发送未配置提示，仍可返回最终回复 |
 | `hahobot agent -w <workspace>` | 指定工作区启动 |
 | `hahobot agent -w <workspace> -c <config>` | 指定工作区和配置启动 |
 | `hahobot serve` | 启动 OpenAI 兼容 API |

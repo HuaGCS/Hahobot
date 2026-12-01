@@ -65,6 +65,7 @@ class PersonaCommandHandler:
             return self._response(msg, text(language, "persona_already_active", persona=target))
 
         # Capture the outgoing persona's raw transcript before reset; enrich it off the reply path.
+        outgoing = None
         if (
             not is_temporary_session_key(session.key)
             and session.messages[session.last_consolidated :]
@@ -74,15 +75,17 @@ class PersonaCommandHandler:
                 outgoing, source="persona_switch"
             ):
                 return self._response(msg, text(language, "memory_archive_reset_failed"))
+
+        next_session = copy.copy(session)
+        next_session.metadata = session.metadata.copy()
+        next_session.clear()
+        self.loop._set_session_persona(next_session, target)
+        self.loop.sessions.replace_session(next_session)
+        self.loop.exec_approval_store.clear_session(session.key)
+        if outgoing is not None:
             self.loop._schedule_background(
                 self._archive_outgoing(outgoing, msg, persona=current, language=language)
             )
-
-        self.loop.exec_approval_store.clear_session(session.key)
-        session.clear()
-        self.loop._set_session_persona(session, target)
-        self.loop.sessions.save(session)
-        self.loop.sessions.invalidate(session.key)
         return self._response(msg, text(language, "switched_persona", persona=target))
 
     async def _archive_outgoing(

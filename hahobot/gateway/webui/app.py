@@ -598,14 +598,15 @@ def _render_settings(request: web.Request) -> web.Response:
 async def webui_session_new(request: web.Request) -> web.Response:
     _require_webui_auth(request)
     form = await request.post()
-    _require_workspace_scope(request, form.get("workspace"))
-    name = str(form.get("name", "")).strip()
-    ident = _SESSION_ID_RE.sub("-", name).strip("-") if name else ""
-    if not ident:
-        ident = secrets.token_hex(4)
-    if ident.startswith(TEMPORARY_WEBUI_CHAT_PREFIX):
-        ident = f"session-{ident}"
-    key = f"{_WEBUI_SESSION_PREFIX}{ident}"
+    async with _workspace_operation(request):
+        _require_workspace_scope(request, form.get("workspace"))
+        name = str(form.get("name", "")).strip()
+        ident = _SESSION_ID_RE.sub("-", name).strip("-") if name else ""
+        if not ident:
+            ident = secrets.token_hex(4)
+        if ident.startswith(TEMPORARY_WEBUI_CHAT_PREFIX):
+            ident = f"session-{ident}"
+        key = f"{_WEBUI_SESSION_PREFIX}{ident}"
     raise _redirect(request, f"/app?session={quote(key)}")
 
 

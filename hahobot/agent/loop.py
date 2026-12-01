@@ -423,6 +423,7 @@ class AgentLoop:
         )
         self._turn_runtime = TurnRuntimeManager(self)
         self._dispatch_runtime = DispatchRuntimeManager(self)
+        self.bus.inbound.session_key_for = self._dispatch_runtime.admission_key
         self._active_tasks: dict[str, list[asyncio.Task]] = {}  # session_key -> tasks
         self._background_tasks: set[asyncio.Task] = set()
         self._token_consolidation_tasks: dict[str, asyncio.Task[None]] = {}

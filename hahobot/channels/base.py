@@ -239,11 +239,7 @@ class BaseChannel(ABC):
             session_key_override=session_key,
         )
 
-        if (
-            not self.wait_for_inbound_capacity
-            and not msg.is_stop
-            and not self.bus.inbound.can_accept(msg)
-        ):
+        if not self.wait_for_inbound_capacity and not self.bus.inbound.can_accept(msg):
             self._report_inbound_busy(msg)
             return False
         await self.bus.publish_inbound(msg)
@@ -256,6 +252,7 @@ class BaseChannel(ABC):
         # Preserve the platform's reply/thread identifiers. Internal stream or
         # progress flags would turn this independent notice into a partial response.
         metadata = {k: v for k, v in msg.metadata.items() if not k.startswith("_")}
+        metadata["_inbound_busy"] = True
         message_id = metadata.get("message_id") or metadata.get("event_id")
         notice = OutboundMessage(
             channel=msg.channel,

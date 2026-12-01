@@ -9,7 +9,7 @@ import pytest
 
 discord = pytest.importorskip("discord")
 
-from hahobot.bus.events import InboundMessage, OutboundMessage  # noqa: E402
+from hahobot.bus.events import OutboundMessage  # noqa: E402
 from hahobot.bus.queue import MessageBus  # noqa: E402
 from hahobot.channels.discord import (  # noqa: E402
     MAX_MESSAGE_LEN,
@@ -319,14 +319,71 @@ async def test_on_message_accepts_allowlisted_dm(monkeypatch) -> None:
     assert handled[0]["metadata"] == {"message_id": "789", "guild_id": None, "reply_to": None}
 
 
-async def test_overflow_cleans_up_working_reactions_and_typing():
+async def test_overflow_preserves_accepted_message_reactions_and_typing():
     bus = MessageBus(inbound_maxsize=1)
     channel = DiscordChannel(DiscordConfig(enabled=True, allow_from=["123"]), bus)
-    await bus.publish_inbound(InboundMessage("discord", "123", "456", "first"))
-    await channel._on_message(_make_message(author_id=123, channel_id=456))
-    assert not channel._typing_tasks and not channel._working_emoji_tasks
-    assert not channel._pending_reactions
-    assert "/stop" in (await bus.consume_outbound()).content
+    channel._client = client = _FakeDiscordClient(channel, intents=None)
+    channel._running = True
+    first = _make_message(message_id=1)
+    first.add_reaction = AsyncMock()
+    first.remove_reaction = AsyncMock()
+    client.channels[456] = first.channel
+    await channel._on_message(first)
+    try:
+        first.add_reaction.assert_awaited_once_with(channel.config.read_receipt_emoji)
+        typing, working = channel._typing_tasks["456"], channel._working_emoji_tasks["456"]
+        second = _make_message(message_id=2)
+        second.add_reaction = AsyncMock()
+        await channel._on_message(second)
+        second.add_reaction.assert_not_awaited()
+        notice = bus.outbound.get_nowait()
+        assert "/stop" in notice.content
+        await channel.send(notice)
+        assert first.channel.sent_payloads
+        assert channel._typing_tasks["456"] is typing
+        assert channel._working_emoji_tasks["456"] is working
+        assert channel._pending_reactions["456"] is first
+        first.remove_reaction.assert_not_awaited()
+        await channel.send(OutboundMessage("discord", "456", "done"))
+        assert not channel._typing_tasks and not channel._working_emoji_tasks
+        assert not channel._pending_reactions
+        assert first.remove_reaction.await_count == 2
+    finally:
+        await channel.stop()
+
+
+async def test_final_reply_while_discord_ack_is_pending():
+    channel = DiscordChannel(DiscordConfig(allow_from=["123"]), MessageBus())
+    channel._client = _FakeDiscordClient(channel, intents=None)
+    channel._running = True
+    message = _make_message()
+    started, release = asyncio.Event(), asyncio.Event()
+    reactions = set()
+
+    async def add_reaction(emoji):
+        started.set()
+        await release.wait()
+        reactions.add(emoji)
+
+    async def remove_reaction(emoji, _bot):
+        reactions.discard(emoji)
+
+    message.add_reaction = add_reaction
+    message.remove_reaction = remove_reaction
+    inbound = asyncio.create_task(channel._on_message(message))
+    try:
+        async with asyncio.timeout(2):
+            await started.wait()
+            await channel.send(OutboundMessage("discord", "456", "done"))
+            release.set()
+            await inbound
+        assert not reactions
+        assert not channel._pending_reactions and not channel._working_emoji_tasks
+        assert not channel._typing_tasks
+    finally:
+        release.set()
+        await asyncio.gather(inbound, return_exceptions=True)
+        await channel.stop()
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,7 @@ import hahobot.gateway.admin as admin_mod
 from hahobot.config.loader import load_runtime_config, save_config
 from hahobot.config.schema import Config
 from hahobot.gateway.admin.security import _request_is_https, _require_same_origin
-from hahobot.gateway.http import create_http_app
+from hahobot.gateway.http import GatewayHttpServer, create_http_app
 from hahobot.gateway.runtime_status import GatewayRuntimeStatusTracker
 from hahobot.heartbeat.service import HeartbeatService
 from hahobot.session.manager import SessionManager
@@ -229,6 +229,31 @@ async def test_gateway_status_route_returns_tracker_snapshot_and_requires_auth(
     assert payload["activeRuns"] == 1
     assert payload["updatedAt"]
     assert payload["updatedAtMs"] > 0
+
+
+@pytest.mark.asyncio
+async def test_status_only_html_without_workspace_survives_workspace_update(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    config = Config()
+    config.gateway.status.enabled = True
+    config.gateway.status.auth_key = "status-only"
+    save_config(config, path)
+    server = GatewayHttpServer("127.0.0.1", 0, config_path=path, workspace=None)
+    route = "/status?format=html&lang=en"
+    assert (await _call_route(server._app, "GET", route)).status == 401
+    for update in (False, True):
+        if update:
+            server.update_runtime_workspace(tmp_path / "new-workspace")
+        response = await _call_route(
+            server._app, "GET", route, headers={"Authorization": "Bearer status-only"}
+        )
+        assert response.status == 200 and response.content_type == "text/html"
+        assert "Uptime" in response.text
+        assert str(tmp_path / "new-workspace") not in response.text
+    assert [resource.canonical for resource in server._app.router.resources()] == [
+        "/healthz",
+        "/status",
+    ]
 
 
 @pytest.mark.asyncio

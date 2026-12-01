@@ -14,50 +14,93 @@ logger = logging.getLogger(__name__)
 # Prevents unbounded memory growth when the agent is slower than inbound rate.
 _DEFAULT_INBOUND_MAXSIZE = 1000
 _DEFAULT_OUTBOUND_MAXSIZE = 1000
+_MAX_WAITING_PER_SESSION = 32
+_CONTROL_CAPACITY = 16
 
 
 @dataclass(slots=True)
 class InboundDelivery:
-    """An accepted message owns one slot until execution starts or it is discarded."""
+    """Hold both session and shared capacity until the turn starts or is discarded."""
 
     message: InboundMessage
-    _slots: asyncio.Queue[None] | None
+    _slots: tuple[asyncio.Queue[None], ...]
 
     def release(self) -> None:
-        if self._slots is not None:
-            self._slots.get_nowait()
-            self._slots.task_done()
-            self._slots = None
+        for quota in self._slots:
+            quota.get_nowait()
+            quota.task_done()
+        self._slots = ()
 
 
 class InboundQueue:
-    """One FIFO with bounded ordinary admissions and a separate slot for /stop."""
+    """FIFO admission with per-session limits and separate command reserves."""
 
     def __init__(self, maxsize: int) -> None:
         self.maxsize = maxsize
         self._ordinary: asyncio.Queue[None] = asyncio.Queue(maxsize)
-        self._control: asyncio.Queue[None] = asyncio.Queue(1)
+        self._session_limit = (
+            min(_MAX_WAITING_PER_SESSION, max(1, maxsize // 2))
+            if maxsize > 0
+            else _MAX_WAITING_PER_SESSION
+        )
+        self._control: asyncio.Queue[None] = asyncio.Queue(_CONTROL_CAPACITY)
+        self._management: asyncio.Queue[None] = asyncio.Queue(_CONTROL_CAPACITY)
+        self._sessions: WeakValueDictionary[
+            tuple[asyncio.Queue[None], str], asyncio.Queue[None]
+        ] = WeakValueDictionary()
+        self.session_key_for: Callable[[InboundMessage], str] = lambda msg: msg.session_key
         self._ready: asyncio.Queue[InboundDelivery] = asyncio.Queue()
 
-    def _slots(self, msg: InboundMessage) -> asyncio.Queue[None]:
-        return self._control if msg.is_stop else self._ordinary
+    def _quotas(self, msg: InboundMessage) -> tuple[asyncio.Queue[None], asyncio.Queue[None]]:
+        if msg.is_stop:
+            shared, limit = self._control, 1
+        elif msg.is_management:
+            shared, limit = self._management, 2
+        else:
+            shared, limit = self._ordinary, self._session_limit
+        key = (shared, self.session_key_for(msg))
+        session = self._sessions.get(key)
+        if session is None:
+            session = self._sessions[key] = asyncio.Queue(limit)
+        return session, shared
 
     def can_accept(self, msg: InboundMessage) -> bool:
-        return not self._slots(msg).full()
+        session, shared = self._quotas(msg)
+        return not session.full() and not shared.full()
 
     def full(self) -> bool:
         """Whether all ordinary slots are in use, including waiting dispatch tasks."""
         return self._ordinary.full()
 
     async def put(self, msg: InboundMessage) -> None:
-        slots = self._slots(msg)
-        await slots.put(None)
-        self._ready.put_nowait(InboundDelivery(msg, slots))
+        while True:
+            session, shared = self._quotas(msg)
+            if session.full():
+                blocked = session
+            elif shared.full():
+                blocked = shared
+            else:
+                self._admit(msg, session, shared)
+                return
+            # Wait for space without holding the other quota. After waking,
+            # reselect the logical session: a route or workspace may have changed.
+            await blocked.put(None)
+            blocked.get_nowait()
+            blocked.task_done()
 
     def put_nowait(self, msg: InboundMessage) -> None:
-        slots = self._slots(msg)
-        slots.put_nowait(None)
-        self._ready.put_nowait(InboundDelivery(msg, slots))
+        session, shared = self._quotas(msg)
+        if session.full() or shared.full():
+            raise asyncio.QueueFull
+        self._admit(msg, session, shared)
+
+    def _admit(
+        self, msg: InboundMessage, session: asyncio.Queue[None], shared: asyncio.Queue[None]
+    ) -> None:
+        # Both slots and the FIFO entry are acquired together, without yielding.
+        session.put_nowait(None)
+        shared.put_nowait(None)
+        self._ready.put_nowait(InboundDelivery(msg, (session, shared)))
 
     async def claim(self) -> InboundDelivery:
         """Transfer the slot to a dispatcher waiting to enter a turn."""

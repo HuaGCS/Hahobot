@@ -28,6 +28,11 @@ class InboundMessage:
         """An exact user stop command may enter even when normal turns are saturated."""
         return self.channel != "system" and self.content.strip().lower() == "/stop"
 
+    @property
+    def is_management(self) -> bool:
+        """Exact status and restart requests share a bounded management reserve."""
+        return self.channel != "system" and self.content.strip().lower() in {"/status", "/restart"}
+
 
 @dataclass
 class OutboundMessage:
