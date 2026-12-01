@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.14] - 2026-12-01
+
+### Fixed
+
+- Status-only HTTP apps render the HTML status page without a workspace. Bearer authentication
+  still applies when configured.
+- One-shot `hahobot agent -m` prints the `/stop` acknowledgement and returns the final reply when
+  the model calls the `message` tool without an outbound receiver. Manual session compaction
+  also runs without an outbound channel queue.
+- New WebUI conversations wait for a workspace switch before checking the form's workspace.
+  Persona switches schedule background archive enrichment only after the new session has
+  been saved.
+- Telegram and Slack add acknowledgement reactions only to accepted messages. Telegram
+  button interactions preserve the user's language in overload feedback. Discord and Matrix
+  keep the previous turn's typing or reaction state when declining an overloaded message.
+
+### Changed
+
+- The default ordinary inbound limit is 1,000 waiting messages overall and 32 per logical
+  session. `/stop` has 16 separate slots, one per session. `/status` and `/restart` share
+  another 16 slots, up to two per session. Accepted messages retain FIFO order.
+
 ## [0.1.13] - 2026-12-01
 
 ### Fixed
@@ -227,6 +249,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Initial tagged release of Hahobot, the workspace-first local agent runtime
   (CLI agent, multi-channel gateway, OpenAI-compatible API).
 
+[0.1.14]: https://github.com/HuaGCS/Hahobot/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/HuaGCS/Hahobot/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/HuaGCS/Hahobot/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/HuaGCS/Hahobot/compare/v0.1.10...v0.1.11
