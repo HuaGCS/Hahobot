@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from hahobot.agent.dream_draft import DreamDraft
 from hahobot.agent.memory_metadata import format_memory_metadata_summary
 from hahobot.agent.memory_store import MemoryStore
 from hahobot.agent.runner import AgentRunner, AgentRunSpec
-from hahobot.agent.tools.registry import ToolRegistry
+from hahobot.utils.memory_lock import persona_write_lock
 from hahobot.utils.prompt_templates import render_template
 
 if TYPE_CHECKING:
@@ -42,7 +46,6 @@ class Dream:
         self.max_iterations = max_iterations
         self.max_tool_result_chars = max_tool_result_chars
         self._runner = AgentRunner(provider)
-        self._tools = self._build_tools()
 
     def for_store(self, store: MemoryStore) -> Dream:
         """Bind a run to its persona workspace and a snapshot of the current settings."""
@@ -55,28 +58,21 @@ class Dream:
             self.max_tool_result_chars,
         )
 
-    # -- tool registry -------------------------------------------------------
-
-    def _build_tools(self) -> ToolRegistry:
-        """Build a minimal tool registry for the Dream agent."""
-        from hahobot.agent.tools.filesystem import EditFileTool, ReadFileTool, WriteFileTool
-
-        tools = ToolRegistry()
-        workspace = self.store.workspace
-        tools.register(ReadFileTool(workspace=workspace, allowed_dir=workspace))
-        tools.register(EditFileTool(workspace=workspace, allowed_dir=workspace))
-        tools.register(WriteFileTool(workspace=workspace, allowed_dir=workspace))
-        return tools
-
-    # -- main entry ----------------------------------------------------------
-
     async def run(self) -> bool:
-        """Process unprocessed history entries. Returns True if work was done."""
-        last_cursor = self.store.get_last_dream_cursor()
-        entries = self.store.read_unprocessed_history(since_cursor=last_cursor)
-        if not entries:
-            return False
+        """Process unprocessed history entries. Returns True if a batch was attempted."""
+        with ExitStack() as cleanup:
+            with persona_write_lock(self.store.workspace):
+                last_cursor = self.store.get_last_dream_cursor()
+                entries = self.store.read_unprocessed_history(since_cursor=last_cursor)
+                if not entries:
+                    return False
+                directory = cleanup.enter_context(TemporaryDirectory(prefix="hahobot-dream-"))
+                draft = DreamDraft(self.store, Path(directory))
+            return await self._reflect(draft, last_cursor, entries)
 
+    async def _reflect(
+        self, draft: DreamDraft, last_cursor: int, entries: list[dict[str, Any]]
+    ) -> bool:
         batch = entries[: self.max_batch_size]
         logger.info(
             "Dream: processing {} entries (cursor {}→{}), batch={}",
@@ -91,11 +87,11 @@ class Dream:
 
         # Current file contents
         current_date = datetime.now().strftime("%Y-%m-%d")
-        current_memory = self.store.read_memory() or "(empty)"
-        current_soul = self.store.read_soul() or "(empty)"
-        current_user = self.store.read_user() or "(empty)"
-        current_profile = self.store.read_profile() or "(empty)"
-        current_insights = self.store.read_insights() or "(empty)"
+        current_memory = draft.text("memory/MEMORY.md") or "(empty)"
+        current_soul = draft.text("SOUL.md") or "(empty)"
+        current_user = draft.text("USER.md") or "(empty)"
+        current_profile = draft.text("PROFILE.md") or "(empty)"
+        current_insights = draft.text("INSIGHTS.md") or "(empty)"
         profile_metadata = format_memory_metadata_summary(
             "" if current_profile == "(empty)" else current_profile
         )
@@ -138,7 +134,6 @@ class Dream:
         # Phase 2: Delegate to AgentRunner with read_file / edit_file / write_file
         phase2_prompt = f"## Analysis Result\n{analysis}\n\n{file_context}"
 
-        tools = self._tools
         messages: list[dict[str, Any]] = [
             {
                 "role": "system",
@@ -151,7 +146,7 @@ class Dream:
             result = await self._runner.run(
                 AgentRunSpec(
                     initial_messages=messages,
-                    tools=tools,
+                    tools=draft.tools,
                     model=self.model,
                     max_iterations=self.max_iterations,
                     max_tool_result_chars=self.max_tool_result_chars,
@@ -174,43 +169,18 @@ class Dream:
             logger.exception("Dream Phase 2 failed")
             result = None
 
-        # Build changelog from tool events
-        changelog: list[str] = []
-        if result and result.tool_events:
-            for event in result.tool_events:
-                if event["status"] == "ok":
-                    changelog.append(f"{event['name']}: {event['detail']}")
-
-        new_cursor = batch[-1]["cursor"]
         if result and result.stop_reason == "completed":
-            # Only acknowledge a batch once Phase 2 completed. An exception or
-            # iteration limit may have left the memory edits incomplete; keeping
-            # the cursor in place makes the same history retryable next run.
-            self.store.set_last_dream_cursor(new_cursor)
-            self.store.compact_history()
-            logger.info(
-                "Dream done: {} change(s), cursor advanced to {}",
-                len(changelog),
-                new_cursor,
-            )
+            try:
+                draft.publish(last_cursor, batch)
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.warning("Dream could not publish batch: {}", exc)
+            else:
+                logger.info("Dream batch complete through cursor {}", batch[-1]["cursor"])
+                try:
+                    self.store.compact_history()
+                except OSError as exc:
+                    logger.warning("Dream batch saved; history compaction failed: {}", exc)
         else:
             reason = result.stop_reason if result else "exception"
-            logger.warning(
-                "Dream incomplete ({}): cursor remains at {} for retry",
-                reason,
-                last_cursor,
-            )
-
-        # Git auto-commit only acknowledges completed batches with actual changes.
-        if (
-            result
-            and result.stop_reason == "completed"
-            and changelog
-            and self.store.git.is_initialized()
-        ):
-            ts = batch[-1]["timestamp"]
-            sha = self.store.git.auto_commit(f"dream: {ts}, {len(changelog)} change(s)")
-            if sha:
-                logger.info("Dream commit: {}", sha)
-
+            logger.warning("Dream incomplete ({}): discarded draft for retry", reason)
         return True

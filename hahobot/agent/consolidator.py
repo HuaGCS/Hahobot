@@ -77,12 +77,16 @@ class Consolidator:
     def _get_store(self, session: Session) -> MemoryStore:
         """Return the memory store associated with the active persona."""
         store_root = persona_workspace(self.workspace, self._get_persona(session))
-        return self._stores.setdefault(store_root, MemoryStore(store_root))
+        return self._stores.setdefault(
+            store_root, MemoryStore(store_root, root_workspace=self.workspace)
+        )
 
     def _get_default_store(self) -> MemoryStore:
         """Return the default persona store for session-less consolidation contexts."""
         store_root = persona_workspace(self.workspace, DEFAULT_PERSONA)
-        return self._stores.setdefault(store_root, MemoryStore(store_root))
+        return self._stores.setdefault(
+            store_root, MemoryStore(store_root, root_workspace=self.workspace)
+        )
 
     def _get_archive_store(self, session: Session | None) -> HistoryArchiveStore:
         """Return the structured archive store for the active persona."""

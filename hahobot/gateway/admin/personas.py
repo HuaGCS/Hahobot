@@ -56,6 +56,7 @@ from hahobot.gateway.admin.constants import (
     _SCENE_NAME_RE,
 )
 from hahobot.utils.helpers import _write_text_atomic, detect_image_mime
+from hahobot.utils.memory_lock import persona_write_lock
 
 
 @dataclass(frozen=True)
@@ -590,6 +591,16 @@ def _persona_file_map(workspace: Path, persona: str) -> dict[str, Path]:
 
 def _save_persona_files(root: Path, values: dict[Path, str]) -> None:
     """Commit validated editor values, restoring earlier files if a later change fails."""
+    with ExitStack() as creation:
+        if not root.exists():
+            root.mkdir(parents=True)
+            creation.callback(root.rmdir)
+        with persona_write_lock(root):
+            _apply_persona_files(root, values)
+        creation.pop_all()
+
+
+def _apply_persona_files(root: Path, values: dict[Path, str]) -> None:
     required = (root / "SOUL.md", root / "USER.md")
     scaffold = (*required, root / "memory/MEMORY.md", root / "memory/HISTORY.md")
     contents: dict[Path, str | None] = {path: "" for path in scaffold if not path.exists()}
@@ -600,7 +611,7 @@ def _save_persona_files(root: Path, values: dict[Path, str]) -> None:
             contents[path] = None  # An empty optional field deletes its file.
 
     with ExitStack() as scratch, ExitStack() as rollback:
-        for directory in (root, root / "memory", root / PERSONA_METADATA_DIRNAME):
+        for directory in (root / "memory", root / PERSONA_METADATA_DIRNAME):
             if not directory.exists():
                 directory.mkdir(parents=True)
                 rollback.callback(directory.rmdir)
@@ -972,39 +983,40 @@ async def _admin_persona_migrate_user(request: web.Request) -> web.Response:
     _require_admin_auth(request)
     persona = _resolved_persona_or_404(request)
     files = _persona_file_map(_runtime_workspace(request), persona)
-    values = {
-        "USER.md": _read_text(files["USER.md"]),
-        "PROFILE.md": _read_text(files["PROFILE.md"]),
-        "INSIGHTS.md": _read_text(files["INSIGHTS.md"]),
-    }
-
     try:
-        user_md, profile_md, insights_md, moved_profile, moved_insights = (
-            _migrate_legacy_user_sections(
-                values["USER.md"],
-                values["PROFILE.md"],
-                values["INSIGHTS.md"],
-            )
-        )
-        if moved_profile == 0 and moved_insights == 0:
-            raise _redirect(request, f"/admin/personas/{quote(persona, safe='')}?migrated=none")
+        with persona_write_lock(files["USER.md"].parent):
+            values = {
+                "USER.md": _read_text(files["USER.md"]),
+                "PROFILE.md": _read_text(files["PROFILE.md"]),
+                "INSIGHTS.md": _read_text(files["INSIGHTS.md"]),
+            }
 
-        _save_persona_files(
-            files["USER.md"].parent,
-            {
-                files["USER.md"]: user_md,
-                files["PROFILE.md"]: profile_md,
-                files["INSIGHTS.md"]: insights_md,
-            },
-        )
+            user_md, profile_md, insights_md, moved_profile, moved_insights = (
+                _migrate_legacy_user_sections(
+                    values["USER.md"],
+                    values["PROFILE.md"],
+                    values["INSIGHTS.md"],
+                )
+            )
+            if moved_profile == 0 and moved_insights == 0:
+                raise _redirect(request, f"/admin/personas/{quote(persona, safe='')}?migrated=none")
+
+            _save_persona_files(
+                files["USER.md"].parent,
+                {
+                    files["USER.md"]: user_md,
+                    files["PROFILE.md"]: profile_md,
+                    files["INSIGHTS.md"]: insights_md,
+                },
+            )
     except web.HTTPFound:
         raise
     except Exception as exc:
         page_values = {
             "SOUL.md": _read_text(files["SOUL.md"]),
-            "USER.md": values["USER.md"],
-            "PROFILE.md": values["PROFILE.md"],
-            "INSIGHTS.md": values["INSIGHTS.md"],
+            "USER.md": _read_text(files["USER.md"]),
+            "PROFILE.md": _read_text(files["PROFILE.md"]),
+            "INSIGHTS.md": _read_text(files["INSIGHTS.md"]),
             "STYLE.md": _read_text(files["STYLE.md"]),
             "LORE.md": _read_text(files["LORE.md"]),
             "VOICE.json": _read_json_text(files["VOICE.json"]),

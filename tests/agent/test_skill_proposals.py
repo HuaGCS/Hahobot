@@ -106,3 +106,71 @@ def test_reject_rejects_unknown_skill(tmp_path: Path) -> None:
 def test_reject_rejects_invalid_name(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="invalid skill name"):
         reject_proposed_skill(tmp_path, "../escape")
+
+
+@pytest.mark.parametrize("link", ["skills", "proposed", "example", "SKILL.md"])
+def test_review_refuses_proposals_through_symlinks(tmp_path, link):
+    workspace = tmp_path / "workspace"
+    external = tmp_path / "outside"
+    rel = Path("skills/proposed/example/SKILL.md")
+    index = rel.parts.index(link)
+    target = workspace.joinpath(*rel.parts[: index + 1])
+    target.parent.mkdir(parents=True)
+    if link == "SKILL.md":
+        external.write_text("private")
+    else:
+        external.mkdir()
+        secret = external.joinpath(*rel.parts[index + 1 :])
+        secret.parent.mkdir(parents=True, exist_ok=True)
+        secret.write_text("private")
+    target.symlink_to(external, target_is_directory=external.is_dir())
+
+    assert list_proposed_skills(workspace) == []
+    for action in (approve_proposed_skill, reject_proposed_skill):
+        with pytest.raises(ValueError, match="symlink"):
+            action(workspace, "example")
+    assert (workspace / rel).read_text() == "private"
+
+
+@pytest.mark.parametrize("action", [approve_proposed_skill, reject_proposed_skill])
+def test_existing_legacy_persona_proposal_can_be_reviewed_at_root(tmp_path, action):
+    existing = _seed_proposal(tmp_path / "personas/chef", "menu", "old proposal")
+    invalid = _seed_proposal(tmp_path / "personas/.hidden", "hidden", "hidden")
+    assert [p.path for p in list_proposed_skills(tmp_path)] == [existing]
+    result = action(tmp_path, "menu")
+    if action is approve_proposed_skill:
+        assert result == active_skill_dir(tmp_path, "menu")
+        assert (result / "SKILL.md").read_text() == "old proposal"
+    assert invalid.exists() and not existing.exists()
+
+
+def test_ambiguous_legacy_proposal_actions_refuse_to_select_a_persona(tmp_path):
+    from hahobot.agent.skill_proposals import publish_proposed_skill
+
+    first = _seed_proposal(tmp_path / "personas/chef", "menu", "first")
+    with pytest.raises(ValueError, match="already exists"):
+        publish_proposed_skill(tmp_path, "menu", "new")
+    second = _seed_proposal(tmp_path, "menu", "second")
+    for action in (approve_proposed_skill, reject_proposed_skill):
+        with pytest.raises(ValueError, match="multiple proposals"):
+            action(tmp_path, "menu")
+    assert {p.path for p in list_proposed_skills(tmp_path)} == {first, second}
+    assert first.read_text() == "first" and second.read_text() == "second"
+
+
+def test_unsafe_legacy_review_root_is_ignored_for_other_personas(tmp_path):
+    from hahobot.agent.skill_proposals import publish_proposed_skill
+
+    workspace = tmp_path / "workspace"
+    external = tmp_path / "external-skills"
+    external.mkdir()
+    private = _seed_proposal(external, "foreign", "private")
+    child = workspace / "personas/old"
+    child.mkdir(parents=True)
+    (child / "skills").symlink_to(external / "skills", target_is_directory=True)
+    publish_proposed_skill(workspace, "menu", "root candidate")
+    assert [p.name for p in list_proposed_skills(workspace)] == ["menu"]
+    assert (approve_proposed_skill(workspace, "menu") / "SKILL.md").read_text() == "root candidate"
+    with pytest.raises(ValueError, match="no proposed skill"):
+        reject_proposed_skill(workspace, "foreign")
+    assert private.read_text() == "private"

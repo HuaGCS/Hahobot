@@ -436,7 +436,10 @@ async def test_dream_versions_and_restore_use_current_persona_and_reject_tempora
     for persona in ("default", "coder"):
         store = loop.context.memory_store(persona)
         store.write_memory(f"{persona} before")
-        assert store.git.init()
+        if persona == "default":
+            assert store.git.init()
+        else:
+            assert store.git.is_initialized()
         store.write_memory(f"{persona} after")
         sha = store.git.auto_commit(f"{persona} version")
         assert sha
@@ -465,6 +468,85 @@ async def test_dream_versions_and_restore_use_current_persona_and_reject_tempora
     assert "Restored Dream" in reply.content
     assert loop.context.memory.read_memory() == "default after"
     assert loop.context.memory_store("coder").read_memory() == "coder before"
+
+
+@pytest.mark.parametrize("unborn_repo", [False, True])
+async def test_first_persona_dream_bootstraps_its_own_history_and_restores_new_file(
+    tmp_path, monkeypatch, unborn_repo
+):
+    from dulwich import porcelain
+    from dulwich.repo import Repo
+
+    _make_persona(tmp_path, "coder", "original soul")
+    _make_persona(tmp_path, "other", "unused")
+    (tmp_path / ".gitignore").write_text("existing root rule\n")
+    loop, provider = _make_loop(tmp_path)
+    session = loop.sessions.get_or_create("cli:direct")
+    session.metadata["persona"] = "coder"
+    loop.sessions.save(session)
+    store = loop.context.memory_store("coder")
+    store.append_history("The user confirmed their preference.")
+    assert not (store.workspace / ".git").exists()
+    if unborn_repo:
+        (store.workspace / "draft.txt").write_text("manually staged")
+        with Repo.init(str(store.workspace)) as repo:
+            porcelain.add(repo, paths=["draft.txt"])
+
+    provider.chat_with_retry = AsyncMock(return_value=SimpleNamespace(content="add profile"))
+
+    async def phase_two(_runner, spec):
+        result = await spec.tools.execute(
+            "write_file", {"path": "PROFILE.md", "content": "new profile"}
+        )
+        assert result.startswith("Successfully")
+        return SimpleNamespace(
+            stop_reason="completed",
+            tool_events=[{"name": "write_file", "status": "ok", "detail": "PROFILE.md"}],
+        )
+
+    monkeypatch.setattr("hahobot.agent.runner.AgentRunner.run", phase_two)
+    await loop.run_scheduled_dreams()
+    assert store.read_profile() == "new profile"
+    commits = store.git.log()
+    assert len(commits) == 2
+    assert commits[0].message.startswith("dream:")
+    preview = await loop.process_direct("/dream log", session_key=session.key)
+    assert commits[0].sha in preview.content
+    assert "new profile" in preview.content
+    restored = await loop.process_direct(
+        f"/dream restore {commits[0].sha}", session_key=session.key
+    )
+    assert "Restored Dream" in restored.content
+    assert not store.profile_file.exists()
+    assert not store.insights_file.exists()
+    assert store.read_soul() == "original soul"
+    with Repo(str(store.workspace)) as repo:
+        if unborn_repo:
+            assert set(repo.open_index()) == {b"draft.txt", b"SOUL.md"}
+            assert b"draft.txt" not in repo[repo[repo.head()].tree]
+        else:
+            assert set(repo.open_index()) == {b".gitignore", b"SOUL.md"}
+    assert not (tmp_path / ".git").exists()
+    assert (tmp_path / ".gitignore").read_text() == "existing root rule\n"
+    assert not (tmp_path / "personas/other/.git").exists()
+
+
+@pytest.mark.parametrize("command", ["/dream log", "/dream restore"])
+async def test_persona_dream_commands_initialize_existing_persona_before_any_run(tmp_path, command):
+    _make_persona(tmp_path, "coder", "coder")
+    loop, _provider = _make_loop(tmp_path)
+    session = loop.sessions.get_or_create("cli:direct")
+    session.metadata["persona"] = "coder"
+    loop.sessions.save(session)
+    assert not (tmp_path / "personas/coder/.git").exists()
+
+    reply = await loop.process_direct(command, session_key=session.key)
+
+    store = loop.context.memory_store("coder")
+    assert len(store.git.log()) == 1
+    assert store.git.log()[0].sha in reply.content
+    assert not store.profile_file.exists()
+    assert not (tmp_path / ".git").exists()
 
 
 def test_dream_runtime_config_follows_override_model_and_workspace(tmp_path):

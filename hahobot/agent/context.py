@@ -239,7 +239,9 @@ IMPORTANT: To send files (images, documents, audio, video) to the user, you MUST
     def memory_store(self, persona: str) -> MemoryStore:
         """Return the memory store for the active persona (cached per persona)."""
         if persona not in self._memory_stores:
-            self._memory_stores[persona] = MemoryStore(persona_workspace(self.workspace, persona))
+            self._memory_stores[persona] = MemoryStore(
+                persona_workspace(self.workspace, persona), root_workspace=self.workspace
+            )
         return self._memory_stores[persona]
 
     def _read_persona_overlay_file(self, persona: str, filename: str) -> str:

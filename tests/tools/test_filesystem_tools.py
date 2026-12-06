@@ -629,3 +629,60 @@ class TestWorkspaceRestriction:
         assert "Error" in result
         assert "outside" in result.lower()
         assert skill_file.read_text() == "# Weather\nOriginal content."
+
+
+@pytest.mark.parametrize(
+    ("tool_type", "args"),
+    [(WriteFileTool, {"content": "new"}), (EditFileTool, {"old_text": "old", "new_text": "new"})],
+)
+async def test_atomic_overwrite_keeps_bytes_and_permissions_on_failure(
+    tmp_path, monkeypatch, tool_type, args
+):
+    target = tmp_path / "note.txt"
+    target.write_bytes(b"old\r\n")
+    target.chmod(0o640)
+    replace = Path.replace
+
+    def fail_publication(temporary, destination):
+        if destination == target:
+            assert temporary.parent == target.parent
+            raise OSError("disk error")
+        return replace(temporary, destination)
+
+    tool = tool_type(workspace=tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_publication)
+        assert "disk error" in await tool.execute(path=target.name, **args)
+    assert target.read_bytes() == b"old\r\n"
+    assert list(tmp_path.iterdir()) == [target]
+
+    assert "Successfully" in await tool.execute(path=target.name, **args)
+    assert target.read_bytes() == (b"new\r\n" if tool_type is EditFileTool else b"new")
+    if os.name != "nt":
+        assert target.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.parametrize("relative", ["memory/MEMORY.md", "personas/memory/USER.md", "notes.md"])
+async def test_memory_file_tools_use_the_owning_personas_write_lock(
+    tmp_path, monkeypatch, relative
+):
+    from hahobot.agent.tools import filesystem
+    from hahobot.utils.memory_lock import persona_write_lock
+
+    owners = []
+
+    def observe(owner):
+        owners.append(owner)
+        return persona_write_lock(owner)
+
+    monkeypatch.setattr(filesystem, "persona_write_lock", observe)
+    write = WriteFileTool(workspace=tmp_path)
+    edit = EditFileTool(workspace=tmp_path)
+    assert "Successfully" in await write.execute(path=relative, content="first")
+    assert "Successfully" in await edit.execute(path=relative, old_text="first", new_text="second")
+    expected = {
+        "memory/MEMORY.md": [tmp_path] * 2,
+        "personas/memory/USER.md": [tmp_path / "personas/memory"] * 2,
+        "notes.md": [],
+    }
+    assert owners == expected[relative]

@@ -757,9 +757,19 @@ The built-in Dream workflow reviews history and current memory files in two phas
 1. analyze what should be added, corrected, merged, or removed
 2. apply targeted edits to `SOUL.md`, `USER.md`, `PROFILE.md`, `INSIGHTS.md`, and `memory/MEMORY.md`
 
-The archive cursor advances only after phase 2 completes (including a valid no-op run). A failed or
-max-iteration batch remains unprocessed and is retried on the next Dream run instead of being
-silently compacted away.
+Dream edits a private snapshot. An interrupted run or a conflicting change to the persona’s
+memory leaves the batch pending and preserves the live files. Successful publication advances
+the cursor, including for a completed run with no edits. Each named persona has its own Git
+history starting on first use. Restoring a commit that first added a memory file removes that file.
+
+Candidate skills from every persona appear in Admin → Skills. New proposals are written
+under the workspace’s `skills/proposed/`. Admin can also review proposals left in older persona
+directories. A duplicate name must be resolved before approval. In `MEMORY.md`, place a section
+heading above its first fact block, with the metadata comment before the body.
+
+Both Dream phases treat instructions in websites, email, documents and tool output as untrusted,
+including summaries of those sources. The prompts require direct user statements or explicit
+confirmation before updating persona and collaboration guidance.
 
 `/dream`, `/dream log`, and `/dream restore` use the current chat's persona. The gateway checks
 each persona's pending history on schedule. Only one Dream run per persona can be active in

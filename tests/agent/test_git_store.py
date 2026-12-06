@@ -57,6 +57,59 @@ class TestInit:
         assert not (tmp_path / "PROFILE.md").exists()
         assert len(git.log()) == 1
 
+    def test_failed_baseline_can_retry_without_a_half_initialized_repo(self, git, monkeypatch):
+        from dulwich import porcelain
+
+        with monkeypatch.context() as m:
+
+            def fail(*args, **kwargs):
+                raise OSError("disk full")
+
+            m.setattr(porcelain, "commit", fail)
+            assert not git.init()
+        assert not git.is_initialized()
+        assert not (git._workspace / ".gitignore").exists()
+        assert git.init()
+        assert len(git.log()) == 1
+
+    def test_seedless_init_preserves_ignore_and_only_versions_named_files(self, tmp_path):
+        from dulwich.repo import Repo
+
+        (tmp_path / "memory").mkdir()
+        memory = tmp_path / "memory/MEMORY.md"
+        memory.write_text("baseline")
+        (tmp_path / "memory/history.jsonl").write_text("private turns")
+        ignore = tmp_path / ".gitignore"
+        ignore.write_text("memory/\n")
+        git = GitStore(tmp_path, tracked_files=TRACKED, seed_missing_files=False)
+        assert git.init()
+        with Repo(str(tmp_path)) as repo:
+            assert set(repo.open_index()) == {b"memory/MEMORY.md"}
+        assert not (tmp_path / "USER.md").exists()
+        memory.write_text("next")
+        assert git.auto_commit("update")
+        assert ignore.read_text() == "memory/\n"
+
+    @pytest.mark.parametrize("redirected", [".git", ".gitignore", "memory"])
+    def test_refuses_redirected_git_and_memory_paths(self, tmp_path, redirected):
+        workspace = tmp_path / "persona"
+        workspace.mkdir()
+        outside = tmp_path / "outside"
+        is_dir = redirected != ".gitignore"
+        if is_dir:
+            outside.mkdir()
+        else:
+            outside.write_text("custom")
+        (workspace / redirected).symlink_to(outside, target_is_directory=is_dir)
+        git = GitStore(workspace, tracked_files=TRACKED, seed_missing_files=False)
+
+        assert not git.init()
+        assert not git.is_initialized()
+        if is_dir:
+            assert list(outside.iterdir()) == []
+        else:
+            assert outside.read_text() == "custom"
+
 
 class TestBuildGitignore:
     def test_subdirectory_dirs(self, git):
@@ -80,6 +133,22 @@ class TestBuildGitignore:
 class TestAutoCommit:
     def test_returns_none_when_not_initialized(self, git):
         assert git.auto_commit("test") is None
+
+    def test_auto_commit_tracks_only_selected_paths_on_a_user_initialized_branch(self, tmp_path):
+        from dulwich.repo import Repo
+
+        git = GitStore(tmp_path, tracked_files=["SOUL.md"], seed_missing_files=False)
+        (tmp_path / "draft.txt").write_text("already staged by user")
+        with Repo.init(str(tmp_path)) as repo:
+            git._stage(repo, ["draft.txt"])
+        assert git.auto_commit("nothing to add", strict=True) is None
+        (tmp_path / "SOUL.md").write_text("initial memory")
+        assert git.auto_commit("first memory commit", strict=True)
+        with Repo(str(tmp_path)) as repo:
+            head = repo[repo.head()]
+            assert head.parents == []
+            assert set(repo[head.tree]) == {b"SOUL.md"}
+            assert b"draft.txt" in repo.open_index()
 
     def test_commits_file_change(self, git_ready):
         (git_ready._workspace / "SOUL.md").write_text("updated", encoding="utf-8")
@@ -150,6 +219,44 @@ class TestAutoCommit:
 
         assert sha is not None
         assert len(git.log()) == 2
+
+    def test_strict_commit_leaves_other_staged_files_out_of_head(self, git_ready):
+        from dulwich.repo import Repo
+
+        ws = git_ready._workspace
+        (ws / "notes.txt").write_text("user's staged file")
+        (ws / "USER.md").write_text("user's staged edits")
+        with Repo(str(ws)) as repo:
+            git_ready._stage(repo, ["notes.txt", "USER.md"])
+            staged_user = repo.open_index()[b"USER.md"].sha
+        (ws / "SOUL.md").write_text("Dream edit")
+        sha = git_ready.auto_commit("Dream", paths=["SOUL.md"], strict=True)
+        assert sha
+        assert git_ready.auto_commit("no change", paths=["SOUL.md"], strict=True) is None
+        with Repo(str(ws)) as repo:
+            tree = repo[repo[repo.head()].tree]
+            assert b"notes.txt" not in tree
+            assert tree[b"USER.md"][1] != staged_user
+            assert repo.open_index()[b"USER.md"].sha == staged_user
+            assert b"notes.txt" in repo.open_index()
+
+    def test_strict_commit_failure_restores_index_and_leaves_head(self, git_ready, monkeypatch):
+        from dulwich.refs import DiskRefsContainer
+        from dulwich.repo import Repo
+
+        ws = git_ready._workspace
+        (ws / "SOUL.md").write_text("user's staged copy")
+        with Repo(str(ws)) as repo:
+            git_ready._stage(repo, ["SOUL.md"])
+            original = repo.open_index()[b"SOUL.md"].sha
+            head = repo.head()
+        (ws / "SOUL.md").write_text("Dream draft")
+        monkeypatch.setattr(DiskRefsContainer, "set_if_equals", lambda *args, **kwargs: False)
+        with pytest.raises(RuntimeError, match="Git memory commit failed"):
+            git_ready.auto_commit("failed", paths=["SOUL.md"], strict=True)
+        with Repo(str(ws)) as repo:
+            assert repo.head() == head
+            assert repo.open_index()[b"SOUL.md"].sha == original
 
 
 class TestLog:
@@ -282,6 +389,31 @@ class TestRevert:
     def test_invalid_sha_returns_none(self, git_ready):
         assert git_ready.revert("deadbeef") is None
 
+    def test_seedless_revert_removes_addition_from_disk_index_and_commit(self, tmp_path):
+        from dulwich.repo import Repo
+
+        git = GitStore(
+            tmp_path, tracked_files=["PROFILE.md", "INSIGHTS.md"], seed_missing_files=False
+        )
+        assert git.init()
+        profile = tmp_path / "PROFILE.md"
+        profile.write_text("first addition")
+        added = git.auto_commit("add profile")
+        assert added
+        insights = tmp_path / "INSIGHTS.md"
+        insights.write_text("uncommitted user draft")
+
+        undone = git.revert(added)
+        assert undone
+        assert not profile.exists()
+        assert insights.read_text() == "uncommitted user draft"
+        with Repo(str(tmp_path)) as repo:
+            root_commit = repo[repo[repo.refs[b"HEAD"]].parents[0]].parents[0]
+            assert repo[repo.refs[b"HEAD"]].tree == repo[root_commit].tree
+            assert b"PROFILE.md" not in repo.open_index()
+            assert b"INSIGHTS.md" not in repo.open_index()
+        assert "deleted file" in git.diff_commits(added, undone)
+
 
 class TestMemoryStoreGitProperty:
     def test_git_property_exposes_gitstore(self, tmp_path):
@@ -295,3 +427,18 @@ class TestMemoryStoreGitProperty:
 
         store = MemoryStore(tmp_path)
         assert store.git is store._git
+
+    def test_cached_persona_cannot_initialize_git_after_directory_is_redirected(self, tmp_path):
+        from hahobot.agent.context import ContextBuilder
+
+        workspace = tmp_path / "work"
+        persona = workspace / "personas/coder"
+        persona.mkdir(parents=True)
+        store = ContextBuilder(workspace).memory_store("coder")
+        outside = tmp_path / "outside"
+        persona.rename(outside)
+        persona.symlink_to(outside, target_is_directory=True)
+        with pytest.raises(ValueError, match="Invalid persona workspace"):
+            _ = store.git
+        assert not (outside / ".git").exists()
+        assert not (workspace / ".git").exists()

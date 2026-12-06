@@ -2,7 +2,9 @@
 
 import difflib
 import mimetypes
+import os
 import stat
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +16,9 @@ from hahobot.agent.tools.schema import (
     tool_parameters_schema,
 )
 from hahobot.config.paths import get_media_dir
-from hahobot.utils.helpers import build_image_content_blocks, detect_image_mime
+from hahobot.utils.gitstore import PERSONA_MEMORY_FILES
+from hahobot.utils.helpers import _write_text_atomic, build_image_content_blocks, detect_image_mime
+from hahobot.utils.memory_lock import persona_write_lock
 
 
 def _resolve_path(
@@ -67,6 +71,25 @@ class _FsTool(Tool):
     def _resolve(self, path: str) -> Path:
         return _resolve_path(path, self._workspace, self._allowed_dir, self._extra_allowed_dirs)
 
+    def _memory_write_lock(self, target: Path) -> AbstractContextManager:
+        if self._workspace is not None:
+            root = self._workspace.resolve()
+            if target.is_relative_to(root):
+                parts = target.relative_to(root).parts
+                owner = (
+                    root / parts[0] / parts[1]
+                    if len(parts) >= 3 and parts[0] == "personas"
+                    else root
+                )
+                name = target.relative_to(owner).as_posix()
+                if name in PERSONA_MEMORY_FILES or name in {
+                    "memory/history.jsonl",
+                    "memory/.cursor",
+                    "memory/.dream_cursor",
+                }:
+                    return persona_write_lock(owner)
+        return nullcontext()
+
     def _resolve_write_target(self, path: str) -> Path:
         target = _resolve_path(path, self._workspace, self._allowed_dir, for_write=True)
         try:
@@ -75,6 +98,8 @@ class _FsTool(Tool):
             return target
         if not stat.S_ISREG(mode):
             raise ValueError(f"Not a regular file: {path}")
+        if not os.access(target, os.W_OK):
+            raise PermissionError(f"File is not writable: {path}")
         return target
 
 
@@ -251,7 +276,8 @@ class WriteFileTool(_FsTool):
                 raise ValueError("Unknown content")
             fp = self._resolve_write_target(path)
             fp.parent.mkdir(parents=True, exist_ok=True)
-            fp.write_text(content, encoding="utf-8", newline="")
+            with self._memory_write_lock(fp):
+                _write_text_atomic(fp, content, newline="")
             return f"Successfully wrote {len(content)} characters to {fp}"
         except PermissionError as e:
             return f"Error: {e}"
@@ -337,35 +363,36 @@ class EditFileTool(_FsTool):
             if old_text == new_text:
                 return "Error: new_text must be different from old_text."
 
-            raw = fp.read_bytes()
-            uses_crlf = b"\r\n" in raw
-            content = raw.decode("utf-8").replace("\r\n", "\n")
-            match, count = _find_match(content, old_text.replace("\r\n", "\n"))
+            with self._memory_write_lock(fp):
+                raw = fp.read_bytes()
+                uses_crlf = b"\r\n" in raw
+                content = raw.decode("utf-8").replace("\r\n", "\n")
+                match, count = _find_match(content, old_text.replace("\r\n", "\n"))
 
-            if match is None:
-                return self._not_found_msg(old_text, content, path)
-            # Use the actual literal occurrence count for the uniqueness guard
-            # since fuzzy matching may report a different window count.
-            literal_count = content.count(match)
-            if literal_count > 1 and not replace_all:
-                return (
-                    f"Warning: old_text appears {literal_count} times. "
-                    "Provide more context to make it unique, or set replace_all=true."
-                )
+                if match is None:
+                    return self._not_found_msg(old_text, content, path)
+                # Use the actual literal occurrence count for the uniqueness guard
+                # since fuzzy matching may report a different window count.
+                literal_count = content.count(match)
+                if literal_count > 1 and not replace_all:
+                    return (
+                        f"Warning: old_text appears {literal_count} times. "
+                        "Provide more context to make it unique, or set replace_all=true."
+                    )
 
-            norm_new = new_text.replace("\r\n", "\n")
-            if replace_all:
-                # When using fuzzy match, content.replace(match, ...) may hit
-                # more literal occurrences than the fuzzy window count.  Use the
-                # actual literal count for the duplicate guard above, and replace
-                # all literal occurrences consistently.
-                new_content = content.replace(match, norm_new)
-            else:
-                new_content = content.replace(match, norm_new, 1)
-            if uses_crlf:
-                new_content = new_content.replace("\n", "\r\n")
+                norm_new = new_text.replace("\r\n", "\n")
+                if replace_all:
+                    # When using fuzzy match, content.replace(match, ...) may hit
+                    # more literal occurrences than the fuzzy window count.  Use the
+                    # actual literal count for the duplicate guard above, and replace
+                    # all literal occurrences consistently.
+                    new_content = content.replace(match, norm_new)
+                else:
+                    new_content = content.replace(match, norm_new, 1)
+                if uses_crlf:
+                    new_content = new_content.replace("\n", "\r\n")
 
-            fp.write_bytes(new_content.encode("utf-8"))
+                _write_text_atomic(fp, new_content, newline="")
             return f"Successfully edited {fp}"
         except PermissionError as e:
             return f"Error: {e}"

@@ -276,19 +276,23 @@ def _write_text_atomic(
     *,
     replace_file: Callable[[Path, Path], None] | None = None,
     mode_mask: int = 0o7777,
+    newline: str | None = None,
 ) -> None:
     """Durably replace a text file, preserving existing permissions within mode_mask."""
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     existing_mode: int | None = None
-    with suppress(OSError):
-        existing_mode = stat.S_IMODE(path.stat().st_mode) & mode_mask
+    with suppress(FileNotFoundError):
+        mode = path.stat().st_mode
+        if not stat.S_ISREG(mode):
+            raise OSError(f"Not a regular file: {path}")
+        existing_mode = stat.S_IMODE(mode) & mode_mask
 
     def open_temp(name: str, flags: int) -> int:
         # Set permissions at creation, before the file can be opened by another reader.
         mode = existing_mode if existing_mode is not None else 0o666 & mode_mask
         return os.open(name, flags, mode)
 
-    handle = open(tmp, "x", encoding="utf-8", opener=open_temp)
+    handle = open(tmp, "x", encoding="utf-8", newline=newline, opener=open_temp)
     try:
         with handle:
             if existing_mode is not None:
@@ -642,17 +646,11 @@ def sync_workspace_templates(workspace: Path, silent: bool = False) -> list[str]
 
     # Initialize git for memory version control
     try:
-        from hahobot.utils.gitstore import GitStore
+        from hahobot.utils.gitstore import PERSONA_MEMORY_FILES, GitStore
 
         gs = GitStore(
             workspace,
-            tracked_files=[
-                "SOUL.md",
-                "USER.md",
-                "PROFILE.md",
-                "INSIGHTS.md",
-                "memory/MEMORY.md",
-            ],
+            tracked_files=PERSONA_MEMORY_FILES,
             seed_missing_files=False,
         )
         gs.init()

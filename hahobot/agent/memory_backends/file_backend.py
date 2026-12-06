@@ -12,5 +12,7 @@ class FileUserMemoryBackend(UserMemoryBackend):
     """Read user memory from the existing persona-scoped markdown files."""
 
     async def resolve_context(self, scope: MemoryScope) -> ResolvedMemoryContext:
-        store = MemoryStore(persona_workspace(scope.workspace, scope.persona))
+        store = MemoryStore(
+            persona_workspace(scope.workspace, scope.persona), root_workspace=scope.workspace
+        )
         return ResolvedMemoryContext(block=store.get_memory_context(), source="file")

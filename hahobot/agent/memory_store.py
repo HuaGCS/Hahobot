@@ -6,6 +6,7 @@ import json
 import os
 import re
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -13,10 +14,16 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from hahobot.agent.memory_facts_sqlite import extract_fragment_header, parse_memory_fragments
-from hahobot.agent.personas import DEFAULT_PERSONA, list_personas, persona_workspace
+from hahobot.agent.personas import (
+    DEFAULT_PERSONA,
+    PERSONAS_DIRNAME,
+    list_personas,
+    persona_workspace,
+)
 from hahobot.agent.privacy import strip_private_text
-from hahobot.utils.gitstore import GitStore
+from hahobot.utils.gitstore import PERSONA_MEMORY_FILES, GitStore
 from hahobot.utils.helpers import _write_text_atomic, ensure_dir, strip_think, truncate_text
+from hahobot.utils.memory_lock import persona_write_lock
 
 if TYPE_CHECKING:
     from hahobot.providers.base import LLMProvider
@@ -138,13 +145,6 @@ def _is_tool_choice_unsupported(content: str | None) -> bool:
     return any(marker in text for marker in _TOOL_CHOICE_ERROR_MARKERS)
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Write *content* to *path* atomically: write a temp sibling, then os.replace."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
-
-
 def migrate_legacy_memory_file(
     path: Path,
     *,
@@ -207,7 +207,7 @@ def migrate_legacy_memory_file(
         backup_path = path.with_name(f"{path.name}.bak.{stamp}")
         backup_path.write_text(text, encoding="utf-8")
         summary["backup"] = str(backup_path)
-    _atomic_write_text(path, rewritten)
+    _write_text_atomic(path, rewritten)
     summary["changed"] = True
     return summary
 
@@ -228,7 +228,8 @@ def migrate_legacy_memory_workspace(workspace: Path) -> dict[str, Any]:
         if memory_file in seen:
             continue
         seen.add(memory_file)
-        summary = migrate_legacy_memory_file(memory_file)
+        with persona_write_lock(pw) if pw.is_dir() else nullcontext():
+            summary = migrate_legacy_memory_file(memory_file)
         summary["persona"] = persona or DEFAULT_PERSONA
         results.append(summary)
         if summary["changed"]:
@@ -254,8 +255,18 @@ class MemoryStore:
         r"^\[\d{4}-\d{2}-\d{2}[^\]]*\]\s+[A-Z][A-Z0-9_]*(?:\s+\[tools:\s*[^\]]+\])?:"
     )
 
-    def __init__(self, workspace: Path, max_history_entries: int = _DEFAULT_MAX_HISTORY):
-        self.workspace = workspace
+    def __init__(
+        self,
+        workspace: Path,
+        max_history_entries: int = _DEFAULT_MAX_HISTORY,
+        *,
+        root_workspace: Path | None = None,
+    ):
+        owner = root_workspace if root_workspace is not None else workspace
+        self.root_workspace = owner.resolve()
+        self.workspace = self.root_workspace / workspace.absolute().relative_to(owner.absolute())
+        self._validate_persona_workspace()
+        workspace = self.workspace
         self.max_history_entries = max_history_entries
         self.memory_dir = ensure_dir(workspace / "memory")
         self.memory_file = self.memory_dir / "MEMORY.md"
@@ -270,19 +281,29 @@ class MemoryStore:
         self._malformed_entry_logged = False  # rate-limit bad history shape warning
         self._git = GitStore(
             workspace,
-            tracked_files=[
-                "SOUL.md",
-                "USER.md",
-                "PROFILE.md",
-                "INSIGHTS.md",
-                "memory/MEMORY.md",
-            ],
+            tracked_files=PERSONA_MEMORY_FILES,
             seed_missing_files=False,
         )
-        self._maybe_migrate_legacy_history()
+        if self.legacy_history_file.exists():
+            with persona_write_lock(self.workspace):
+                self._maybe_migrate_legacy_history()
+
+    def _validate_persona_workspace(self) -> None:
+        if self.workspace == self.root_workspace:
+            return
+        if (
+            self.workspace.parent != self.root_workspace / PERSONAS_DIRNAME
+            or self.workspace.resolve() != self.workspace
+            or (self.workspace / "memory").is_symlink()
+        ):
+            raise ValueError(f"Invalid persona workspace: {self.workspace}")
 
     @property
     def git(self) -> GitStore:
+        if self.workspace != self.root_workspace:
+            self._validate_persona_workspace()
+            with persona_write_lock(self.workspace):
+                self._git.init(bootstrap_unborn=True)
         return self._git
 
     # -- generic helpers -----------------------------------------------------
@@ -319,10 +340,10 @@ class MemoryStore:
             if entries:
                 self._write_entries(entries)
                 last_cursor = entries[-1]["cursor"]
-                self._cursor_file.write_text(str(last_cursor), encoding="utf-8")
+                _write_text_atomic(self._cursor_file, str(last_cursor))
                 # Default to "already processed" so upgrades do not replay the
                 # user's entire historical archive into Dream on first start.
-                self._dream_cursor_file.write_text(str(last_cursor), encoding="utf-8")
+                self.set_last_dream_cursor(last_cursor)
 
             backup_path = self._next_legacy_backup_path()
             self.legacy_history_file.replace(backup_path)
@@ -423,7 +444,8 @@ class MemoryStore:
         return self.read_file(self.memory_file)
 
     def write_memory(self, content: str) -> None:
-        _write_text_atomic(self.memory_file, content)
+        with persona_write_lock(self.workspace):
+            _write_text_atomic(self.memory_file, content)
 
     def append_memory(self, fragment: str, *, max_chars: int = _MEMORY_APPEND_MAX_CHARS) -> None:
         """Append newly learned facts to MEMORY.md.
@@ -442,9 +464,10 @@ class MemoryStore:
                 len(fragment),
             )
             fragment = truncate_text(fragment, max_chars)
-        current = self.read_memory().rstrip()
-        combined = (current + "\n\n" + fragment + "\n") if current else (fragment + "\n")
-        self.write_memory(combined)
+        with persona_write_lock(self.workspace):
+            current = self.read_memory().rstrip()
+            combined = (current + "\n\n" + fragment + "\n") if current else (fragment + "\n")
+            self.write_memory(combined)
 
     def read_long_term(self) -> str:
         """Backward-compatible alias for older callers."""
@@ -456,7 +479,8 @@ class MemoryStore:
         return self.read_file(self.soul_file)
 
     def write_soul(self, content: str) -> None:
-        self.soul_file.write_text(content, encoding="utf-8")
+        with persona_write_lock(self.workspace):
+            _write_text_atomic(self.soul_file, content)
 
     # -- USER.md -------------------------------------------------------------
 
@@ -464,7 +488,8 @@ class MemoryStore:
         return self.read_file(self.user_file)
 
     def write_user(self, content: str) -> None:
-        self.user_file.write_text(content, encoding="utf-8")
+        with persona_write_lock(self.workspace):
+            _write_text_atomic(self.user_file, content)
 
     # -- PROFILE.md ----------------------------------------------------------
 
@@ -472,7 +497,8 @@ class MemoryStore:
         return self.read_file(self.profile_file)
 
     def write_profile(self, content: str) -> None:
-        self.profile_file.write_text(content, encoding="utf-8")
+        with persona_write_lock(self.workspace):
+            _write_text_atomic(self.profile_file, content)
 
     # -- INSIGHTS.md --------------------------------------------------------
 
@@ -480,7 +506,8 @@ class MemoryStore:
         return self.read_file(self.insights_file)
 
     def write_insights(self, content: str) -> None:
-        self.insights_file.write_text(content, encoding="utf-8")
+        with persona_write_lock(self.workspace):
+            _write_text_atomic(self.insights_file, content)
 
     # -- context injection (used by context.py) ------------------------------
 
@@ -494,6 +521,10 @@ class MemoryStore:
         self, entry: str, *, max_chars: int | None = None, archive_id: str | None = None
     ) -> int:
         """Append *entry* to history.jsonl and return its auto-incrementing cursor."""
+        with persona_write_lock(self.workspace):
+            return self._append_history(entry, max_chars, archive_id)
+
+    def _append_history(self, entry: str, max_chars: int | None, archive_id: str | None) -> int:
         if archive_id is not None:
             for saved in self._read_entries():
                 if saved.get("archiveId") == archive_id:
@@ -527,10 +558,7 @@ class MemoryStore:
             if archive_id:
                 handle.flush()
                 os.fsync(handle.fileno())
-        if archive_id:
-            _write_text_atomic(self._cursor_file, str(cursor))
-        else:
-            self._cursor_file.write_text(str(cursor), encoding="utf-8")
+        _write_text_atomic(self._cursor_file, str(cursor))
         return cursor
 
     @staticmethod
@@ -581,6 +609,10 @@ class MemoryStore:
         """Drop processed entries without discarding pending Dream input."""
         if self.max_history_entries <= 0:
             return
+        with persona_write_lock(self.workspace):
+            self._compact_history()
+
+    def _compact_history(self) -> None:
         entries = self._read_entries()
         if len(entries) <= self.max_history_entries:
             return
@@ -672,9 +704,10 @@ class MemoryStore:
 
     def _write_entries(self, entries: list[dict[str, Any]]) -> None:
         """Overwrite history.jsonl with the given entries."""
-        with open(self.history_file, "w", encoding="utf-8") as f:
-            for entry in entries:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        _write_text_atomic(
+            self.history_file,
+            "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries),
+        )
 
     # -- dream cursor --------------------------------------------------------
 
@@ -687,7 +720,8 @@ class MemoryStore:
         return 0
 
     def set_last_dream_cursor(self, cursor: int) -> None:
-        self._dream_cursor_file.write_text(str(cursor), encoding="utf-8")
+        with persona_write_lock(self.workspace):
+            _write_text_atomic(self._dream_cursor_file, str(cursor))
 
     # -- message formatting utility ------------------------------------------
 
@@ -831,22 +865,23 @@ Fragment format for `new_facts`:
         archived_at: str | None = None,
     ) -> None:
         """Apply the saved projection, detecting partial writes from a previous attempt."""
-        self.append_history(
-            payload["history_entry"],
-            max_chars=None if payload["raw_archive"] else _ARCHIVE_SUMMARY_MAX_CHARS,
-            archive_id=archive_id,
-        )
-        facts = payload.get("new_facts") or ""
-        if not facts:
-            return
-        if archive_id and f" archive:{archive_id} -->" in self.read_memory():
-            return
-        stamp = archived_at[:16] if archived_at else datetime.now().strftime("%Y-%m-%dT%H:%M")
-        wrapped = _format_new_facts_as_fragments(
-            facts, src="turn", now_iso=stamp, archive_id=archive_id
-        )
-        if wrapped or not archive_id:
-            self.append_memory(wrapped or facts)
+        with persona_write_lock(self.workspace):
+            self.append_history(
+                payload["history_entry"],
+                max_chars=None if payload["raw_archive"] else _ARCHIVE_SUMMARY_MAX_CHARS,
+                archive_id=archive_id,
+            )
+            facts = payload.get("new_facts") or ""
+            if not facts:
+                return
+            if archive_id and f" archive:{archive_id} -->" in self.read_memory():
+                return
+            stamp = archived_at[:16] if archived_at else datetime.now().strftime("%Y-%m-%dT%H:%M")
+            wrapped = _format_new_facts_as_fragments(
+                facts, src="turn", now_iso=stamp, archive_id=archive_id
+            )
+            if wrapped or not archive_id:
+                self.append_memory(wrapped or facts)
 
     def raw_summary(self, messages: list[dict]) -> dict[str, Any]:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M")
