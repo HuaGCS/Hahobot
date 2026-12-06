@@ -28,7 +28,8 @@ _UNSEGMENTED_SCRIPTS = (
     r"\p{Thai}\p{Lao}\p{Myanmar}\p{Khmer}\u3040-\u30ff\uff66-\uff9f"
 )
 _UNSEGMENTED_SCRIPT_RE = regex.compile(f"[{_UNSEGMENTED_SCRIPTS}]")
-_RECALL_SENTENCE_RE = regex.compile(f"[{_UNSEGMENTED_SCRIPTS}]{{6,96}}")
+# Inside a token, ASCII periods and question marks can belong to filenames or globs.
+_CHAT_SEPARATOR_RE = re.compile(r"[\s，。！？、；：,;!]+|[.?:](?=\s|$)")
 _SCRIPT_RUN_RE = regex.compile(f"[{_UNSEGMENTED_SCRIPTS}]+|[^{_UNSEGMENTED_SCRIPTS}]+")
 _WORD_RE = regex.compile(r"[\p{L}\p{M}\p{N}]+")
 _MAX_SUBSTRING_TERMS = 500
@@ -50,6 +51,30 @@ def _substring_terms(query: str) -> list[str]:
                 # Keep all input constraints without exceeding SQLite's expression budget.
                 return [query.strip()]
     return list(terms)
+
+
+def _turn_recall_terms(query: str) -> tuple[set[str], set[str]]:
+    """Collect within-run pairs and required ASCII terms for a bounded chat query."""
+    if not 6 <= len(query) <= 96:
+        return set(), set()
+    pairs: set[str] = set()
+    words: set[str] = set()
+    script_chars = 0
+    for token in _CHAT_SEPARATOR_RE.split(query):
+        if not token:
+            continue
+        if not _WORD_RE.fullmatch(token):
+            return set(), set()  # Keep paths, wildcards and other literals exact.
+        for match in _SCRIPT_RUN_RE.finditer(token):
+            run = match[0]
+            if _UNSEGMENTED_SCRIPT_RE.match(run):
+                script_chars += len(run)
+                pairs.update(run[i : i + 2] for i in range(len(run) - 1))
+            elif run.isascii() and run.isalnum():
+                words.add(run.lower())
+            else:
+                return set(), set()
+    return (pairs, words) if script_chars >= 6 else (set(), set())
 
 
 @contextmanager
@@ -246,25 +271,26 @@ class MemoryFactsSQLiteIndex:
     ) -> list[dict[str, Any]]:
         """Prefer exact results; rank unsegmented natural-language misses by bigram overlap."""
         rows = self.search(query=query, limit=limit, tag=tag)
-        query = query.strip()
-        if rows or not _RECALL_SENTENCE_RE.fullmatch(query) or not _WORD_RE.fullmatch(query):
+        if rows:
             return rows
 
-        # Require three distinct pairs. Repetition and isolated matching characters don't count.
-        grams = list(dict.fromkeys(query[i : i + 2] for i in range(len(query) - 1)))
+        grams, words = _turn_recall_terms(query.strip())
         if len(grams) < 3:
             return []
         score = " + ".join("(instr(fragment, ?) > 0)" for _ in grams)
-        params: list[Any] = list(grams)
+        where = ["instr(lower(fragment), ?) > 0"] * len(words)
+        params: list[Any] = [*grams, *words]
         if tag:
+            where.append("tag = ?")
             params.append(tag)
+        where.append("score >= 3")
         params.append(max(1, min(limit, 50)))
         sql = f"""
             WITH ranked AS (
-                SELECT *, {score} AS score FROM facts {"WHERE tag = ?" if tag else ""}
+                SELECT *, {score} AS score FROM facts
             )
             SELECT id, fragment, ts, tag, src, fragment_order, char_len FROM ranked
-            WHERE score >= 3
+            WHERE {" AND ".join(where)}
             ORDER BY score DESC, ts DESC, fragment_order DESC
             LIMIT ?
         """

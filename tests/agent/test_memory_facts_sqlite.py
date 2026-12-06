@@ -364,6 +364,28 @@ def test_turn_recall_ranks_overlap_and_keeps_tag_limit_and_exact_precedence(tmp_
     assert [r["fragment"] for r in index.search_turn(query=question, limit=5)] == [question]
 
 
+def test_turn_recall_keeps_english_and_numeric_terms_in_mixed_questions(tmp_path: Path) -> None:
+    index = MemoryFactsSQLiteIndex(_persona_workspace(tmp_path))
+    wanted = "redis 生产数据库端口为6379"
+    text = f"{wanted}\n\nredis 生产数据库端口为6380\n\n其他生产数据库端口为6379"
+    _seed(index, parse_memory_fragments(text, default_ts=DEFAULT_TS))
+
+    question = "之前说的 Redis 生产数据库端口，是 6379 吗？"
+    assert index.search(query=question, limit=5) == []
+    assert [row["fragment"] for row in index.search_turn(query=question, limit=5)] == [wanted]
+
+
+@pytest.mark.parametrize("separator", ["，", " ", " Redis "])
+def test_turn_recall_does_not_bridge_separators_for_a_third_bigram(
+    tmp_path: Path, separator: str
+) -> None:
+    index = MemoryFactsSQLiteIndex(_persona_workspace(tmp_path))
+    _seed(index, parse_memory_fragments("甲乙丙丁 redis", default_ts=DEFAULT_TS))
+
+    # Only 甲乙 and 丙丁 overlap. Joining the two runs would invent a third hit (乙丙).
+    assert index.search_turn(query=f"帮我甲乙{separator}丙丁多少？", limit=5) == []
+
+
 @pytest.mark.parametrize(
     "query",
     [
@@ -371,6 +393,12 @@ def test_turn_recall_ranks_overlap_and_keeps_tag_limit_and_exact_precedence(tmp_
         "请帮我查询本地生产库",  # Only one matching bigram
         "生产数据库端口 missing",  # Multi-term AND
         "生产数据库端口%_done",  # Punctuation-bearing literal
+        "查生产数据库端口的 100%？",
+        "查生产数据库端口的 port_map？",
+        "查生产数据库端口的 data/redis？",
+        "查生产数据库端口的 config.py？",
+        "查生产数据库端口的 cache?prod？",
+        "口？",
         "生产数据库端口" * 20,  # Oversize query
         "哈哈哈哈哈哈哈哈",  # Only one distinct bigram
     ],
@@ -379,7 +407,8 @@ def test_turn_recall_requires_a_bounded_sentence_and_meaningful_overlap(
     tmp_path: Path, query: str
 ) -> None:
     index = MemoryFactsSQLiteIndex(_persona_workspace(tmp_path))
-    text = "生产数据库端口为5432哈哈哈"
+    # All alphanumeric pieces of the symbol-bearing queries exist, but their literals don't.
+    text = "生产数据库端口为5432哈哈哈；100 port map data redis config py cache prod"
     _seed(index, parse_memory_fragments(text, default_ts=DEFAULT_TS))
     assert index.search_turn(query=query, limit=5) == []
 

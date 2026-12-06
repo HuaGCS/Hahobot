@@ -67,16 +67,29 @@ async def test_resolve_context_returns_top_k_when_query_matches(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_router_retrieves_only_relevant_fact_for_chinese_question(tmp_path: Path) -> None:
-    _seed_memory(tmp_path, "default", "## 运维\n\n生产数据库端口为5432。\n\n用户喜欢爵士音乐。")
+@pytest.mark.parametrize(
+    "question",
+    [
+        "帮我看看之前记的生产数据库端口是多少",
+        "帮我看看之前记的生产数据库端口是多少？",
+        "昨天说的那个，生产数据库端口是多少？",
+        "帮我查下 Redis 数据库端口是多少？",
+        "帮我查下 Redis 生产数据库端口是多少？",
+        "帮我查下 Redis 生产数据库端口是多少?",
+    ],
+)
+async def test_router_retrieves_only_relevant_fact_for_chinese_question(
+    tmp_path: Path, question: str
+) -> None:
+    _seed_memory(
+        tmp_path, "default", "## 运维\n\nredis 生产数据库端口为6379。\n\n用户喜欢爵士音乐。"
+    )
     router = MemoryRouter(
         SQLiteUserMemoryBackend(top_k=1), fallback_backend=FileUserMemoryBackend()
     )
-    result = await router.prepare_context(
-        _scope(tmp_path, query="帮我看看之前记的生产数据库端口是多少")
-    )
+    result = await router.prepare_context(_scope(tmp_path, query=question))
     assert result.source == "sqlite"
-    assert "生产数据库端口为5432" in result.block
+    assert "redis 生产数据库端口为6379" in result.block
     assert "爵士" not in result.block
 
 

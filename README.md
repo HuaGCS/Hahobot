@@ -538,11 +538,16 @@ when the markdown file's mtime changes. Most queries use BM25. Queries containin
 Thai, Lao, Myanmar or Khmer text use literal matching. For example, `SQLite队列` finds
 fragments containing both `SQLite` and `队列` in either order. Punctuation stays literal. Above
 500 distinct terms, the whole query is matched as one substring. Literal searches return the most
-recent matches up to the configured limit. For a chat question of 6–96 uninterrupted
-characters in these scripts, an exact miss triggers a second search. Fragments must match at
-least three distinct adjacent character pairs and are ranked by the number of pairs matched.
-Thus a question such as `之前记的生产数据库端口是多少` can retrieve the database note.
-Punctuation-bearing and multi-term queries keep their literal matching rules. An empty query returns recent fragments. The bundled memory skill keeps reusable facts and source locations
+recent matches up to the configured limit. An empty query returns recent fragments.
+
+Chat questions of up to 96 characters with at least six characters in the supported scripts
+can use a second search after an exact miss. For example, `帮我查下 Redis 生产数据库端口是多少？`
+can retrieve a Redis port note. Spaces, common sentence punctuation and English words separate
+runs of text. Fragments must contain every English or numeric term (case-insensitive) and match
+at least three distinct adjacent character pairs from within those runs. More matching pairs
+rank higher. Filenames, paths and wildcard expressions keep their literal matching rules.
+
+The bundled memory skill keeps reusable facts and source locations
 in long-term memory and leaves one-off results in history. Explicit requests to remember a
 fact still take precedence.
 
