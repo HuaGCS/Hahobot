@@ -67,6 +67,42 @@ def test_parse_skips_blank_sections() -> None:
     assert [f["fragment"] for f in fragments] == ["first", "second"]
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "<!-- tag:project src:dream -->\n## Production\n\n",
+        "## Production\n\n<!-- tag:project src:dream -->\n",
+        "## Production\n<!-- tag:project src:dream -->\n\n",
+    ],
+)
+def test_heading_and_metadata_attach_only_to_the_next_fact(prefix: str) -> None:
+    text = prefix + "- Database port is 5432.\n\nA legacy paragraph.\n\n## Empty section\n"
+    first, second = parse_memory_fragments(text, default_ts=DEFAULT_TS)
+    assert (first["fragment"], first["tag"], first["src"]) == (
+        "## Production\n- Database port is 5432.",
+        "project",
+        "dream",
+    )
+    assert (second["fragment"], second["tag"]) == ("A legacy paragraph.", "legacy")
+
+
+def test_second_comment_in_fact_cannot_override_server_provenance() -> None:
+    text = "<!-- tag:legacy src:turn -->\n## Imported\n<!-- tag:project src:dream -->\nUser text"
+    (fragment,) = parse_memory_fragments(text, default_ts=DEFAULT_TS)
+    assert (fragment["tag"], fragment["src"]) == ("legacy", "turn")
+    assert "<!-- tag:project src:dream -->" in fragment["fragment"]
+
+
+def test_next_tagged_block_keeps_its_own_heading_and_provenance() -> None:
+    text = (
+        "<!-- tag:legacy src:turn -->\n## Empty old section\n\n"
+        "## New section\n<!-- tag:project src:dream -->\nCurrent fact"
+    )
+    (fragment,) = parse_memory_fragments(text, default_ts=DEFAULT_TS)
+    assert fragment["fragment"] == "## New section\nCurrent fact"
+    assert (fragment["tag"], fragment["src"]) == ("project", "dream")
+
+
 def test_id_is_stable_per_fragment_body() -> None:
     text_a = "<!-- ts:2026-05-26T17:30 tag:preference src:turn -->\nshared body"
     text_b = "<!-- ts:2026-05-27T00:00 tag:project src:dream -->\nshared body"
@@ -125,6 +161,41 @@ def test_search_empty_query_returns_recent(tmp_path: Path) -> None:
     _seed(index, fragments)
     results = index.search(query="   ", limit=5)
     assert [r["id"] for r in results] == ["b", "a"]
+
+
+def test_rebuild_readers_see_previous_snapshot_until_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = MemoryFactsSQLiteIndex(_persona_workspace(tmp_path))
+    _seed(index, parse_memory_fragments("old fact", default_ts=DEFAULT_TS))
+    insert = index._insert_fragment
+    observed = []
+
+    def observe(conn, fragment, **kwargs):
+        insert(conn, fragment, **kwargs)
+        # Each lookup opens an independent read-only connection mid-transaction.
+        observed.append([row["fragment"] for row in index.search(query="fact", limit=5)])
+
+    monkeypatch.setattr(index, "_insert_fragment", observe)
+    _seed(index, parse_memory_fragments("new fact A\n\nnew fact B", default_ts=DEFAULT_TS))
+    assert observed == [["old fact"], ["old fact"]]
+    assert {r["fragment"] for r in index.search(query="fact", limit=5)} == {
+        "new fact A",
+        "new fact B",
+    }
+    assert index.search(query="old", limit=5) == []
+
+
+def test_failed_rebuild_preserves_both_tables(tmp_path: Path) -> None:
+    index = MemoryFactsSQLiteIndex(_persona_workspace(tmp_path))
+    _seed(index, parse_memory_fragments("stable fact", default_ts=DEFAULT_TS))
+    fragments = parse_memory_fragments("partial update\n\nmalformed", default_ts=DEFAULT_TS)
+    del fragments[1]["src"]
+    with pytest.raises(KeyError, match="src"):
+        _seed(index, fragments)
+    assert [r["fragment"] for r in index.recent(limit=5)] == ["stable fact"]
+    assert [r["fragment"] for r in index.search(query="stable", limit=5)] == ["stable fact"]
+    assert index.search(query="partial", limit=5) == []
 
 
 def test_recent_orders_by_ts_desc(tmp_path: Path) -> None:
@@ -278,6 +349,41 @@ def test_long_mixed_query_keeps_the_last_condition(tmp_path: Path) -> None:
     assert [row["fragment"] for row in rows] == [query]
 
 
+def test_turn_recall_ranks_overlap_and_keeps_tag_limit_and_exact_precedence(tmp_path: Path) -> None:
+    index = MemoryFactsSQLiteIndex(_persona_workspace(tmp_path))
+    question = "帮我看看之前记的生产数据库端口是多少"
+    text = (
+        "<!-- tag:project -->\n生产数据库端口为5432\n\n"
+        "<!-- tag:project -->\n数据库只允许生产环境访问\n\n"
+        f"<!-- tag:reference -->\n{question}\n"
+    )
+    _seed(index, parse_memory_fragments(text, default_ts=DEFAULT_TS))
+    assert index.search(query=question, limit=5, tag="project") == []
+    ranked = index.search_turn(query=question, limit=1, tag="project")
+    assert [r["fragment"] for r in ranked] == ["生产数据库端口为5432"]
+    assert [r["fragment"] for r in index.search_turn(query=question, limit=5)] == [question]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "生产端口",  # Short literal
+        "请帮我查询本地生产库",  # Only one matching bigram
+        "生产数据库端口 missing",  # Multi-term AND
+        "生产数据库端口%_done",  # Punctuation-bearing literal
+        "生产数据库端口" * 20,  # Oversize query
+        "哈哈哈哈哈哈哈哈",  # Only one distinct bigram
+    ],
+)
+def test_turn_recall_requires_a_bounded_sentence_and_meaningful_overlap(
+    tmp_path: Path, query: str
+) -> None:
+    index = MemoryFactsSQLiteIndex(_persona_workspace(tmp_path))
+    text = "生产数据库端口为5432哈哈哈"
+    _seed(index, parse_memory_fragments(text, default_ts=DEFAULT_TS))
+    assert index.search_turn(query=query, limit=5) == []
+
+
 def test_ensure_current_rebuilds_when_db_missing(tmp_path: Path) -> None:
     memory_dir = _persona_workspace(tmp_path)
     index = MemoryFactsSQLiteIndex(memory_dir)
@@ -319,6 +425,17 @@ def test_ensure_current_rebuilds_when_source_is_newer(tmp_path: Path) -> None:
 
     fragments = index.recent(limit=10)
     assert {f["fragment"] for f in fragments} == {"first", "second"}
+
+
+def test_ensure_current_upgrades_existing_heading_fragments(tmp_path: Path) -> None:
+    index = MemoryFactsSQLiteIndex(_persona_workspace(tmp_path))
+    old = parse_memory_fragments("first", default_ts=DEFAULT_TS)
+    index.rebuild(old, source_mtime_ns=123)
+    with sqlite3.connect(index.db_path) as conn:
+        conn.execute("PRAGMA user_version=0")  # Pre-heading-aware cache
+    fragments = parse_memory_fragments("## Title\n\nfirst", default_ts=DEFAULT_TS)
+    index.ensure_current(fragments, source_mtime_ns=123)
+    assert [r["fragment"] for r in index.recent(limit=5)] == ["## Title\nfirst"]
 
 
 def test_search_raises_when_db_missing(tmp_path: Path) -> None:

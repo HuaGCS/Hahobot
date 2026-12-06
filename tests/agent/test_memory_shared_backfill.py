@@ -372,6 +372,31 @@ def test_templates_and_non_memory_sources_are_not_imported(tmp_path: Path) -> No
         assert forbidden not in rendered
 
 
+def test_headed_memory_backfill_preserves_receipts_and_skips_ineligible_content(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "memory" / "MEMORY.md"
+    config = _config()
+    header = "<!-- ts:2026-05-26T18:00 tag:project src:turn -->"
+    _write(path, f"{header}\nExplicit fact")
+    (previous,) = build_shared_memory_backfill_plan(tmp_path, config).items
+
+    _write(
+        path,
+        "## Template\n(Things to remember)\n\n"
+        "## Rules\n---\n\n"
+        "<private>\n## Hidden section\n\nnever-forward\n</private>\n\n"
+        "<!-- tag:legacy src:old -->\n## Empty tagged section\n\n"
+        f"{header}\n## Operations\n\nExplicit fact\n\n"
+        "## Trailing heading",
+    )
+    (item,) = build_shared_memory_backfill_plan(tmp_path, config).items
+    assert item.content == previous.content == "Explicit fact"
+    assert item.event_id == previous.event_id
+    assert item.metadata == previous.metadata
+    assert item.layer == "persona_private"
+
+
 def test_plan_chunks_deterministically_and_deduplicates_same_destination(
     tmp_path: Path,
 ) -> None:

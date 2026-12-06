@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 _BACKFILL_SCHEMA = 1
 _MAX_ITEM_CHARS = 4_000
-_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(?P<title>.*?)\s*#*\s*$")
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}(?:\s+|$)(?P<title>.*?)\s*#*\s*$")
 _BULLET_RE = re.compile(r"^\s*[-*+]\s+")
 _META_RE = re.compile(r"<!--\s*hahobot-meta:\s*.*?\s*-->", re.IGNORECASE)
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -521,7 +521,10 @@ def _markdown_fragments(text: str) -> list[tuple[str, dict[str, Any]]]:
 
 def _memory_fragments(text: str, *, default_ts: str) -> list[tuple[str, dict[str, Any]]]:
     result: list[tuple[str, dict[str, Any]]] = []
-    for fragment in parse_memory_fragments(text, default_ts=default_ts):
+    # Preserve the content-based receipts of facts already exported without a detached heading.
+    for fragment in parse_memory_fragments(
+        text, default_ts=default_ts, include_detached_headings=False
+    ):
         result.append(
             (
                 str(fragment["fragment"]),
@@ -562,16 +565,15 @@ def _normalize_content(text: str) -> str:
 
 
 def _is_boilerplate(text: str) -> bool:
-    if not text:
-        return True
-    without_comments = _COMMENT_RE.sub("", text).strip()
-    if (
-        not without_comments
-        or _RULE_RE.match(without_comments)
-        or _HEADING_RE.fullmatch(without_comments)
-    ):
-        return True
-    return without_comments.casefold() in _PLACEHOLDERS
+    for line in _COMMENT_RE.sub("", text).splitlines():
+        line = line.strip()
+        if line and not (
+            _RULE_RE.fullmatch(line)
+            or _HEADING_RE.fullmatch(line)
+            or line.casefold() in _PLACEHOLDERS
+        ):
+            return False
+    return True
 
 
 def _memory_layer(filename: str) -> str:

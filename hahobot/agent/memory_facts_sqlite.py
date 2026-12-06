@@ -20,6 +20,7 @@ import regex
 
 _HEADER_RE = re.compile(r"^<!--\s*(?P<body>.*?)\s*-->\s*$")
 _TOKEN_RE = re.compile(r"(?P<key>ts|tag|src):(?P<value>\S+)")
+_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)")
 _LEGACY_TAG = "legacy"
 _UNKNOWN_SRC = "unknown"
 _UNSEGMENTED_SCRIPTS = (
@@ -27,6 +28,7 @@ _UNSEGMENTED_SCRIPTS = (
     r"\p{Thai}\p{Lao}\p{Myanmar}\p{Khmer}\u3040-\u30ff\uff66-\uff9f"
 )
 _UNSEGMENTED_SCRIPT_RE = regex.compile(f"[{_UNSEGMENTED_SCRIPTS}]")
+_RECALL_SENTENCE_RE = regex.compile(f"[{_UNSEGMENTED_SCRIPTS}]{{6,96}}")
 _SCRIPT_RUN_RE = regex.compile(f"[{_UNSEGMENTED_SCRIPTS}]+|[^{_UNSEGMENTED_SCRIPTS}]+")
 _WORD_RE = regex.compile(r"[\p{L}\p{M}\p{N}]+")
 _MAX_SUBSTRING_TERMS = 500
@@ -94,77 +96,86 @@ def extract_fragment_header(line: str) -> dict[str, str] | None:
     return tokens or None
 
 
-def parse_memory_fragments(text: str, *, default_ts: str) -> list[dict[str, Any]]:
+def parse_memory_fragments(
+    text: str, *, default_ts: str, include_detached_headings: bool = True
+) -> list[dict[str, Any]]:
     """Split MEMORY.md *text* by blank-line boundaries, returning fragment dicts.
 
     Each dict has keys: id, fragment, ts, tag, src, fragment_order, char_len.
 
     ``id`` is ``sha256(fragment_body)[:16]`` (lowercase hex). Whitespace-only
-    sections are skipped. Headers like
+    sections are skipped. Leading Markdown headings stay with the next body
+    across blank lines unless the caller needs the original paragraphs for stable
+    export receipts. Headers like
     ``<!-- ts:YYYY-MM-DDTHH:MM tag:WORD src:WORD -->`` on the first line are
     parsed and stripped from the body; remaining body becomes ``fragment``.
     Tokens may appear in any order; missing tokens default to
     ``tag=legacy``/``src=unknown``/``ts=default_ts``.
     """
     normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    sections = [block for block in re.split(r"\n\s*\n", normalized) if block.strip()]
-
     fragments: list[dict[str, Any]] = []
-    for order, raw in enumerate(sections):
-        ts, tag, src, body = _split_header(raw, default_ts=default_ts)
-        body = body.strip()
-        if not body:
+    headings: list[str] = []
+    metadata: dict[str, str] = {}
+    for block in re.split(r"\n\s*\n", normalized):
+        lines = block.strip().splitlines()
+        pending_headings = len(headings)
+        found_header = False
+        for index, line in enumerate(lines):
+            if _HEADING_RE.match(line):
+                headings.append(line)
+            elif not found_header and (header := extract_fragment_header(line)):
+                if metadata:
+                    # A new tagged block supersedes a previous tagged section with no facts.
+                    del headings[:pending_headings]
+                metadata = header
+                found_header = True
+            else:
+                body = "\n".join([*headings, "\n".join(lines[index:]).strip()])
+                break
+        else:
+            # A heading or metadata comment alone is not a retrievable fact.
+            if not include_detached_headings:
+                headings.clear()
             continue
         digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
         fragments.append(
             {
                 "id": digest,
                 "fragment": body,
-                "ts": ts,
-                "tag": tag,
-                "src": src,
-                "fragment_order": order,
+                "ts": metadata.get("ts", default_ts),
+                "tag": metadata.get("tag", _LEGACY_TAG),
+                "src": metadata.get("src", _UNKNOWN_SRC),
+                "fragment_order": len(fragments),
                 "char_len": len(body),
             }
         )
+        headings.clear()
+        metadata = {}
     return fragments
-
-
-def _split_header(raw: str, *, default_ts: str) -> tuple[str, str, str, str]:
-    """Extract metadata header (if any) from the first line of *raw*."""
-    first, _, remainder = raw.partition("\n")
-    match = _HEADER_RE.match(first.strip())
-    if not match:
-        return default_ts, _LEGACY_TAG, _UNKNOWN_SRC, raw
-    tokens = {m.group("key"): m.group("value") for m in _TOKEN_RE.finditer(match.group("body"))}
-    if not tokens:
-        return default_ts, _LEGACY_TAG, _UNKNOWN_SRC, raw
-    return (
-        tokens.get("ts", default_ts),
-        tokens.get("tag", _LEGACY_TAG),
-        tokens.get("src", _UNKNOWN_SRC),
-        remainder,
-    )
 
 
 class MemoryFactsSQLiteIndex:
     """Persona-local derived FTS index over MEMORY.md fragments."""
 
     DB_FILENAME = "facts.sqlite"
+    _INDEX_VERSION = 1  # Heading-aware fragments. Rebuild older derived caches on first use.
 
     def __init__(self, memory_dir: Path) -> None:
         self.memory_dir = memory_dir
         self.db_path = memory_dir / self.DB_FILENAME
 
     def rebuild(self, fragments: list[dict[str, Any]], *, source_mtime_ns: int) -> int:
-        """Wipe and recreate the index from *fragments*. Returns count inserted."""
+        """Atomically replace the index contents. Returns the fragment count."""
         self.memory_dir.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
-            self._drop_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
             self._create_schema(conn)
+            # A contentless FTS5 table supports delete-all in place of DELETE.
+            conn.execute("INSERT INTO facts_fts(facts_fts) VALUES ('delete-all')")
+            conn.execute("DELETE FROM facts")
             for fragment in fragments:
                 self._insert_fragment(conn, fragment, source_mtime_ns=source_mtime_ns)
-            conn.commit()
+            conn.execute(f"PRAGMA user_version={self._INDEX_VERSION}")
         return len(fragments)
 
     def search(
@@ -230,6 +241,37 @@ class MemoryFactsSQLiteIndex:
             rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
+    def search_turn(
+        self, *, query: str, limit: int, tag: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Prefer exact results; rank unsegmented natural-language misses by bigram overlap."""
+        rows = self.search(query=query, limit=limit, tag=tag)
+        query = query.strip()
+        if rows or not _RECALL_SENTENCE_RE.fullmatch(query) or not _WORD_RE.fullmatch(query):
+            return rows
+
+        # Require three distinct pairs. Repetition and isolated matching characters don't count.
+        grams = list(dict.fromkeys(query[i : i + 2] for i in range(len(query) - 1)))
+        if len(grams) < 3:
+            return []
+        score = " + ".join("(instr(fragment, ?) > 0)" for _ in grams)
+        params: list[Any] = list(grams)
+        if tag:
+            params.append(tag)
+        params.append(max(1, min(limit, 50)))
+        sql = f"""
+            WITH ranked AS (
+                SELECT *, {score} AS score FROM facts {"WHERE tag = ?" if tag else ""}
+            )
+            SELECT id, fragment, ts, tag, src, fragment_order, char_len FROM ranked
+            WHERE score >= 3
+            ORDER BY score DESC, ts DESC, fragment_order DESC
+            LIMIT ?
+        """
+        with _connect(self.db_path, read_only=True) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(sql, params)]
+
     def recent(self, *, limit: int, tag: str | None = None) -> list[dict[str, Any]]:
         """Return up to *limit* fragments ordered by ts DESC, fragment_order DESC."""
         if not self.db_path.exists():
@@ -260,18 +302,15 @@ class MemoryFactsSQLiteIndex:
         *,
         source_mtime_ns: int,
     ) -> None:
-        """Rebuild when DB is missing or older than the source mtime."""
-        try:
-            db_mtime_ns = self.db_path.stat().st_mtime_ns
-        except FileNotFoundError:
-            self.rebuild(fragments, source_mtime_ns=source_mtime_ns)
-            return
-        if db_mtime_ns < source_mtime_ns:
-            self.rebuild(fragments, source_mtime_ns=source_mtime_ns)
-
-    def _drop_schema(self, conn: sqlite3.Connection) -> None:
-        conn.execute("DROP TABLE IF EXISTS facts_fts")
-        conn.execute("DROP TABLE IF EXISTS facts")
+        """Rebuild when the parser version or the indexed source revision differs."""
+        if self.db_path.exists():
+            with _connect(self.db_path, read_only=True) as conn:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version == self._INDEX_VERSION:
+                    row = conn.execute("SELECT source_mtime_ns FROM facts LIMIT 1").fetchone()
+                    if row == (source_mtime_ns,) or (row is None and not fragments):
+                        return
+        self.rebuild(fragments, source_mtime_ns=source_mtime_ns)
 
     def _create_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute(

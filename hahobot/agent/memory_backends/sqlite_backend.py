@@ -9,6 +9,7 @@ query).
 
 from __future__ import annotations
 
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -45,13 +46,12 @@ class SQLiteUserMemoryBackend(UserMemoryBackend):
 
     async def resolve_context(self, scope: MemoryScope) -> ResolvedMemoryContext:
         workspace = persona_workspace(scope.workspace, scope.persona)
-        store = MemoryStore(workspace)
-        memory_text = store.read_memory()
-        if not memory_text.strip():
-            return ResolvedMemoryContext(block="", source="sqlite")
-
+        store = MemoryStore(workspace, root_workspace=scope.workspace)
         try:
-            mtime_ns = store.memory_file.stat().st_mtime_ns
+            # The source can be atomically replaced while reading. Index the revision we read.
+            with store.memory_file.open(encoding="utf-8") as source:
+                mtime_ns = os.fstat(source.fileno()).st_mtime_ns
+                memory_text = source.read()
         except FileNotFoundError:
             return ResolvedMemoryContext(block="", source="sqlite")
 
@@ -64,7 +64,7 @@ class SQLiteUserMemoryBackend(UserMemoryBackend):
         try:
             index.ensure_current(fragments, source_mtime_ns=mtime_ns)
             query = (scope.query or "").strip()
-            results = index.search(query=query, limit=self._top_k)
+            results = index.search_turn(query=query, limit=self._top_k)
         except Exception:
             logger.exception("SQLite user memory index lookup failed; returning empty context")
             return ResolvedMemoryContext(block="", source="sqlite")
