@@ -249,7 +249,8 @@ Anthropic 推理参数同样按模型与版本判断：较新的 Opus/Sonnet 家
 thinking 与 effort；显式 `none` 会关闭默认 thinking，不会再与“未配置”混为一谈。所有发往
 provider 的嵌套消息还会在 JSON 编码前清理异常 UTF-16 surrogate。若 provider 以
 `finish_reason="length"` 截断输出，即使首段还没有可见文本，hahobot 也会继续生成，并把各段
-合并成同一条最终回复和同一条可见流式消息。
+合并成同一条最终回复和同一条可见流式消息。若截断的是工具调用批次，模型须完整重发后才会执行。
+同一流式索引下，不同 ID 的工具调用会保留各自的参数。
 
 服务端给出的重试等待也有统一安全边界：不超过 60 秒的提示会被遵守；标准有限重试遇到更大值
 或正无穷时会直接返回当前瞬时错误，让 provider pool 及时切换，而不是长时间挂起。显式
@@ -367,7 +368,8 @@ DuckDuckGo：
 - Gemini 生图请求会按具体模型能力通过 `generationConfig.imageConfig` 发送
   `aspectRatio` / `imageSize`，不再使用旧版或不受支持的请求结构。
 - 模型返回的图片 URL 会逐跳做 SSRF 校验；直连下载固定已校验的 DNS 结果，并限制为
-  32 MiB，保存前再以图片魔数确认真实格式。
+  32 MiB，保存前再以图片魔数确认真实格式。网络策略默认拦截组播、保留地址和 IPv6 过渡网段；
+代理 DNS 接受普通主机名和经校验的 IP 字面量，显式 CIDR 白名单仍然有效。
 
 这使得角色一致性出图、场景换装、生活陪伴类配图都可以复用 persona 参考图。
 
@@ -1189,7 +1191,8 @@ AnyIO cancel scope 在跨 task 关闭时造成 CPU 占用或资源泄漏。重�
 [Memorix](https://github.com/AVIDS2/memorix) 更适合作为工作区 / 代码库记忆层，而不是用户长期画像记忆。
 建议通过 `tools.mcpServers` 接入，并继续保留当前文件式 `memory/MEMORY.md` 作为用户长期记忆主路径。
 旧对话压缩时，Hahobot 将脱敏后的原文写入 `memory/archive/`，并通过索引回读确认，随后才推进游标或裁剪历史。写入或回读失败时保留原文；重启后重试同一批次会复用原 ID，避免重复写入归档、摘要和事实。旧归档 ID 仍可用 `history_expand` 读取。持久会话执行 `/new` 或切换角色时先保存可回读的原文，模型摘要可在后台完成。
-如果需要更快的本地归档检索，可以设置 `memory.archive.indexBackend: "sqlite"` 启用 persona-local SQLite FTS 派生索引；`index.jsonl` 与 `chunks/*.json` 仍是事实来源，`hahobot memory index rebuild` 可随时重建 `memory/archive/index.sqlite`。
+如果需要更快的本地归档检索，可以设置 `memory.archive.indexBackend: "sqlite"` 启用 persona-local SQLite FTS 派生索引。`index.jsonl` 与 `chunks/*.json` 仍是事实来源，`hahobot memory index rebuild` 可随时重建 `memory/archive/index.sqlite`。
+会话和记忆历史的 JSONL 支持文件开头的 UTF-8 BOM，归档重试保留记录内的 Unicode 分隔符。
 `history_search` 的 `since` 与 `until` 均包含端点，两个后端统一按 UTC 比较。当 `until` 只有日期、没有时分秒时，包含该 UTC 日期的全天；
 日期无效或起止颠倒会返回错误。
 subagent 完成后的 follow-up 结果也会先落到 session history，再进入下一轮 prompt 组装，
@@ -1351,7 +1354,7 @@ hahobot 默认用嵌入式 **SQLite-FTS 派生索引** 作为用户记忆主后�
 - `sqlite` 时:persona 的 `memory/MEMORY.md` 仍是权威数据源,代码按 mtime 派生 `memory/facts.sqlite` (FTS5)。常规查询用 BM25 排序。含中日韩文字、注音或泰、老挝、缅、高棉文字的查询按字面匹配。同一片段含有 `SQLite` 和 `队列` 即可匹配 `SQLite队列`，顺序不限，标点按原字符处理。超过 500 个不同词段时，改为匹配整串连续文本。字面匹配结果按时间和数量上限返回，查询为空时取最近片段。
 - 聊天提问不超过 96 个字符且至少含 6 个上述文字时，精确匹配为空后会按相邻字对再次检索。例如，“帮我查下 Redis 生产数据库端口是多少？”可以召回 Redis 的端口记录。空格、常用句读和英文词会分隔字对。片段须包含提问里的每个英文或数字词（英文忽略大小写），并命中至少三个不同字对，命中字对越多排名越靠前。文件名、路径和通配符表达式仍按字面匹配。
 - 内置 memory 技能优先保存未来可复用的事实和易变信息的来源，一次性结果留在历史中。用户明确要求记住的信息按该请求处理。
-- `file` 时:仍走老路径——把整份 `MEMORY.md` 注入。SQLite 无匹配或读取失败时也会通过 `MemoryRouter` 回退到文件后端。
+- `file` 时:仍走老路径——把整份 `MEMORY.md` 注入。SQLite 无匹配或读取失败时也会通过 `MemoryRouter` 回退到文件后端。两种后端都在有界线程池里读取本地记忆，一个人格等待 SQLite 写锁时，网关仍能处理其他聊天。
 - 三个可调参数(`memory.user.sqlite`):
   - `topK`(默认 8)— 每轮检索片段数
   - `maxContextChars`(默认 4000)— 注入区块上限
@@ -1600,6 +1603,7 @@ allowlist、SSRF 检查、workspace 边界、超时或 sandbox；真正执行前
   channel 的 `ready`/`delta`/`stream_end` 帧协议
 - **与 admin 共用登录态**：必须先开启 `gateway.admin` 并设置 `authKey` 才可访问，没有单独的 WebUI 密钥；
   未登录时跳转到 `/admin/login`
+- 输入法选词时，Enter 确认候选词；再次按 Enter 才发送，Shift+Enter 换行。
 - 聊天仅限 `webui:*` 会话键，绝不会把消息写进某个真实渠道（如 Telegram）的会话
 - PNG、JPEG、GIF、WebP 和 BMP 经 `/app/media/...` 从 `workspace/out` 提供并在气泡内展示，SVG 等其他本地文件以附件下载。刷新后会从
   持久化历史恢复图片/文件以及只有媒体没有文本的消息，同时继续拒绝工作区外路径和非 HTTP(S) URL；聊天区带人格选择器，

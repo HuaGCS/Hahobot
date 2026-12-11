@@ -18,6 +18,7 @@ from loguru import logger
 
 from hahobot.agent.memory import MemoryStore
 from hahobot.agent.memory_backends.base import UserMemoryBackend
+from hahobot.agent.memory_backends.local_io import read_local_context
 from hahobot.agent.memory_facts_sqlite import (
     MemoryFactsSQLiteIndex,
     parse_memory_fragments,
@@ -45,6 +46,9 @@ class SQLiteUserMemoryBackend(UserMemoryBackend):
         self._max_fragment_chars = max(0, int(max_fragment_chars))
 
     async def resolve_context(self, scope: MemoryScope) -> ResolvedMemoryContext:
+        return await read_local_context(self._read_context, scope)
+
+    def _read_context(self, scope: MemoryScope) -> ResolvedMemoryContext:
         workspace = persona_workspace(scope.workspace, scope.persona)
         store = MemoryStore(workspace, root_workspace=scope.workspace)
         try:

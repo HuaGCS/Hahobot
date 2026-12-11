@@ -285,7 +285,7 @@ class SessionManager:
     def _stored_key_for_path(path: Path) -> str | None:
         """Read the session key recorded in a file's metadata row, if present."""
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8-sig") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
@@ -511,7 +511,7 @@ class SessionManager:
         last_consolidated = 0
         skipped = 0
 
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             for raw_line in f:
                 line = raw_line.strip()
                 if not line:
@@ -761,7 +761,7 @@ class SessionManager:
             try:
                 created_at = None
                 key = fallback_key
-                with open(path, encoding="utf-8") as f:
+                with open(path, encoding="utf-8-sig") as f:
                     first_line = f.readline().strip()
                     if first_line:
                         data = json.loads(first_line)

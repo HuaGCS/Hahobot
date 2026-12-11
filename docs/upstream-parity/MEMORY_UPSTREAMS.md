@@ -8,11 +8,18 @@ memory-architecture inspirations. Neither is a storage-layout parity target.
 
 | Upstream | Audited ref | Previous boundary | Audit result |
 | --- | --- | --- | --- |
-| `claude-mem` | `main@a9db4e011` (2026-11-29) | `4520de9e0` | Fast-forward of 2,406 commits (2,168 first-parent), audited 2026-11-30. Adapted mixed-script recall and archive date bounds. |
-| `nocturne_memory` | `main@f55f10d57` (2026-11-04) | `ffb5c709b` | Fast-forward of 7 commits (7 first-parent), audited 2026-11-30. The project entered maintenance. |
+| `claude-mem` | `main@d29bfbbad` | `a9db4e011` | 385 commits, all first-parent, audited 2026-12-11. |
+| `nocturne_memory` | `main@f55f10d57` | `f55f10d57` | Same head on 2026-12-11, 0 new commits. |
 
 `claude-mem`'s public repository has been Apache-2.0 since v13.0.0 (`36b0929fa`); its hosted service
 is a separate reserved surface. `nocturne_memory` is MIT-licensed.
+
+The `d9d4f38` BOM fix maps to the start of session, history and archive-index JSONL files.
+`c91550e` informed the four-thread local memory I/O pool. The SQLite backend and Markdown
+fallback share admission in each event loop and keep same-persona reads serialized through
+cancellation. Lock-contention and cancellation tests live in `tests/agent/test_sqlite_backend.py`.
+The upstream Chroma ranking, hosted services and PostgreSQL search changes do not require a
+local storage migration.
 
 ## Adopted Ideas
 

@@ -6,9 +6,15 @@ clone or AtomGit web inspection rather than GitHub APIs.
 
 ## Current Boundary
 
-- Audited ref: `develop@3f1bd45a4` (2026-11-30, AtomGit)
-- Previous boundary: `1b2221adf`, verified as an ancestor
-- Range reviewed: 2,268 commits, including 1,756 on the first-parent path
+- Audited ref: `develop@3c0bb1113` (2026-12-11, AtomGit)
+- Previous boundary: `3f1bd45a4`, verified as an ancestor
+- Range: 432 commits, including 412 on the first-parent path
+
+`3d9f8904` uses physical LF to frame NDJSON records. Applied to Hahobot’s archive-index
+enrichment and reads so retrying a batch with a Unicode line separator in its session key
+keeps one index entry, including with existing CRLF files. See `tests/agent/test_history_archive.py`.
+Xiaoyi onboarding documentation introduced no WebSocket protocol change. The portal and
+distributed Team UI remain separate from Hahobot’s server-rendered gateway.
 
 ## Adopted Or Mapped Ideas
 

@@ -20,10 +20,15 @@ _BLOCKED_NETWORKS = [
     ipaddress.ip_network("169.254.0.0/16"),  # link-local / cloud metadata
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("::/128"),  # unspecified; may route to local host
-    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/96"),  # unspecified, loopback and IPv4-compatible addresses
+    ipaddress.ip_network("::ffff:0:0:0/96"),  # IPv4-translated
+    ipaddress.ip_network("64:ff9b::/96"),  # NAT64
+    ipaddress.ip_network("64:ff9b:1::/48"),  # local-use NAT64
+    ipaddress.ip_network("2001::/32"),  # Teredo
+    ipaddress.ip_network("2002::/16"),  # 6to4
     ipaddress.ip_network("fc00::/7"),  # unique local
     ipaddress.ip_network("fe80::/10"),  # link-local v6
+    ipaddress.ip_network("fec0::/10"),  # deprecated site-local v6
 ]
 
 _URL_RE = re.compile(r"https?://[^\s\"'`;|<>]+", re.IGNORECASE)
@@ -57,7 +62,27 @@ def _is_private(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     normalized = _normalize_addr(addr)
     if _allowed_networks and any(normalized in net for net in _allowed_networks):
         return False
-    return any(normalized in net for net in _BLOCKED_NETWORKS)
+    return (
+        normalized.is_multicast
+        or normalized.is_reserved
+        or any(normalized in net for net in _BLOCKED_NETWORKS)
+    )
+
+
+def _is_proxy_dns_name(hostname: str) -> bool:
+    """Only delegate ordinary DNS names; numeric host syntax differs between resolvers."""
+    try:
+        name = hostname.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return False
+    labels = name.split(".")
+    if labels[-1] == "localhost" or labels[-1].isdigit():
+        return False
+    return (
+        len(name) <= 253
+        and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels)
+        and not all(re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)", label) for label in labels)
+    )
 
 
 async def _resolve_hostname(hostname: str) -> list:
@@ -100,27 +125,34 @@ async def resolve_url_target(
     if not hostname:
         return False, "Missing hostname", ()
 
+    if trust_remote_dns:
+        # The proxy may interpret the host differently from the local resolver. Validate
+        # the spelling even if local DNS would successfully return a public address.
+        proxy_host = hostname.removesuffix(".").lower()
+        try:
+            literal_addr = ipaddress.ip_address(proxy_host)
+        except ValueError:
+            if not _is_proxy_dns_name(proxy_host) and not (
+                allow_loopback and proxy_host == "localhost"
+            ):
+                return False, f"Blocked ambiguous or invalid proxy hostname: {hostname}", ()
+        else:
+            if _is_private(literal_addr) and not (allow_loopback and literal_addr.is_loopback):
+                return False, f"Blocked private/internal address: {literal_addr}", ()
+            return True, "", (str(_normalize_addr(literal_addr)),)
+
     try:
         infos = await _resolve_hostname(hostname)
     except socket.gaierror:
-        if not trust_remote_dns:
-            return False, f"Cannot resolve hostname: {hostname}", ()
-        normalized_hostname = hostname.rstrip(".").lower()
-        if normalized_hostname == "localhost" or normalized_hostname.endswith(".localhost"):
-            return False, f"Blocked local/internal hostname: {hostname}", ()
-        try:
-            literal_addr = ipaddress.ip_address(normalized_hostname)
-        except ValueError:
+        if trust_remote_dns and hostname.removesuffix(".").lower() != "localhost":
             return True, "", ()
-        if _is_private(literal_addr):
-            return False, f"Blocked private/internal address: {literal_addr}", ()
-        return True, "", (str(_normalize_addr(literal_addr)),)
+        return False, f"Cannot resolve hostname: {hostname}", ()
 
     addrs: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     for info in infos:
         try:
             addr = ipaddress.ip_address(info[4][0])
-        except ValueError:
+        except (ValueError, TypeError, IndexError):
             continue
         addrs.append(addr)
 
@@ -236,36 +268,8 @@ class PinnedDNSAsyncTransport(httpx.AsyncBaseTransport):
 
 
 async def validate_resolved_url(url: str) -> tuple[bool, str]:
-    """Validate an already-fetched URL (e.g. after redirect). Only checks the IP, skips DNS."""
-    try:
-        p = urlparse(url)
-    except Exception:
-        return True, ""
-
-    hostname = p.hostname
-    if not hostname:
-        return True, ""
-
-    try:
-        addr = ipaddress.ip_address(hostname)
-        normalized = _normalize_addr(addr)
-        if _is_private(normalized):
-            return False, f"Redirect target is a private address: {normalized}"
-    except ValueError:
-        # hostname is a domain name, resolve it
-        try:
-            infos = await _resolve_hostname(hostname)
-        except socket.gaierror:
-            return True, ""
-        for info in infos:
-            try:
-                addr = ipaddress.ip_address(info[4][0])
-            except ValueError:
-                continue
-            if _is_private(addr):
-                return False, f"Redirect target {hostname} resolves to private address {addr}"
-
-    return True, ""
+    """Apply the public URL policy to a cross-host MCP redirect before following it."""
+    return await validate_url_target(url)
 
 
 async def contains_internal_url(command: str) -> bool:

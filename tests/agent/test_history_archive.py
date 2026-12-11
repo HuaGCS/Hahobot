@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from hahobot.agent.history_archive import HistoryArchiveStore
+from hahobot.agent.history_archive import ArchiveBatch, HistoryArchiveStore
 from hahobot.agent.memory import MemoryStore
 from hahobot.agent.tools.history import HistoryExpandTool, HistorySearchTool, HistoryTimelineTool
 from hahobot.bus.events import InboundMessage
@@ -44,9 +44,32 @@ def _messages() -> list[dict]:
 
 
 def _read_jsonl(path: Path) -> list[dict]:
-    return [
-        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
-    ]
+    with path.open(encoding="utf-8-sig", newline="\n") as handle:
+        return [json.loads(line) for line in handle if line.strip()]
+
+
+@pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
+def test_archive_enrichment_and_retry_use_physical_jsonl_rows(tmp_path, separator):
+    archive = HistoryArchiveStore(tmp_path)
+    batch = ArchiveBatch.from_transcript(
+        f"cli:a{separator}b", _messages(), "token_consolidation", origin="turn"
+    )
+    archive.commit_batch(batch)
+    index = archive.archive_dir / "index.jsonl"
+    raw = index.read_text(encoding="utf-8").rstrip("\n")
+    index.write_bytes((raw + "\r\n" + "older malformed row\r\n").encode("utf-8-sig"))
+    assert archive.load_entry(batch.id)["entry"]["sessionKey"] == batch.session_key
+
+    summary = {"history_entry": "enriched", "new_facts": "", "raw_archive": False}
+    archive.commit_batch(batch, summary)
+    archive.commit_batch(batch, summary)
+    assert index.read_bytes().endswith(b"older malformed row\r\n")
+    [entry] = archive._load_index_entries()
+    assert (entry["id"], entry["sessionKey"], entry["summary"]) == (
+        batch.id,
+        batch.session_key,
+        "enriched",
+    )
 
 
 def _make_memory_tool_response(summary: str) -> LLMResponse:

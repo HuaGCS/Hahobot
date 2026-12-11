@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import os
 import secrets
 import string
@@ -133,6 +134,16 @@ def _tool_arguments(value: Any) -> dict[str, Any]:
     if isinstance(value, str):
         value = json_repair.loads(value)
     return value if isinstance(value, dict) else {}
+
+
+def _finished_tool_args(arguments: str) -> bool:
+    """A repeated anonymous name can start a new call after a complete JSON object."""
+    if not arguments.rstrip().endswith("}"):
+        return False
+    try:
+        return isinstance(json.loads(arguments), dict)
+    except (ValueError, RecursionError):
+        return False
 
 
 def _extract_tc_extras(
@@ -809,35 +820,47 @@ class OpenAICompatProvider(LLMProvider):
     def _parse_chunks(cls, chunks: list[Any]) -> LLMResponse:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
-        tc_bufs: dict[int, dict[str, Any]] = {}
+        tc_bufs: list[dict[str, Any]] = []
+        active_by_index: dict[int, dict[str, Any]] = {}
+        by_index_id: dict[tuple[int, str], dict[str, Any]] = {}
         finish_reason = "stop"
         usage: dict[str, int] = {}
 
         def _accum_tc(tc: Any, idx_hint: int) -> None:
             """Accumulate one streaming tool-call delta into *tc_bufs*."""
             tc_index: int = _get(tc, "index") if _get(tc, "index") is not None else idx_hint
-            buf = tc_bufs.setdefault(
-                tc_index,
-                {
+            tc_id = str(_get(tc, "id") or "")
+            fn = _get(tc, "function")
+            fn_name = _get(fn, "name")
+            fn_args = _get(fn, "arguments")
+            buf = active_by_index.get(tc_index)
+            if tc_id and (tc_index, tc_id) in by_index_id:
+                buf = by_index_id[tc_index, tc_id]
+            elif buf and tc_id and buf["id"]:
+                buf = None  # The provider reused this slot for a different call.
+            elif buf and fn_name and buf["name"]:
+                if fn_name != buf["name"] or (
+                    (not tc_id or fn_args) and _finished_tool_args(buf["arguments"])
+                ):
+                    buf = None
+            if buf is None:
+                buf = {
                     "id": "",
                     "name": "",
                     "arguments": "",
                     "extra_content": None,
                     "prov": None,
                     "fn_prov": None,
-                },
-            )
-            tc_id = _get(tc, "id")
+                }
+                tc_bufs.append(buf)
+            active_by_index[tc_index] = buf
             if tc_id:
-                buf["id"] = str(tc_id)
-            fn = _get(tc, "function")
-            if fn is not None:
-                fn_name = _get(fn, "name")
-                if fn_name:
-                    buf["name"] = str(fn_name)
-                fn_args = _get(fn, "arguments")
-                if fn_args:
-                    buf["arguments"] += str(fn_args)
+                buf["id"] = tc_id
+                by_index_id[tc_index, tc_id] = buf
+            if fn_name:
+                buf["name"] = str(fn_name)
+            if fn_args:
+                buf["arguments"] += str(fn_args)
             ec, prov, fn_prov = _extract_tc_extras(tc)
             if ec:
                 buf["extra_content"] = ec
@@ -894,14 +917,14 @@ class OpenAICompatProvider(LLMProvider):
                     reasoning = getattr(delta, "reasoning", None)
                 if reasoning:
                     reasoning_parts.append(reasoning)
-            for tc in (delta.tool_calls or []) if delta else []:
-                _accum_tc(tc, getattr(tc, "index", 0))
+            for idx, tc in enumerate((delta.tool_calls or []) if delta else []):
+                _accum_tc(tc, idx)
 
         # Some providers (e.g. Zhipu/GLM) reuse the same tool_call id for
         # parallel tool calls in streaming mode. Deduplicate before building
         # the response so downstream tool messages do not collide.
         _seen_tc_ids: set[str] = set()
-        for b in tc_bufs.values():
+        for b in tc_bufs:
             if not b["id"] or b["id"] in _seen_tc_ids:
                 b["id"] = _short_tool_id()
             _seen_tc_ids.add(b["id"])
@@ -917,7 +940,7 @@ class OpenAICompatProvider(LLMProvider):
                     provider_specific_fields=b.get("prov"),
                     function_provider_specific_fields=b.get("fn_prov"),
                 )
-                for b in tc_bufs.values()
+                for b in tc_bufs
             ],
             finish_reason=finish_reason,
             usage=usage,

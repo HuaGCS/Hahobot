@@ -70,6 +70,42 @@ This file therefore records both:
 
 ## Dated Audit Log (Newest First)
 
+### 2026-12-11
+
+Compared five branch heads in isolated Git repositories without importing tags. Git ancestry
+checks passed for every range. Review grouped commits and paths by local owner and inspected
+selected source changes. Counts include merged commits.
+
+| Upstream | Previous → audited | Commits | First-parent |
+| --- | --- | ---: | ---: |
+| nanobot main | `7379c99f7..cd02b3dce` | 268 | 268 |
+| GenericAgent main | `509f518ad..e7352b344` | 36 | 36 |
+| claude-mem main | `a9db4e011..d29bfbbad` | 385 | 385 |
+| nocturne_memory main | `f55f10d57..f55f10d57` | 0 | 0 |
+| jiuwenswarm develop | `3f1bd45a4..3c0bb1113` | 432 | 412 |
+
+- **Provider and runner.** GenericAgent `c7defafb18` and nanobot `e3bf0f6a3` map to
+  `OpenAICompatProvider._parse_chunks` and `AgentRunner.run`. The tests in
+  `tests/providers/test_litellm_kwargs.py` and `tests/agent/test_runner.py` cover colliding
+  indexes, retained call identity, complete reissue and bounded recovery.
+- **Session and archive.** claude-mem `d9d4f38` and jiuwenswarm `3d9f8904` map to
+  `SessionManager`, `MemoryStore` and `HistoryArchiveStore`. Leading BOM and retry tests live
+  in `tests/test_session_manager_persistence.py`, `tests/agent/test_history_tail_read.py`
+  and `tests/agent/test_history_archive.py`.
+- **Network.** Adapted the address-classification and proxy DNS portion of nanobot `502fdf49c`
+  to `hahobot.security.network`. Resolver fixtures cover special ranges, mixed answers,
+  explicit CIDRs and ambiguous names in `tests/security/test_security_network.py`.
+- **WebUI.** nanobot `40daf1906` maps to the keydown handler in `gateway/webui/shell.html`.
+  `test_webui_composer_ime_confirmation_preserves_draft` exercises composition events,
+  WebKit’s key code, Shift+Enter and the subsequent send.
+- **Retrieval.** claude-mem `c91550e` informed bounded off-loop reads in the local file and
+  SQLite backends. `tests/agent/test_sqlite_backend.py` covers a real SQLite write lock,
+  other-persona progress and cancellation before and after worker submission.
+
+Desktop, hosted storage, portal and Team work retain their earlier dispositions. Candidate
+follow-ups include archive-summary truncation (`34b9536a7`), long-message splitting
+(`e7f5484da`) and explicit source-trust wording for foreground memory summaries (`ee3b5b2`).
+
 ### 2026-11-30
 
 **Session compaction follow-up.** Adopted nanobot `2ad0da786` and `9650f4fd5` from the audited

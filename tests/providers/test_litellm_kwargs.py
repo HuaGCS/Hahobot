@@ -94,6 +94,55 @@ class _ChunkStream(_ManagedTestStream):
             raise StopAsyncIteration from exc
 
 
+@pytest.mark.parametrize("sdk_objects", [False, True])
+async def test_chat_stream_keeps_distinct_calls_when_indices_collide(sdk_objects):
+    def chunk(index, call_id, name, args, signature=None):
+        fn = {"name": name, "arguments": args}
+        tc = {"index": index, "id": call_id, "function": fn, "extra_content": signature}
+        if sdk_objects:
+            tc = SimpleNamespace(**{**tc, "function": SimpleNamespace(**fn)})
+            delta = SimpleNamespace(content=None, tool_calls=[tc])
+            return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=None)])
+        return {"choices": [{"delta": {"tool_calls": [tc]}}]}
+
+    chunks = [
+        chunk(0, "first", "lookup", '{"city":', {"signature": "berlin"}),
+        chunk(0, "second", "lookup", '{"city":', {"signature": "paris"}),
+        chunk(0, None, None, '"Paris"}'),
+        chunk(0, "first", None, '"Berlin"}'),
+        # A provider can also reuse an ID at a different parallel index.
+        chunk(1, "first", "count", '{"n":3}'),
+    ]
+    provider = OpenAICompatProvider(default_model="test-model")
+    provider._client.chat.completions.create = AsyncMock(return_value=_ChunkStream(chunks))
+    result = await provider.chat_stream(messages=[{"role": "user", "content": "compare"}])
+    assert [(c.name, c.arguments, c.extra_content) for c in result.tool_calls] == [
+        ("lookup", {"city": "Berlin"}, {"signature": "berlin"}),
+        ("lookup", {"city": "Paris"}, {"signature": "paris"}),
+        ("count", {"n": 3}, None),
+    ]
+    assert [c.id for c in result.tool_calls[:2]] == ["first", "second"]
+    assert len({c.id for c in result.tool_calls}) == 3
+
+
+def test_stream_repeated_anonymous_name_restarts_only_after_complete_arguments():
+    def chunk(name, arguments):
+        tc = {"index": 0, "function": {"name": name, "arguments": arguments}}
+        return {"choices": [{"delta": {"tool_calls": [tc]}}]}
+
+    first, second = OpenAICompatProvider._parse_chunks(
+        [
+            chunk("read", '{"selection":{"path":"a"}'),
+            chunk("read", "}"),  # the nested closing brace did not end the outer object
+            chunk("read", ""),  # the provider announces its next call before sending arguments
+            chunk(None, '{"path":"b"}'),
+        ]
+    ).tool_calls
+    assert first.arguments == {"selection": {"path": "a"}}
+    assert second.arguments == {"path": "b"}
+    assert first.id != second.id
+
+
 def _fake_responses_output(content: str = "ok") -> dict:
     return {
         "status": "completed",

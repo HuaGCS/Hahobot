@@ -18,6 +18,28 @@ def _read_jsonl(path: Path) -> list[dict]:
     ]
 
 
+@pytest.mark.parametrize("damaged_row", [False, True])
+def test_bom_session_retains_metadata_during_listing_load_and_repair(tmp_path, damaged_row):
+    manager = SessionManager(tmp_path)
+    session = manager.get_or_create("cli:profile")
+    session.metadata = {"persona": "Aria"}
+    session.add_message("user", "hello\u2028world")
+    manager.save(session)
+    path = manager._get_session_path(session.key)
+    data = path.read_text(encoding="utf-8")
+    if damaged_row:
+        data += '\ufeff{"role":"assistant","content":"unexpected mid-file BOM"}\n'
+    path.write_bytes(data.replace("\n", "\r\n").encode("utf-8-sig"))
+
+    fresh = SessionManager(tmp_path)
+    assert fresh._stored_key_for_path(path) == session.key
+    assert fresh.list_sessions()[0]["created_at"] == session.created_at.isoformat()
+    loaded = fresh.get_or_create(session.key)
+    assert loaded.metadata == session.metadata
+    assert loaded.messages == session.messages
+    assert loaded._requires_full_save is damaged_row
+
+
 def test_save_appends_only_new_messages(tmp_path: Path) -> None:
     manager = SessionManager(tmp_path)
     session = manager.get_or_create("qq:test")

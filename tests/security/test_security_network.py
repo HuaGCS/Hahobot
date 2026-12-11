@@ -13,6 +13,8 @@ from hahobot.security.network import (
     configure_ssrf_whitelist,
     contains_internal_url,
     httpx_env_proxy_mounts,
+    resolve_url_target,
+    validate_resolved_url,
     validate_url_target,
 )
 
@@ -106,8 +108,6 @@ async def test_blocks_ipv6_unspecified_address():
 @pytest.mark.asyncio
 async def test_trusted_proxy_dns_allows_unresolved_public_hostname():
     with _patch_resolve_raises(socket.gaierror("proxy-only hostname")):
-        from hahobot.security.network import resolve_url_target
-
         ok, error, resolved = await resolve_url_target(
             "https://proxy-only.example/image.png",
             trust_remote_dns=True,
@@ -115,6 +115,62 @@ async def test_trusted_proxy_dns_allows_unresolved_public_hostname():
     assert ok is True
     assert error == ""
     assert resolved == ()
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "224.0.0.1",
+        "240.0.0.1",
+        "ff02::1",
+        "fec0::1",
+        "::2",
+        "::ffff:0:0:1",
+        "64:ff9b::1",
+        "64:ff9b:1::1",
+        "2001::1",
+        "2002::1",
+    ],
+)
+async def test_special_addresses_block_the_entire_answer_set(address):
+    with _patch_resolve("fixture.example", ["93.184.216.34", address]):
+        ok, _, ips = await resolve_url_target("https://fixture.example")
+        assert not ok and not ips
+
+
+@pytest.mark.parametrize("hostname", ["123", "unit.999", "0xabcdef", "bad..example"])
+async def test_proxy_requires_an_unambiguous_host_even_if_local_dns_succeeds(hostname):
+    with _patch_resolve(hostname, ["93.184.216.34"]):
+        ok, _, ips = await resolve_url_target(f"https://{hostname}", trust_remote_dns=True)
+        assert not ok and not ips
+
+
+async def test_proxy_allows_explicit_cidr_and_keeps_public_literal():
+    configure_ssrf_whitelist(["64:ff9b:1::/96"])
+    try:
+        for address in ("64:ff9b:1::42", "2606:4700:4700::1111"):
+            ok, _, ips = await resolve_url_target(f"https://[{address}]", trust_remote_dns=True)
+            assert ok and ips == (address,)
+        ok, _, _ = await resolve_url_target("https://[64:ff9b:1:1::42]", trust_remote_dns=True)
+        assert not ok
+    finally:
+        configure_ssrf_whitelist([])
+
+
+async def test_cross_host_redirect_requires_a_usable_dns_answer():
+    with _patch_resolve_raises(socket.gaierror("unresolved")):
+        ok, _ = await validate_resolved_url("https://unresolved.example")
+        assert not ok
+
+
+async def test_explicit_loopback_permission_requires_local_resolution_for_localhost():
+    options = {"allow_loopback": True, "trust_remote_dns": True}
+    with _patch_resolve("localhost", ["127.0.0.1"]):
+        ok, _, ips = await resolve_url_target("http://localhost", **options)
+        assert ok and ips == ("127.0.0.1",)
+    with _patch_resolve_raises(socket.gaierror("unresolved")):
+        ok, _, _ = await resolve_url_target("http://localhost", **options)
+        assert not ok
 
 
 @pytest.mark.asyncio

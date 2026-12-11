@@ -481,7 +481,12 @@
       }
 
       sendBtn.addEventListener("click", send);
+      let composing = false;
+      input.addEventListener("compositionstart", () => { composing = true; });
+      input.addEventListener("compositionend", () => { composing = false; });
       input.addEventListener("keydown", (e) => {
+        // WebKit can dispatch the IME confirmation Enter just after compositionend.
+        if (composing || e.isComposing || e.keyCode === 229) return;
         if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
       });
       input.addEventListener("input", () => {

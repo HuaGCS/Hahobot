@@ -6,12 +6,19 @@ own architecture; file-for-file mirroring is not required.
 
 ## Current Boundary
 
-- Audited ref: `main@7379c99f7` (2026-11-30; audited 2026-11-30)
-- Previous boundary: `6bf604d43`
-- Range reviewed: 937 commits, all on the first-parent path; the previous boundary remains an ancestor
+- Audited ref: `main@cd02b3dce` (2026-12-11)
+- Previous boundary: `7379c99f7`, verified as an ancestor
+- Range: 268 commits, all on the first-parent path
 - Remote rule: keep `remote.nanobot-upstream.tagOpt = --no-tags`
 
-## Latest Adopted Clusters
+## December ports
+
+- `e3bf0f6a3` — `AgentRunner` withholds the entire length-truncated tool batch and asks for a complete reissue within its existing recovery budget. Coverage in `tests/agent/test_runner.py` includes a batch containing both complete-looking and incomplete calls, and repeated truncation.
+- `502fdf49c` — the shared URL policy classifies multicast, reserved and IPv6 translation/tunnel ranges, enforces unambiguous proxy hostnames and checks cross-host MCP redirect destinations. Explicit CIDRs and trusted configured MCP endpoints retain their own paths. Coverage in `tests/security/test_security_network.py` and `tests/agent/test_mcp_ssrf.py`. Channel-specific access-control changes in the same upstream commit were outside this port.
+- `40daf1906` — composition events and WebKit’s confirmation key code protect the server-rendered chat composer. `tests/test_webui.py` exercises the rendered handler with keyboard and WebSocket fixtures.
+- Keep JSONL persistence and the `edit_file` tool. Archive-summary truncation and lower-copy long-message splitting remain candidates. ACP, session triggers and remote MCP OAuth require separate product decisions.
+
+## Earlier Adopted Clusters
 
 | Upstream commits | Local disposition |
 | --- | --- |

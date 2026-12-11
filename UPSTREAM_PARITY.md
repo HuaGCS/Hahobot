@@ -24,11 +24,11 @@ The current ledger is authoritative when an older audit entry describes a supers
 
 | Upstream | Tracking role | Audited ref | Previous boundary | Audit date |
 | --- | --- | --- | --- | --- |
-| `HKUDS/nanobot` | Primary behavior-parity target | `main@7379c99f7` | `6bf604d43` | 2026-11-30 |
-| `lsdefine/GenericAgent` | Architecture/workflow ideas | `main@509f518ad` | `9d1add778` | 2026-11-30 |
-| `thedotmack/claude-mem` | Memory-architecture ideas | `main@a9db4e011` | `4520de9e0` | 2026-11-30 |
-| `Dataojitori/nocturne_memory` | Memory-architecture ideas | `main@f55f10d57` | `ffb5c709b` | 2026-11-30 |
-| `openJiuwen/jiuwenswarm` | Architecture/channel ideas | `develop@3f1bd45a4` | `1b2221adf` | 2026-11-30 |
+| `HKUDS/nanobot` | Primary behavior-parity target | `main@cd02b3dce` | `7379c99f7` | 2026-12-11 |
+| `lsdefine/GenericAgent` | Architecture/workflow ideas | `main@e7352b344` | `509f518ad` | 2026-12-11 |
+| `thedotmack/claude-mem` | Memory-architecture ideas | `main@d29bfbbad` | `a9db4e011` | 2026-12-11 |
+| `Dataojitori/nocturne_memory` | Memory-architecture ideas | `main@f55f10d57` | `f55f10d57` | 2026-12-11 |
+| `openJiuwen/jiuwenswarm` | Architecture/channel ideas | `develop@3c0bb1113` | `3f1bd45a4` | 2026-12-11 |
 
 `nanobot` and `GenericAgent` remotes must retain `tagOpt = --no-tags`. Hahobot owns its independent
 `v0.x` release line; upstream tags are not imported into the local `v*` namespace.
@@ -43,28 +43,23 @@ design, but they are not tracked parity targets.
 - `intentional_divergence`: local behavior deliberately differs from upstream.
 - `watchlist`: re-evaluate when the related local surface or upstream behavior changes.
 
-## Latest Audit / Port Update — 2026-11-30
+## Latest Audit / Port Update — 2026-12-11
 
-All five previous boundaries are ancestors of the fetched heads. Counts below include merged
-commits. First-parent counts and regression evidence are in the [dated log](docs/upstream-parity/AUDIT_LOG_2026.md#dated-audit-log-newest-first).
+The five branch comparisons contained 1,121 new commits (1,101 first-parent).
+All prior boundaries remain ancestors. The audit grouped changes by owner and inspected
+the commits relevant to the five ports below. The [dated log](docs/upstream-parity/AUDIT_LOG_2026.md#2026-12-11)
+records the ranges and regressions.
 
-- **nanobot** (937 commits). Adapted Responses stream termination, optional tool arguments,
-  provider retry hints, MCP tool-list pagination, file-tool pagination and write behavior,
-  email body and attachment handling, and cron restart/reschedule semantics. Codex TLS
-  verification already held locally. Idle archival and manual compaction now coordinate with
-  live turns in the instance. Interrupted stream recovery and channel rendering remain on the
-  watchlist. [nanobot notes](docs/upstream-parity/NANOBOT.md)
-- **GenericAgent** (94). The bundled memory skill now asks what future use justifies retaining a
-  fact, updates existing facts and records where to recheck volatile values. Explicit requests
-  to remember information retain priority. [GenericAgent notes](docs/upstream-parity/GENERICAGENT.md)
-- **claude-mem** (2,406). Persona SQLite facts recall matches mixed-script terms within a fragment.
-  Archive date filters use the same UTC bounds with JSONL and SQLite, including existing
-  caches. **nocturne_memory** (7) entered maintenance; the migration and graph-specific audit
-  guidance introduce no Hahobot runtime change. [Memory notes](docs/upstream-parity/MEMORY_UPSTREAMS.md)
-- **jiuwenswarm** (2,268). The cron tool validates skipped and repeated local times. The
-  per-skill config CLI saves atomically with owner-only POSIX permissions. The upstream Xiaoyi
-  HTTP push limits apply to a different transport from Hahobot's A2A WebSocket.
-  [jiuwenswarm notes](docs/upstream-parity/JIUWENSWARM.md)
+- **Streaming tools.** Adapted GenericAgent’s handling of reused stream indexes and nanobot’s
+  recovery for truncated tool calls. A length-limited batch must be reissued before execution.
+- **JSONL persistence.** Adapted claude-mem’s leading BOM handling and jiuwenswarm’s LF record
+  framing. Archive retries preserve Unicode line separators inside a JSON string.
+- **URL validation.** Adopted nanobot’s special-address and proxy-hostname checks within the
+  existing DNS pinning and explicit network allowlist.
+- **WebUI.** Confirming an IME candidate with Enter keeps the draft editable. Adopted from nanobot.
+- **Memory retrieval.** The SQLite backend and its Markdown fallback use bounded background
+  workers. claude-mem’s off-loop database refresh informed the local implementation.
+  nocturne_memory had no new commits.
 
 ## Current Snapshot
 
@@ -87,7 +82,7 @@ commits. First-parent counts and regression evidence are in the [dated log](docs
 | MCP lifecycle | `synced` | Each server's owner collects all tool pages under its connection deadline before registration. A failed page or repeated cursor skips that server. Each connection generation has one owner task; terminated sessions reconnect without cross-task context-manager teardown. |
 | Session persistence | `synced` | Atomic rewrites, malformed-row tolerance, bounded strong LRU caching, and checkpoint recovery protect saved conversations. |
 | Temporary WebUI chat | `synced` | Bounded process-local sessions skip JSONL, memory/skill writeback, and scheduling; **Save copy** is the explicit transition into persisted history. |
-| Memory/archive | `local_extension` | Persona SQLite facts recall matches literal mixed-script terms within a fragment. Archive JSONL and SQLite accept inclusive UTC date bounds and reject invalid or reversed bounds. |
+| Memory/archive | `local_extension` | Persona SQLite facts recall supports exact mixed-script terms and bounded chat bigram recall. Local lookups use a worker pool. Archive JSONL and SQLite accept inclusive UTC date bounds and reject invalid or reversed bounds. |
 | Dream maintenance | `local_extension` | Two-phase reflection updates local memory layers, advances only after completed phase 2, preserves all pending history, and emits real Git object IDs. |
 | Skill lifecycle | `local_extension` | Query-aware summaries, usage metadata, derive/supersede/lint commands, and operator review govern local skill growth. |
 | Bundled skill portability | `synced` | The weather workflow uses one scope-matched HTTPS request, PowerShell-safe `curl.exe`, and platform-neutral PNG output. |
@@ -135,6 +130,7 @@ The detailed historical matrix remains searchable in
 
 | Upstream | Revisit when | Candidate |
 | --- | --- | --- |
+| nanobot | Archiver truncation or long output splitting | Evaluate truncated archive summaries (`34b9536a7`) and index-based splitting (`e7f5484da`) separately. |
 | nanobot | Interrupted stream recovery | Preserve already-delivered text and suppress ambiguous replay across runner/provider/MCP recovery. |
 | nanobot | Channel identity or provider breadth is touched | DingTalk DM gating/sender labels; demand-driven provider/channel additions. |
 | nanobot | OpenRouter server tools or provider `extraBody` are exposed locally | Merge configured server tools without replacing Hahobot function tools. |
@@ -143,6 +139,7 @@ The detailed historical matrix remains searchable in
 | nanobot | Remote authenticated MCP becomes an operator requirement | Browser OAuth with explicit callback binding, token storage/redaction, refresh, revocation, and admin-session security. |
 | nanobot | Private diagnostics or temporary-turn logging is redesigned | One task-local redaction policy spanning runner, MCP, hooks, and logs; do not copy only one sink. |
 | GenericAgent | Workflow or unattended background behavior becomes concrete | Reviewable planning/memory SOPs without copying desktop/conductor structure. |
+| claude-mem | Foreground summarization prompts are revised | Evaluate explicit source-trust wording (`ee3b5b2`) alongside the existing Dream prompts. |
 | claude-mem | Archive sidecar schema changes | File evidence with migration/query semantics. Raw tool evidence search also needs an explicit capture, privacy and retention contract. |
 | nocturne_memory | Upstream maintenance or a new diagnostics requirement | Track the existing repository. Re-evaluate its successor separately if its data model becomes relevant locally. |
 | nocturne_memory | Memory diagnostics are expanded | Bloat reporting and stable per-entry IDs without replacing Markdown as source of truth. |

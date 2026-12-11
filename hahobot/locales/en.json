@@ -2,6 +2,7 @@
     "texts": {
         "channel_inbound_busy": "The bot's incoming queue is full. Please resend your message later, or use /stop to cancel work in this conversation.",
         "response_content_filtered": "The model provider stopped this response due to content filtering.",
+        "response_tool_calls_truncated": "The model repeatedly reached its output limit while preparing tool calls. This batch was not executed.",
         "current_marker": "current",
         "memory_archive_reset_failed": "The transcript could not be archived. This conversation is still open. Please retry.",
         "new_session_started": "New session started.",

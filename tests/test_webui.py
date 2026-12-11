@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
+import subprocess
 from html import unescape
 from pathlib import Path
 from types import SimpleNamespace
@@ -568,6 +570,26 @@ async def test_webui_chat_ws_streams(tmp_path: Path, client_factory) -> None:
     assert streamed == "Hello"
     assert events[-1]["text"] == "Hello"
     assert agent.calls == [("hi", "webui:default")]
+
+
+@pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
+@pytest.mark.asyncio
+async def test_webui_composer_ime_confirmation_preserves_draft(tmp_path, client_factory):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to exercise WebUI keyboard events")
+    client = await client_factory(_make_app(tmp_path, webui_enabled=True, agent=_StreamingAgent()))
+    body = await (await client.get("/app", cookies=_auth_cookies())).text()
+    composer = next(
+        js for js in re.findall(r"<script>(.*?)</script>", body, re.S) if "composer-input" in js
+    )
+    subprocess.run(
+        [node, str(Path(__file__).with_name("webui_composer_ime.mjs"))],
+        input=composer,
+        text=True,
+        check=True,
+        timeout=10,
+    )
 
 
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")

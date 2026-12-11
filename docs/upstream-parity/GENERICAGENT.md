@@ -6,12 +6,16 @@ memory, hooks, subagents, Dream, heartbeat, and admin surfaces.
 
 ## Current Boundary
 
-- Audited ref: `main@509f518ad` (2026-11-29; audited on 2026-11-30)
-- Previous recorded boundary: `9d1add778`, verified as an ancestor
-- Range reviewed: 94 commits, including 91 on the first-parent path.
+- Audited ref: `main@e7352b344` (audited 2026-12-11)
+- Previous boundary: `509f518ad`, verified as an ancestor
+- Range: 36 commits, all on the first-parent path
 - Remote rule: keep `remote.genericagent-upstream.tagOpt = --no-tags`
-- The current checkout can reproduce this range with `git log 9d1add778..genericagent-upstream/main`.
-  Its older local `upstream-scan/genericagent-main` ref at `63c7c83c5` retains the April lineage.
+
+The OpenAI-compatible stream parser adapts `c7defafb18`: it distinguishes different call
+IDs in the same index and attaches later fragments to the corresponding call. Anonymous
+continuations use the active call at that index. The parser retains per-call provider metadata.
+See `tests/providers/test_litellm_kwargs.py`. The Hub pairing, desktop and conductor changes
+remain outside the Hahobot runtime. The local memory skill already covers future-use criteria.
 
 ## Current Mapping
 

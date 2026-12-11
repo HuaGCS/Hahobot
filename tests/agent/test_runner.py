@@ -1430,6 +1430,80 @@ async def test_runner_passes_cached_tokens_to_hook_context():
 
 
 @pytest.mark.asyncio
+async def test_truncated_tool_batch_only_executes_the_completed_reissue():
+    from hahobot.agent.runner import AgentRunner, AgentRunSpec
+
+    provider = MagicMock()
+    provider.chat_with_retry = AsyncMock(
+        side_effect=[
+            LLMResponse(
+                content=None,
+                finish_reason="length",
+                tool_calls=[
+                    ToolCallRequest(id="partial-1", name="lookup", arguments={"id": 1}),
+                    ToolCallRequest(id="partial-2", name="lookup", arguments={}),
+                ],
+            ),
+            LLMResponse(
+                content=None,
+                finish_reason="tool_calls",
+                tool_calls=[ToolCallRequest(id="complete", name="lookup", arguments={"id": 2})],
+            ),
+            LLMResponse(content="found"),
+        ]
+    )
+    tools = MagicMock()
+    tools.get_definitions.return_value = []
+    tools.execute = AsyncMock(return_value="ok")
+    checkpoint = AsyncMock()
+    result = await AgentRunner(provider).run(
+        AgentRunSpec(
+            initial_messages=[{"role": "user", "content": "query"}],
+            tools=tools,
+            model="test-model",
+            max_iterations=5,
+            checkpoint_callback=checkpoint,
+        )
+    )
+    tools.execute.assert_awaited_once_with("lookup", {"id": 2})
+    assert result.final_content == "found"
+    assert "partial-" not in str(result.messages)
+    assert "partial-" not in str(checkpoint.await_args_list)
+    assert any("Reissue" in msg.get("content", "") for msg in result.messages)
+
+
+async def test_repeated_truncated_tool_calls_have_bounded_retry_and_terminal_failure():
+    from hahobot.agent.i18n import text
+    from hahobot.agent.runner import _MAX_LENGTH_RECOVERIES, AgentRunner, AgentRunSpec
+
+    provider = MagicMock()
+    provider.chat_with_retry = AsyncMock(
+        return_value=LLMResponse(
+            content=None,
+            finish_reason="length",
+            tool_calls=[ToolCallRequest(id="partial", name="lookup", arguments={})],
+        )
+    )
+    tools = MagicMock()
+    tools.get_definitions.return_value = []
+    tools.execute = AsyncMock()
+    result = await AgentRunner(provider).run(
+        AgentRunSpec(
+            initial_messages=[{"role": "user", "content": "query"}],
+            tools=tools,
+            model="test-model",
+            max_iterations=20,
+            language="zh",
+        )
+    )
+    tools.execute.assert_not_awaited()
+    assert provider.chat_with_retry.await_count == _MAX_LENGTH_RECOVERIES + 1
+    assert result.stop_reason == "length"
+    assert result.error == result.final_content == text("zh", "response_tool_calls_truncated")
+    assert not any("tool_calls" in msg or msg["role"] == "tool" for msg in result.messages)
+
+
+@pytest.mark.asyncio
 async def test_length_recovery_continues_from_truncated_output():
     """When finish_reason is 'length', runner should insert a continuation
     prompt and retry, stitching partial outputs into the final result."""

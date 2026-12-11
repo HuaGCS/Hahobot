@@ -163,7 +163,7 @@ class AgentRunner:
             # executed. A nameless tool_use block cannot run and, once saved, bricks
             # the session on replay (Anthropic 400 "tool_use.name: Input should be a
             # valid string"). Ported from nanobot 8248d075.
-            if response.tool_calls:
+            if response.tool_calls and response.finish_reason != "length":
                 valid_tool_calls = [tc for tc in response.tool_calls if tc.has_valid_name()]
                 if len(valid_tool_calls) != len(response.tool_calls):
                     logger.warning(
@@ -171,10 +171,12 @@ class AgentRunner:
                         len(response.tool_calls) - len(valid_tool_calls),
                     )
                     response.tool_calls = valid_tool_calls
-            context.tool_calls = list(response.tool_calls)
+            context.tool_calls = (
+                [] if response.finish_reason == "length" else list(response.tool_calls)
+            )
             self._accumulate_usage(usage, raw_usage)
 
-            if response.has_tool_calls and response.finish_reason != "content_filter":
+            if context.tool_calls and response.finish_reason != "content_filter":
                 if hook.wants_streaming():
                     await hook.on_stream_end(context, resuming=True)
 
@@ -315,6 +317,10 @@ class AgentRunner:
                 empty_content_retries = 0
 
             if response.finish_reason == "length":
+                # Even syntactically valid arguments may be missing a later field or call.
+                # The entire batch must be reissued before any of its tools can run.
+                truncated_tools = response.has_tool_calls
+                context.tool_calls = []
                 if len(length_recovery_parts) < _MAX_LENGTH_RECOVERIES:
                     recovered_segment = _restore_outer_whitespace(clean or "", original_content)
                     length_recovery_parts.append(recovered_segment)
@@ -329,18 +335,26 @@ class AgentRunner:
                         await self._supplement_stream(hook, context, recovered_segment)
                         context.stream_continues_current_message = True
                         await hook.on_stream_end(context, resuming=True)
-                    messages.append(
-                        build_assistant_message(
-                            normalized,
-                            reasoning_content=response.reasoning_content,
-                            thinking_blocks=response.thinking_blocks,
+                    if recovered_segment or not truncated_tools:
+                        messages.append(
+                            build_assistant_message(
+                                normalized,
+                                reasoning_content=response.reasoning_content,
+                                thinking_blocks=response.thinking_blocks,
+                            )
                         )
+                    messages.append(
+                        build_length_recovery_message(clean or "", truncated_tools=truncated_tools)
                     )
-                    messages.append(build_length_recovery_message(clean))
                     context.final_content = clean
                     context.stop_reason = "length_recovery"
                     await hook.after_iteration(context)
                     continue
+                if truncated_tools:
+                    stop_reason = "length"
+                    error = text(spec.language, "response_tool_calls_truncated")
+                    tail = "\n\n" if clean or any(length_recovery_parts) else ""
+                    clean = normalized = original_content = f"{clean or ''}{tail}{error}"
 
             terminal_segment = (
                 _restore_outer_whitespace(clean, original_content)

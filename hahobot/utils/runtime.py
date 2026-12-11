@@ -58,8 +58,16 @@ def build_finalization_retry_message() -> dict[str, str]:
     return {"role": "user", "content": FINALIZATION_RETRY_PROMPT}
 
 
-def build_length_recovery_message(content: str) -> dict[str, str]:
+def build_length_recovery_message(content: str, *, truncated_tools: bool = False) -> dict[str, str]:
     """Prompt the model to continue after hitting output token limit."""
+    if truncated_tools:
+        return {
+            "role": "user",
+            "content": (
+                "The output limit interrupted the previous tool-call batch before execution. "
+                "Reissue the needed calls with complete arguments, one smaller call at a time."
+            ),
+        }
     tail = content[-_LENGTH_RECOVERY_TAIL_CHARS:]
     prompt = (
         f"{LENGTH_RECOVERY_PROMPT}\n\n"

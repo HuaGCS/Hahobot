@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
 
 from hahobot.agent.memory_backends.file_backend import FileUserMemoryBackend
 from hahobot.agent.memory_backends.sqlite_backend import SQLiteUserMemoryBackend
-from hahobot.agent.memory_models import MemoryScope
+from hahobot.agent.memory_facts_sqlite import MemoryFactsSQLiteIndex
+from hahobot.agent.memory_models import MemoryScope, ResolvedMemoryContext
 from hahobot.agent.memory_router import MemoryRouter
 from hahobot.agent.personas import persona_workspace
 
@@ -177,3 +180,110 @@ async def test_replacement_during_read_indexes_only_the_opened_revision(
         assert conn.execute("SELECT source_mtime_ns FROM facts").fetchone() == (old_mtime,)
     second = await backend.resolve_context(_scope(tmp_path, query="fact"))
     assert "later fact" in second.block
+
+
+async def test_index_write_lock_allows_event_loop_and_other_persona_to_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = SQLiteUserMemoryBackend()
+    primary = _scope(tmp_path)
+    path = _seed_memory(tmp_path, "default", "previous primary fact")
+    await backend.resolve_context(primary)
+    next_mtime = path.stat().st_mtime_ns + 2_000_000_000
+    path.write_text("new primary fact", encoding="utf-8")
+    os.utime(path, ns=(next_mtime, next_mtime))
+    (tmp_path / "personas/other").mkdir(parents=True)
+    _seed_memory(tmp_path, "other", "other persona fact")
+    rebuild = MemoryFactsSQLiteIndex.rebuild
+    loop = asyncio.get_running_loop()
+    rebuilding = asyncio.Event()
+
+    def observed_rebuild(index, *args, **kwargs):
+        if index.db_path.parent == path.parent:
+            loop.call_soon_threadsafe(rebuilding.set)
+        return rebuild(index, *args, **kwargs)
+
+    monkeypatch.setattr(MemoryFactsSQLiteIndex, "rebuild", observed_rebuild)
+    writer = sqlite3.connect(path.parent / "facts.sqlite")
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        pending = asyncio.create_task(backend.resolve_context(primary))
+        await asyncio.wait_for(rebuilding.wait(), 3)
+        other = await asyncio.wait_for(
+            backend.resolve_context(_scope(tmp_path, persona="other")), 3
+        )
+        assert "other persona fact" in other.block
+        assert not pending.done()
+    finally:
+        writer.close()
+    resolved = await asyncio.wait_for(pending, 3)
+    assert "new primary fact" in resolved.block
+    assert "other persona fact" not in resolved.block
+
+
+@pytest.mark.parametrize(("slots", "second_persona"), [(1, "other"), (4, "default")])
+async def test_cancelled_lookup_holds_worker_and_persona_permits_until_it_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slots: int, second_persona: str
+) -> None:
+    from hahobot.agent.memory_backends import local_io
+
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    submitted = []
+    submit = local_io._EXECUTOR.submit
+
+    def observe_submit(fn, scope):
+        submitted.append(scope.query)
+        return submit(fn, scope)
+
+    def read(scope):
+        if scope.query == "first":
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+        return ResolvedMemoryContext(block=scope.query, source="sqlite")
+
+    monkeypatch.setattr(local_io, "_MAX_WORKERS", slots)
+    monkeypatch.setattr(local_io._EXECUTOR, "submit", observe_submit)
+    monkeypatch.setattr(SQLiteUserMemoryBackend, "_read_context", staticmethod(read))
+    run = SQLiteUserMemoryBackend().resolve_context
+    first = asyncio.create_task(run(_scope(tmp_path, query="first")))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        # A replacement router in the same loop shares admission with the old generation.
+        new_run = SQLiteUserMemoryBackend().resolve_context
+        cancelled = asyncio.create_task(
+            new_run(_scope(tmp_path, persona=second_persona, query="cancel"))
+        )
+        next_read = asyncio.create_task(
+            new_run(_scope(tmp_path, persona=second_persona, query="next"))
+        )
+        await asyncio.sleep(0)  # Let both reach admission while the first worker is blocked.
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        assert submitted == ["first"]
+    finally:
+        release.set()
+    assert (await asyncio.wait_for(next_read, 3)).block == "next"
+    assert submitted == ["first", "next"]
+
+
+async def test_router_file_fallback_also_reads_off_loop(tmp_path: Path, monkeypatch) -> None:
+    from hahobot.agent.memory_store import MemoryStore
+
+    _seed_memory(tmp_path, "default", "stored fact")
+    loop_thread = threading.get_ident()
+    read = MemoryStore.get_memory_context
+
+    def check_worker(store):
+        assert threading.get_ident() != loop_thread
+        return read(store)
+
+    monkeypatch.setattr(MemoryStore, "get_memory_context", check_worker)
+    router = MemoryRouter(SQLiteUserMemoryBackend(), fallback_backend=FileUserMemoryBackend())
+    result = await router.prepare_context(_scope(tmp_path, query="missing"))
+    assert result.source == "file" and "stored fact" in result.block

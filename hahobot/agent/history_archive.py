@@ -241,15 +241,18 @@ class HistoryArchiveStore:
             return saved
 
     def _publish_index_entry(self, entry: dict[str, Any]) -> None:
+        encoded = json.dumps(entry, ensure_ascii=False)
         try:
-            text = self._index_path.read_text(encoding="utf-8")
+            # JSON strings can contain U+2028 and other Unicode line separators.
+            # Frame records on physical LF only, retaining endings of unrelated rows.
+            with self._index_path.open(encoding="utf-8-sig", newline="\n") as handle:
+                text = handle.read()
         except FileNotFoundError:
-            _write_text_atomic(self._index_path, json.dumps(entry, ensure_ascii=False) + "\n")
+            _write_text_atomic(self._index_path, encoded + "\n")
             return
-        encoded = json.dumps(entry, ensure_ascii=False) + "\n"
         # Enrich a previously captured raw batch in place, keeping legacy/malformed rows intact.
         if entry["id"] in text:
-            lines = text.splitlines(keepends=True)
+            lines = text.split("\n")
             for i, line in enumerate(lines):
                 if entry["id"] not in line:
                     continue
@@ -259,14 +262,14 @@ class HistoryArchiveStore:
                     continue
                 if isinstance(previous, dict) and previous.get("id") == entry["id"]:
                     if previous != entry:
-                        lines[i] = encoded
-                        _write_text_atomic(self._index_path, "".join(lines))
+                        lines[i] = encoded + ("\r" if line.endswith("\r") else "")
+                        _write_text_atomic(self._index_path, "\n".join(lines), newline="")
                     return
         # An interrupted older append may have left a partial final line.
         with self._index_path.open("a", encoding="utf-8") as handle:
             if text and not text.endswith("\n"):
                 handle.write("\n")
-            handle.write(encoded)
+            handle.write(encoded + "\n")
             handle.flush()
             os.fsync(handle.fileno())
 
@@ -449,7 +452,7 @@ class HistoryArchiveStore:
             return []
 
         entries: list[dict[str, Any]] = []
-        with open(self._index_path, encoding="utf-8") as handle:
+        with open(self._index_path, encoding="utf-8-sig", newline="\n") as handle:
             for line in handle:
                 text = line.strip()
                 if not text:

@@ -203,7 +203,8 @@ Opus/Sonnet families use adaptive thinking and effort where supported, while an 
 disables default thinking instead of behaving like an unset value. Provider-bound nested messages
 also sanitize malformed UTF-16 surrogates before JSON encoding. If a provider stops with
 `finish_reason="length"`, including before returning visible text, hahobot continues the response
-and merges recovered segments into one final/streamed reply.
+and merges recovered segments into one final/streamed reply. A truncated tool-call batch is
+discarded and requested again with complete arguments. Distinct tool-call IDs can share a stream index.
 
 ### 3. Start chatting
 
@@ -403,6 +404,8 @@ For Gemini image models, hahobot sends aspect ratio and image-size hints only wh
 family supports them through `generationConfig.imageConfig`, avoiding legacy or unsupported shapes.
 Images returned by URL are downloaded with redirect-by-redirect SSRF validation, direct-connect DNS
 pinning, a 32 MiB response cap, and magic-byte type verification before being saved.
+The network policy blocks multicast, reserved and IPv6 transition ranges by default.
+Proxy DNS accepts ordinary hostnames and checked IP literals. Explicit CIDR exceptions still apply.
 
 The admin persona page can preview a `/scene` result with the current runtime image settings and
 save that preview back into `.hahobot/st_manifest.json` as a named scene template.
@@ -559,6 +562,8 @@ Tunable under `memory.user.sqlite`:
 
 The `file` backend remains a one-line switch (`memory.user.backend: "file"`) and is
 also used automatically as a fallback when the SQLite backend returns empty or raises.
+Both backends run local reads in a bounded worker pool, so a busy SQLite database can wait
+while the gateway handles other conversations.
 
 ### Optional shared memory: Mem0
 
@@ -744,8 +749,10 @@ structured chunks. Those archives can later be searched and expanded through too
 - `history_expand`
 
 Set `memory.archive.indexBackend: "sqlite"` to enable an optional persona-local SQLite FTS index
-for faster archive lookup. The JSONL index and chunk files remain the source of truth;
+for faster archive lookup. The JSONL index and chunk files remain the source of truth.
 `hahobot memory index rebuild` can recreate `memory/archive/index.sqlite` at any time.
+Session and memory-history JSONL readers accept an initial UTF-8 BOM. Archive retries preserve
+Unicode line separators inside records.
 For `history_search`, `since` and `until` are inclusive UTC bounds on each entry's `timeEnd`. A date-only `until`
 includes the whole day. Invalid dates and reversed ranges return an error in either backend.
 
@@ -952,6 +959,7 @@ Notable gateway features:
   its "Settings" area (`/app/settings`: runtime + last-turn token usage, the active persona's
   memory-layer summary, and links to every admin section). Chat is scoped to `webui:*` sessions, so it
   never writes into a live channel conversation. It includes:
+    - Enter confirms an active IME candidate, the next Enter sends, and Shift+Enter adds a newline
     - streaming replies over `/app/ws` and a conversation sidebar. Browser WebSocket connections
       must use the same origin. Admin and chat forms include a session-bound CSRF token
     - process-local temporary chats that never write session JSONL, Dream/history archives,

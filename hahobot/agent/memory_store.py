@@ -644,7 +644,7 @@ class MemoryStore:
         entries: list[dict[str, Any]] = []
         malformed = False
         try:
-            with open(self.history_file, encoding="utf-8") as f:
+            with open(self.history_file, encoding="utf-8-sig") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
@@ -693,7 +693,8 @@ class MemoryStore:
                 # file holds multibyte UTF-8 (Chinese content, ensure_ascii=False).
                 # errors="ignore" drops the leading partial char — harmless because
                 # we only use lines[-1], the last *complete* JSON line.
-                data = f.read().decode("utf-8", errors="ignore")
+                encoding = "utf-8-sig" if read_size == size else "utf-8"
+                data = f.read().decode(encoding, errors="ignore")
                 lines = [line for line in data.split("\n") if line.strip()]
                 if not lines:
                     return None

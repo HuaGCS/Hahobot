@@ -46,6 +46,21 @@ def test_read_last_entry_survives_multibyte_tail_split(tmp_path):
     assert entry["content"] == "末尾"
 
 
+def test_history_ignores_only_an_initial_bom_for_reads_and_cursor_allocation(tmp_path):
+    store = MemoryStore(tmp_path)
+    saved = {"cursor": 12, "timestamp": "t", "content": "first\ufeff记忆"}
+    row = json.dumps(saved, ensure_ascii=False)
+    store.history_file.write_bytes((row + "\r\n").encode("utf-8-sig"))
+
+    assert store._read_last_entry() == saved
+    assert store.read_unprocessed_history(0) == [saved]
+    with store.history_file.open("ab") as handle:
+        handle.write(('\ufeff{"cursor":99,"timestamp":"t","content":"bad"}\n').encode("utf-8"))
+    assert store._read_last_entry() is None
+    assert store.append_history("next") == 13
+    assert [r["cursor"] for r in store.read_unprocessed_history(0)] == [12, 13]
+
+
 def test_next_cursor_survives_multibyte_tail_split(tmp_path):
     store = MemoryStore(tmp_path)
     _write_history_split_mid_char(store)
