@@ -5,9 +5,13 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from typing import Any, TypeVar
 
+from hahobot.session.origin import TurnOrigin
+
 _T = TypeVar("_T")
-# A spawned task inherits its originating chat. Nested direct calls rebind this inside
-# tool_context_scope so a private call cannot change its parent group's permissions.
+turn_origin: ContextVar[TurnOrigin | None] = ContextVar("turn_origin", default=None)
+proactive_execution: ContextVar[TurnOrigin | None] = ContextVar("proactive_execution", default=None)
+
+# A spawned task inherits its originating chat. Nested calls restore their parent scope.
 group_memory_session: ContextVar[str | None] = ContextVar("group_memory_session", default=None)
 _bindings: ContextVar[dict[ContextVar[Any], Token[Any]] | None] = ContextVar(
     "tool_binding_tokens", default=None

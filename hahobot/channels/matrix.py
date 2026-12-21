@@ -45,7 +45,7 @@ except ImportError as e:
 
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
-from hahobot.channels.base import BaseChannel
+from hahobot.channels.base import BaseChannel, NonRetriableSendError
 from hahobot.channels.streaming import StreamBufferMixin, StreamBuffers, stream_buffer_key
 from hahobot.config.paths import get_data_dir
 from hahobot.config.schema import MatrixConfig, MatrixInstanceConfig
@@ -585,6 +585,10 @@ class MatrixChannel(BaseChannel):
 
     async def send(self, msg: OutboundMessage) -> None:
         """Send outbound content; clear typing for non-progress messages."""
+        if "_proactive_private_peer" in msg.metadata and not self.permits_private_proactive(
+            msg.chat_id, msg.metadata["_proactive_private_peer"]
+        ):
+            raise NonRetriableSendError("Private Matrix delivery audience is no longer confirmed")
         if not self.client:
             raise RuntimeError("Matrix client is not initialized")
         text = msg.content or ""
@@ -1075,17 +1079,26 @@ class MatrixChannel(BaseChannel):
         }
         return attachment, _ATTACH_MARKER.format(path)
 
-    def _base_metadata(self, room: MatrixRoom, event: RoomMessage) -> dict[str, Any]:
-        """Build common metadata for text and media handlers."""
-        private = (
+    def _private_room_for_peer(self, room: MatrixRoom, peer: str) -> bool:
+        return (
             (
-                (room.room_id, event.sender) in self._direct_peers
-                or self._direct_invites.get(room.room_id) == event.sender
+                (room.room_id, peer) in self._direct_peers
+                or self._direct_invites.get(room.room_id) == peer
             )
             and getattr(room, "member_count", None) == 2
             and getattr(room, "join_rule", None) == "invite"
             and getattr(room, "history_visibility", None) != "world_readable"
         )
+
+    def permits_private_proactive(self, room_id: str, peer: str | None) -> bool:
+        """Require the same partner in a currently synchronized private room."""
+        room = self.client.rooms.get(room_id) if self.client is not None else None
+        return bool(
+            peer and room and peer in room.users and self._private_room_for_peer(room, peer)
+        )
+
+    def _base_metadata(self, room: MatrixRoom, event: RoomMessage) -> dict[str, Any]:
+        private = self._private_room_for_peer(room, event.sender)
         meta: dict[str, Any] = {
             "room": getattr(room, "display_name", room.room_id),
             "is_group": not private,

@@ -2,7 +2,10 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from hahobot.session.origin import TurnOrigin
 
 
 @dataclass
@@ -17,6 +20,10 @@ class InboundMessage:
     media: list[str] = field(default_factory=list)  # Media URLs
     metadata: dict[str, Any] = field(default_factory=dict)  # Channel-specific data
     session_key_override: str | None = None  # Optional override for thread-scoped sessions
+
+    proactive_origin: "TurnOrigin | None" = (
+        None  # Set only by the host for a bound background turn.
+    )
 
     @property
     def session_key(self) -> str:
@@ -45,3 +52,6 @@ class OutboundMessage:
     media: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
     buttons: list[list[str]] = field(default_factory=list)
+    proactive_origin: "TurnOrigin | None" = (
+        None  # Host-bound destination, independent of user metadata.
+    )

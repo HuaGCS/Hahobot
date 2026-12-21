@@ -11,6 +11,7 @@ import pytest
 
 from hahobot.bus.events import InboundMessage
 from hahobot.providers.base import LLMResponse
+from hahobot.session.manager import Session
 from hahobot.utils.self_update import SelfUpdateCheckResult, SelfUpdateError
 
 
@@ -31,6 +32,10 @@ def _make_loop(*, outbound_enabled=True):
         patch("hahobot.agent.loop.SessionManager") as session_manager,
         patch("hahobot.agent.loop.SubagentManager"),
     ):
+        sessions: dict[str, Session] = {}
+        session_manager.return_value.get_or_create.side_effect = lambda key: sessions.setdefault(
+            key, Session(key)
+        )
         session_manager.return_value.workspace_gate = WorkspaceGate()
         loop = AgentLoop(bus=bus, provider=provider, workspace=workspace)
     return loop, bus
@@ -280,9 +285,9 @@ class TestRestartCommand:
     @pytest.mark.asyncio
     async def test_status_reports_runtime_info(self):
         loop, _bus = _make_loop()
-        session = MagicMock()
-        session.get_history.return_value = [{"role": "user"}] * 3
-        loop.sessions.get_or_create.return_value = session
+        session = loop.sessions.get_or_create("telegram:c1")
+        for _ in range(3):
+            session.add_message("user", "question")
         loop._start_time = time.time() - 125
         loop._last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
         loop.consolidator.estimate_session_prompt_tokens = MagicMock(
@@ -328,9 +333,8 @@ class TestRestartCommand:
     @pytest.mark.asyncio
     async def test_status_falls_back_to_last_usage_when_context_estimate_missing(self):
         loop, _bus = _make_loop()
-        session = MagicMock()
-        session.get_history.return_value = [{"role": "user"}]
-        loop.sessions.get_or_create.return_value = session
+        session = loop.sessions.get_or_create("telegram:c1")
+        session.add_message("user", "question")
         loop._last_usage = {"prompt_tokens": 1200, "completion_tokens": 34}
         loop.consolidator.estimate_session_prompt_tokens = MagicMock(return_value=(0, "none"))
 
@@ -359,10 +363,10 @@ class TestRestartCommand:
             encoding="utf-8",
         )
 
-        session = MagicMock()
-        session.metadata = {"persona": "coder"}
-        session.get_history.return_value = [{"role": "user"}] * 2
-        loop.sessions.get_or_create.return_value = session
+        session = loop.sessions.get_or_create("telegram:c1")
+        session.metadata["persona"] = "coder"
+        for _ in range(2):
+            session.add_message("user", "question")
         loop._get_session_persona = MagicMock(return_value="coder")
         loop._last_usage = {"prompt_tokens": 10, "completion_tokens": 5}
         loop.consolidator.estimate_session_prompt_tokens = MagicMock(
@@ -382,9 +386,6 @@ class TestRestartCommand:
     @pytest.mark.asyncio
     async def test_process_direct_preserves_render_metadata(self):
         loop, _bus = _make_loop()
-        session = MagicMock()
-        session.get_history.return_value = []
-        loop.sessions.get_or_create.return_value = session
         loop.subagents.get_running_count.return_value = 0
 
         response = await loop.process_direct("/status", session_key="cli:test")

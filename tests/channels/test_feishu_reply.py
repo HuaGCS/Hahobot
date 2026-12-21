@@ -642,3 +642,32 @@ async def test_on_message_no_extra_api_call_when_no_parent_id() -> None:
 
     channel._client.im.v1.message.get.assert_not_called()
     assert len(captured) == 1
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+async def test_proactive_thread_reply_uses_saved_parent_without_room_fallback(delivered):
+    from hahobot.session.origin import TurnOrigin
+
+    channel = _make_feishu_channel(reply_to_message=True)
+    api = channel._client.im.v1.message
+    api.reply.return_value.success.return_value = delivered
+    origin = TurnOrigin(
+        "feishu:topic",
+        "feishu",
+        "oc_room",
+        "Aria",
+        "zh",
+        "group",
+        thread="omt_topic",
+        thread_parent="om_saved_root",
+    )
+    msg = TurnOrigin.from_dict(origin.to_dict()).outbound(OutboundMessage("cli", "direct", "hello"))
+    if delivered:
+        await channel.send(msg)
+    else:
+        with pytest.raises(RuntimeError, match="thread reply was not delivered"):
+            await channel.send(msg)
+    request = api.reply.call_args.args[0]
+    assert request.message_id == "om_saved_root"
+    assert request.request_body.reply_in_thread is True
+    api.create.assert_not_called()

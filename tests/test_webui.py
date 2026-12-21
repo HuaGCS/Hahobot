@@ -1647,7 +1647,14 @@ async def test_webui_ws_receives_proactive_push(tmp_path: Path, client_factory) 
     from hahobot.gateway.webui.channel import WebUIChannel
 
     broadcaster = WebUIBroadcaster()
-    app = _make_app(tmp_path, webui_enabled=True, agent=_StreamingAgent(), broadcaster=broadcaster)
+    sm = SessionManager(tmp_path / "workspace")
+    app = _make_app(
+        tmp_path,
+        webui_enabled=True,
+        agent=_StreamingAgent(),
+        broadcaster=broadcaster,
+        session_manager=sm,
+    )
     client = await client_factory(app)
 
     ws = await client.ws_connect(
@@ -1657,11 +1664,24 @@ async def test_webui_ws_receives_proactive_push(tmp_path: Path, client_factory) 
 
     # a proactive delivery routed through the webui pseudo-channel reaches the client
     ch = WebUIChannel(broadcaster, bus=None, workspace=tmp_path / "workspace")
-    await ch.send(OutboundMessage(channel="webui", chat_id="default", content="scheduled ping"))
+    ping = OutboundMessage(
+        channel="webui",
+        chat_id="default",
+        content="scheduled ping",
+        metadata={"proactive_persona": "Aria"},
+    )
+    await ch.send(ping)
 
     frame = await ws.receive_json()
     assert frame["event"] == "push"
     assert frame["text"] == "scheduled ping"
+    assert frame["author"] == "Aria"
+    session = sm.get_or_create("webui:default")
+    session.add_visible_reply(ping, persona="Aria", delivered_event="proactive_message")
+    sm.save(session)
+    sm.invalidate(session.key)
+    page = await (await client.get("/app", cookies=_auth_cookies())).text()
+    assert '<small class="message-author">Aria</small>scheduled ping' in page
 
     # a push to a different session is not delivered to this client
     await ch.send(OutboundMessage(channel="webui", chat_id="other", content="not for you"))
@@ -1825,8 +1845,18 @@ async def test_webui_schedule_form_shown_only_with_cron(tmp_path: Path, client_f
 @pytest.mark.skipif(not HAS_AIOHTTP, reason="aiohttp not installed")
 @pytest.mark.asyncio
 async def test_webui_schedule_creates_bound_reminder(tmp_path: Path, client_factory) -> None:
+    from hahobot.session.origin import TurnOrigin
+
     cron = _FakeCron()
-    app = _make_app(tmp_path, webui_enabled=True, agent=_StreamingAgent(), cron_service=cron)
+    sessions = SessionManager(tmp_path / "workspace")
+    sessions.get_or_create("webui:default").metadata.update(persona="Aria", language="zh")
+    app = _make_app(
+        tmp_path,
+        webui_enabled=True,
+        agent=_StreamingAgent(),
+        cron_service=cron,
+        session_manager=sessions,
+    )
     client = await client_factory(app)
 
     body = await (await client.get("/app", cookies=_auth_cookies())).text()
@@ -1842,6 +1872,7 @@ async def test_webui_schedule_creates_bound_reminder(tmp_path: Path, client_fact
     assert len(cron.jobs) == 1
     job = cron.jobs[0]
     assert job["channel"] == "webui"
+    assert job["origin"] == TurnOrigin("webui:default", "webui", "default", "Aria", "zh", "private")
     assert job["to"] == "default"
     assert job["deliver"] is True
     assert job["message"] == "stand up"

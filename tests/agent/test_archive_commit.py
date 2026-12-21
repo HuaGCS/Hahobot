@@ -263,3 +263,70 @@ async def test_raw_fallback_retains_live_tail_if_archive_is_locked(tmp_path):
     (entry,) = archive._load_index_entries()
     assert entry["rawArchive"]
     assert archive.load_entry(entry["id"])["messages"] == original[:4]
+
+
+@pytest.mark.parametrize("raw_fallback", [False, True])
+async def test_foreign_proactive_replies_remain_visible_without_becoming_persona_memory(
+    tmp_path, raw_fallback
+):
+    from hahobot.bus.events import OutboundMessage
+
+    sessions, cons, _ = _runtime(tmp_path)
+    session = sessions.get_or_create("webui:conversation")
+    session.add_message("user", "facts for the current persona")
+    for author, value, event in [
+        ("Aria", "Aria-only reminder", "proactive_message"),
+        ("default", "own reminder", "proactive_message"),
+        (None, "legacy reminder", "proactive_message"),
+        ("Aria", "existing scene", "scene_generated"),
+    ]:
+        session.add_visible_reply(
+            OutboundMessage("webui", "conversation", value), persona=author, delivered_event=event
+        )
+    sessions.save(session)
+    before = list(session.messages)
+    reloaded = SessionManager(tmp_path).get_or_create(session.key)
+    model_history = [m["content"] for m in reloaded.get_history()]
+    assert model_history == [
+        "facts for the current persona",
+        "own reminder",
+        "legacy reminder",
+        "existing scene",
+    ]
+
+    if raw_fallback:
+        cons.provider.chat_with_retry.return_value = LLMResponse(content="no summary")
+    assert await cons.archive_messages(session, session.messages[:])
+    prompt = cons.provider.chat_with_retry.await_args.kwargs["messages"][-1]["content"]
+    assert "Aria-only reminder" not in prompt
+    assert all(content in prompt for content in model_history)
+    archive = cons._get_archive_store(session)
+    (entry,) = archive._load_index_entries()
+    assert archive.load_entry(entry["id"])["messages"] == before
+    store = cons._get_store(session)
+    (saved,) = store.read_unprocessed_history(0)
+    assert "Aria-only reminder" not in saved["content"]
+    assert await cons.archive_messages(session, session.messages[:])
+    assert len(archive._load_index_entries()) == len(store.read_unprocessed_history(0)) == 1
+
+
+async def test_only_foreign_proactive_replies_keep_sidecar_without_private_projection(tmp_path):
+    from hahobot.bus.events import OutboundMessage
+
+    sessions, cons, _ = _runtime(tmp_path)
+    session = sessions.get_or_create("webui:conversation")
+    session.add_visible_reply(
+        OutboundMessage("webui", "conversation", "Aria-only"),
+        persona="Aria",
+        delivered_event="proactive_message",
+    )
+    sessions.save(session)
+    for _ in range(2):
+        assert await cons.archive_messages(session, session.messages[:])
+    cons.provider.chat_with_retry.assert_not_awaited()
+    archive = cons._get_archive_store(session)
+    (entry,) = archive._load_index_entries()
+    assert archive.load_entry(entry["id"])["messages"] == session.messages
+    store = cons._get_store(session)
+    assert store.read_unprocessed_history(0) == []
+    assert store.read_memory() == ""

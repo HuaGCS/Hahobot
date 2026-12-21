@@ -1,7 +1,12 @@
 """Cron types."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from hahobot.session.origin import TurnOrigin
 
 
 def _get_camel_snake(
@@ -53,7 +58,7 @@ class CronSchedule:
     tz: str | None = None
 
     @classmethod
-    def from_store_dict(cls, data: dict[str, Any]) -> "CronSchedule":
+    def from_store_dict(cls, data: dict[str, Any]) -> CronSchedule:
         return cls(
             kind=data["kind"],
             at_ms=_store_int(_get_camel_snake(data, "atMs", "at_ms"), None),
@@ -74,14 +79,29 @@ class CronPayload:
     channel: str | None = None  # e.g. "whatsapp"
     to: str | None = None  # e.g. phone number
 
+    origin: TurnOrigin | None = None
+
+    def __post_init__(self) -> None:
+        if self.origin is not None and (self.channel, self.to) != (
+            self.origin.channel,
+            self.origin.chat_id,
+        ):
+            raise ValueError("Cron delivery target differs from the originating conversation")
+
     @classmethod
-    def from_store_dict(cls, data: dict[str, Any]) -> "CronPayload":
+    def from_store_dict(cls, data: dict[str, Any]) -> CronPayload:
+        origin = None
+        if data.get("origin") is not None:
+            from hahobot.session.origin import TurnOrigin
+
+            origin = TurnOrigin.from_dict(data["origin"])
         return cls(
             kind=data.get("kind", "agent_turn"),
             message=data.get("message", ""),
             deliver=_store_bool(data.get("deliver", False)),
             channel=data.get("channel"),
             to=data.get("to"),
+            origin=origin,
         )
 
 
@@ -95,7 +115,7 @@ class CronRunRecord:
     error: str | None = None
 
     @classmethod
-    def from_store_dict(cls, data: dict[str, Any]) -> "CronRunRecord":
+    def from_store_dict(cls, data: dict[str, Any]) -> CronRunRecord:
         return cls(
             run_at_ms=_store_int(_get_camel_snake(data, "runAtMs", "run_at_ms", 0)),
             status=data["status"],
@@ -118,7 +138,7 @@ class CronJobState:
     schedule_revision: int = 0
 
     @classmethod
-    def from_store_dict(cls, data: dict[str, Any]) -> "CronJobState":
+    def from_store_dict(cls, data: dict[str, Any]) -> CronJobState:
         history = _get_camel_snake(data, "runHistory", "run_history", []) or []
         run_history: list[CronRunRecord] = []
         if isinstance(history, list):
@@ -171,12 +191,12 @@ class CronJob:
             for record in state_kwargs.get("run_history", [])
         ]
         kwargs["schedule"] = CronSchedule(**kwargs.get("schedule", {"kind": "every"}))
-        kwargs["payload"] = CronPayload(**kwargs.get("payload", {}))
+        kwargs["payload"] = CronPayload.from_store_dict(kwargs.get("payload", {}))
         kwargs["state"] = CronJobState(**state_kwargs)
         return cls(**kwargs)
 
     @classmethod
-    def from_store_dict(cls, data: dict[str, Any]) -> "CronJob":
+    def from_store_dict(cls, data: dict[str, Any]) -> CronJob:
         """Load a job from jobs.json with camelCase and snake_case compatibility."""
         return cls(
             id=data["id"],

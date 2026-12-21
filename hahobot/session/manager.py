@@ -124,14 +124,32 @@ class Session:
             fields["delivered_event"] = delivered_event
         self.add_message("assistant", strip_private_text(response.content), **fields)
 
+    def persona_messages(self, messages: list[dict], *, persona: str | None = None) -> list[dict]:
+        """Select model/memory input while preserving foreign reminders in the visible transcript."""
+        active = str(persona or self.metadata.get("persona") or "default").casefold()
+        return [
+            row
+            for row in messages
+            if not (
+                row.get("role") == "assistant"
+                and row.get("delivered_event") == "proactive_message"
+                and isinstance(author := row.get("persona"), str)
+                and author
+                and author.casefold() != active
+            )
+        ]
+
     def get_history(
         self,
         max_messages: int = 500,
         *,
         include_timestamps: bool = False,
+        persona: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return unconsolidated messages for LLM input, aligned to a legal tool-call boundary."""
-        unconsolidated = self.messages[self.last_consolidated :]
+        unconsolidated = self.persona_messages(
+            self.messages[self.last_consolidated :], persona=persona
+        )
         sliced = unconsolidated[-max_messages:]
 
         # Avoid starting mid-turn when possible.

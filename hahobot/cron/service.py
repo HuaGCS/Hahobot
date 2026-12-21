@@ -1,5 +1,7 @@
 """Cron service for scheduling agent tasks."""
 
+from __future__ import annotations
+
 import asyncio
 import copy
 import errno
@@ -15,7 +17,7 @@ from contextvars import ContextVar, copy_context
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from loguru import logger
 
@@ -28,6 +30,9 @@ from hahobot.cron.types import (
     CronStore,
 )
 from hahobot.utils.helpers import _write_text_atomic
+
+if TYPE_CHECKING:
+    from hahobot.session.origin import TurnOrigin
 
 _T = TypeVar("_T")
 _StoreSignature = tuple[int, int, int]
@@ -384,6 +389,7 @@ class CronService:
                         "deliver": j.payload.deliver,
                         "channel": j.payload.channel,
                         "to": j.payload.to,
+                        **({"origin": j.payload.origin.to_dict()} if j.payload.origin else {}),
                     },
                     "state": {
                         "nextRunAtMs": j.state.next_run_at_ms,
@@ -938,6 +944,8 @@ class CronService:
         channel: str | None = None,
         to: str | None = None,
         delete_after_run: bool = False,
+        *,
+        origin: TurnOrigin | None = None,
     ) -> CronJob:
         """Add a new job."""
         now = _now_ms()
@@ -953,6 +961,7 @@ class CronService:
                 deliver=deliver,
                 channel=channel,
                 to=to,
+                origin=origin,
             ),
             state=CronJobState(next_run_at_ms=_next_run_for_activation(schedule, now)),
             created_at_ms=now,

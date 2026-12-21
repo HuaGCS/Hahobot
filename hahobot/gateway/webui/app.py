@@ -181,6 +181,11 @@ def _conversation_messages(request: web.Request, session_key: str) -> list[dict[
         out.append(
             {
                 "role": role,
+                "author": (
+                    message.get("persona")
+                    if role == "assistant" and message.get("delivered_event") == "proactive_message"
+                    else None
+                ),
                 "content": content,
                 "timestamp": str(message.get("timestamp") or ""),
                 "media": media,
@@ -719,10 +724,15 @@ async def webui_schedule(request: web.Request) -> web.Response:
 
     if cron is not None and message and delay_min > 0:
         from hahobot.cron.types import CronSchedule
+        from hahobot.session.manager import Session
+        from hahobot.session.origin import TurnOrigin
 
         at_ms = int(time.time() * 1000) + int(delay_min * 60_000)
         async with _workspace_operation(request):
             _require_workspace_scope(request, form.get("workspace"))
+            sessions = _session_manager(request)
+            source = sessions.get_or_create(key) if sessions is not None else Session(key=key)
+            origin = TurnOrigin.from_session(source, channel="webui", chat_id=chat_id)
             await cron.run_store_io(
                 cron.add_job,
                 name="webui-reminder",
@@ -732,6 +742,7 @@ async def webui_schedule(request: web.Request) -> web.Response:
                 channel="webui",
                 to=chat_id,
                 delete_after_run=True,
+                origin=origin,
             )
     raise _redirect(request, f"/app?session={quote(key)}")
 

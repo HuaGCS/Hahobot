@@ -350,7 +350,12 @@ class QQChannel(BaseChannel):
 
         try:
             msg_id = msg.metadata.get("message_id")
-            msg_type = self._chat_type_cache.get(msg.chat_id, "c2c")
+            if msg.proactive_origin is not None:
+                # Group openids and user openids use separate APIs. A restored job may
+                # run before this process has received any message to populate the cache.
+                msg_type = "group" if msg.proactive_origin.audience == "group" else "c2c"
+            else:
+                msg_type = self._chat_type_cache.get(msg.chat_id, "c2c")
             content_sent = False
             fallback_lines: list[str] = []
 

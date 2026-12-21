@@ -7,7 +7,7 @@ import dataclasses
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -44,7 +44,6 @@ from hahobot.agent.memory_models import MemoryScope
 from hahobot.agent.memory_router import MemoryRouter
 from hahobot.agent.memory_runtime import MemoryRuntimeManager
 from hahobot.agent.personas import persona_workspace
-from hahobot.agent.privacy import strip_private_text
 from hahobot.agent.response_runtime import ResponseRuntimeManager
 from hahobot.agent.run_runtime import RunRuntimeManager
 from hahobot.agent.runner import AgentRunner
@@ -63,6 +62,7 @@ from hahobot.bus.events import InboundMessage, OutboundMessage
 from hahobot.bus.queue import MessageBus
 from hahobot.providers.base import LLMProvider
 from hahobot.session.manager import Session, SessionManager
+from hahobot.session.origin import TurnOrigin
 from hahobot.utils.helpers import estimate_message_tokens, estimate_prompt_tokens_chain
 
 if TYPE_CHECKING:
@@ -773,23 +773,33 @@ class AgentLoop:
             self.sessions.save(session)
         msg.metadata["_workspace_generation"] = self.workspace_gate.generation
 
-    async def _record_proactive_delivery(self, msg: OutboundMessage) -> None:
-        """Persist delivered proactive output into the target channel session."""
-        if (
-            not msg.channel
-            or not msg.chat_id
-            or not isinstance(msg.content, str)
-            or not msg.content.strip()
-        ):
+    async def _record_proactive_delivery(
+        self, msg: OutboundMessage, *, session_key: str | None = None
+    ) -> None:
+        """Persist a visible result into its logical destination, including a thread or fork."""
+        if not msg.channel or not msg.chat_id or not (msg.content.strip() or msg.media):
             return
-        session = self.sessions.get_or_create(f"{msg.channel}:{msg.chat_id}")
-        session.add_message(
-            "assistant",
-            strip_private_text(msg.content),
-            delivered_event="proactive_message",
-            media=list(msg.media or []),
-        )
-        self.sessions.save(session)
+        from hahobot.agent.tools.context import proactive_execution
+        from hahobot.session.temporary import is_temporary_session_key
+
+        bound = proactive_execution.get()
+        if (
+            session_key is None
+            and bound
+            and (bound.channel, bound.chat_id) == (msg.channel, msg.chat_id)
+        ):
+            session_key = bound.session_key
+        key = session_key or f"{msg.channel}:{msg.chat_id}"
+        if is_temporary_session_key(key):
+            return
+        async with self.sessions.get_turn_lock(key) if session_key else nullcontext():
+            session = self.sessions.get_or_create(key)
+            session.add_visible_reply(
+                msg,
+                persona=msg.metadata.get("proactive_persona"),
+                delivered_event="proactive_message",
+            )
+            self.sessions.save(session)
 
     def _register_default_tools(self) -> None:
         """Register the default set of tools."""
@@ -1305,11 +1315,14 @@ class AgentLoop:
         on_progress: Callable[[str], Awaitable[None]] | None = None,
         on_stream: Callable[[str], Awaitable[None]] | None = None,
         on_stream_end: Callable[..., Awaitable[None]] | None = None,
+        *,
+        origin: TurnOrigin | None = None,
     ) -> OutboundMessage | None:
         """Process a message directly and return the outbound payload."""
         return await self._run_runtime_manager().process_direct(
             content,
             session_key=session_key,
+            origin=origin,
             channel=channel,
             chat_id=chat_id,
             on_progress=on_progress,

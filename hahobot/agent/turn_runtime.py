@@ -12,9 +12,15 @@ from loguru import logger
 
 from hahobot.agent.privacy import strip_private_text
 from hahobot.agent.skills import SkillsLoader
-from hahobot.agent.tools.context import tool_context_scope
+from hahobot.agent.tools.context import (
+    bind_tool_context,
+    proactive_execution,
+    tool_context_scope,
+    turn_origin,
+)
 from hahobot.agent.tools.message import MessageTool
 from hahobot.bus.events import OutboundMessage
+from hahobot.session.origin import TurnOrigin
 from hahobot.session.temporary import is_temporary_session_key
 from hahobot.utils.runtime import EMPTY_FINAL_RESPONSE_MESSAGE
 
@@ -166,13 +172,33 @@ class TurnRuntimeManager:
             message_metadata=msg.metadata,
         )
 
+        origin = msg.proactive_origin
+        bind_tool_context(proactive_execution, origin)
+        if (
+            origin is None
+            and not is_temporary_session_key(turn_state.key)
+            and not turn_state.key.startswith(("cron:", "heartbeat:"))
+            and turn_state.key != "heartbeat"
+        ):
+            origin = TurnOrigin.from_session(
+                turn_state.session,
+                channel=msg.channel,
+                chat_id=msg.chat_id,
+                sender_id=msg.sender_id,
+                metadata=msg.metadata,
+            )
+            turn_state.session.metadata["proactive_origin"] = origin.to_dict()
+        bind_tool_context(turn_origin, origin)
+
         slash_response = await self.loop._command_router.dispatch(
             self.loop._command_context(msg, session=turn_state.session, key=turn_state.key)
         )
         if slash_response is not None:
             return slash_response
 
-        history = turn_state.session.get_history(max_messages=0, include_timestamps=True)
+        history = turn_state.session.get_history(
+            max_messages=0, include_timestamps=True, persona=turn_state.persona
+        )
         user_persisted_early = self._persist_user_message_early(turn_state.session, msg)
         turn = await self.loop._prepare_turn_context(msg, turn_state, history=history)
         try:

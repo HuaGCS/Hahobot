@@ -8,7 +8,7 @@ from typing import Any
 from loguru import logger
 
 from hahobot.agent.tools.base import Tool, tool_parameters
-from hahobot.agent.tools.context import bind_tool_context
+from hahobot.agent.tools.context import bind_tool_context, proactive_execution
 from hahobot.agent.tools.schema import ArraySchema, StringSchema, tool_parameters_schema
 from hahobot.bus.events import OutboundMessage
 
@@ -174,6 +174,11 @@ class MessageTool(Tool):
             if message_id
             else {},
         )
+
+        if origin := proactive_execution.get():
+            if (channel, chat_id) != (origin.channel, origin.chat_id):
+                return "Error: a proactive turn can deliver only to its bound conversation"
+            msg = origin.outbound(msg)
 
         receipt = self._delivery.get() or self.start_turn()
         try:

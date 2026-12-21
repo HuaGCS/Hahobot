@@ -212,6 +212,9 @@ class Consolidator:
         store = self._get_store(session)
         archive = self._get_archive_store(session)
         batch = self._batch(session, messages, source)
+        # Keep the complete sidecar and original batch ID/cursor. Only the current
+        # persona's projection may feed its summary, private facts or Dream history.
+        projection = session.persona_messages(messages, persona=self._get_persona(session))
         apply_memory = None if self._is_group_session(session) else store.apply_archive
 
         def report(payload: dict[str, Any]) -> None:
@@ -230,13 +233,16 @@ class Consolidator:
         group_token = self._group_archive.set(apply_memory is None)
         cb_token = self._archive_callbacks.set(commit)
         try:
+            if not projection:
+                archive.commit_batch(batch)
+                return True
             # Recover an interrupted post-summary write or reuse a completed batch.
             if archive.has_batch(batch):
                 saved = archive.commit_batch(batch, apply_memory=apply_memory)
                 if saved is not None:
                     report(saved)
                     return True
-            return await self.archive(messages)
+            return await self.archive(projection)
         except (OSError, ValueError, TypeError, KeyError):
             logger.exception("Archive commit failed for {}; retaining transcript", session.key)
             return False

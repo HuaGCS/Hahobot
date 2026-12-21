@@ -62,7 +62,9 @@ class TurnDataRuntimeManager:
         turn_history = (
             history
             if history is not None
-            else state.session.get_history(max_messages=0, include_timestamps=True)
+            else state.session.get_history(
+                max_messages=0, include_timestamps=True, persona=state.persona
+            )
         )
         memorix_context = (
             ""

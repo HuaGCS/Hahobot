@@ -10,10 +10,8 @@ from typing import Any
 
 from hahobot.agent.working_checkpoint import normalize_working_checkpoint
 from hahobot.session.manager import SessionManager
+from hahobot.session.origin import is_internal_session_key
 from hahobot.utils.helpers import ensure_dir, safe_filename
-
-_INTERNAL_SESSION_PREFIXES = ("cron:", "api:", "system:")
-_INTERNAL_SESSION_KEYS = {"heartbeat", "dream"}
 
 
 @dataclass(frozen=True)
@@ -120,11 +118,6 @@ class SessionExport:
             "internal": self.internal,
             "messages": [dict(message) for message in self.messages],
         }
-
-
-def is_internal_session_key(key: str) -> bool:
-    """Return True for scheduler/system sessions that should stay hidden by default."""
-    return key in _INTERNAL_SESSION_KEYS or key.startswith(_INTERNAL_SESSION_PREFIXES)
 
 
 def is_cli_session_key(key: str) -> bool:

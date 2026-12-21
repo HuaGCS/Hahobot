@@ -209,51 +209,11 @@ def gateway(
             logger.info("Dream cron job completed")
             return None
 
-        from hahobot.agent.tools.cron import CronTool
-        from hahobot.utils.evaluator import evaluate_response
+        from hahobot.cron.reminder import run_reminder
 
-        reminder_note = (
-            "[Scheduled Task] Timer finished.\n\n"
-            f"Task '{job.name}' has been triggered.\n"
-            f"Scheduled instruction: {job.payload.message}"
+        return await run_reminder(
+            job, agent, bus, provider, lambda origin: channels.validate_proactive_origin(origin)
         )
-
-        # Prevent the agent from scheduling new cron jobs during execution
-        cron_tool = agent.tools.get("cron")
-        cron_token = None
-        if isinstance(cron_tool, CronTool):
-            cron_token = cron_tool.set_cron_context(True)
-        try:
-            resp = await agent.process_direct(
-                reminder_note,
-                session_key=f"cron:{job.id}",
-                channel=job.payload.channel or "cli",
-                chat_id=job.payload.to or "direct",
-            )
-        finally:
-            if isinstance(cron_tool, CronTool) and cron_token is not None:
-                cron_tool.reset_cron_context(cron_token)
-
-        response = resp.content if resp else ""
-
-        if job.payload.deliver and job.payload.to and response:
-            should_notify = await evaluate_response(
-                response,
-                reminder_note,
-                provider,
-                agent.model,
-            )
-            if should_notify:
-                from hahobot.bus.events import OutboundMessage
-
-                outbound = OutboundMessage(
-                    channel=job.payload.channel or "cli",
-                    chat_id=job.payload.to,
-                    content=response,
-                )
-                await bus.publish_outbound(outbound)
-                await agent._record_proactive_delivery(outbound)
-        return response
 
     cron.on_job = on_cron_job
 
@@ -333,64 +293,21 @@ def gateway(
 
     agent.restart_handler = _restart_runtime_process
 
-    def _pick_heartbeat_target() -> tuple[str, str]:
-        """Pick a routable channel/chat target for heartbeat-triggered messages."""
-        enabled = set(channels.enabled_channels)
-        # Prefer the most recently updated non-internal session on an enabled channel.
-        for item in session_manager.list_sessions():
-            key = item.get("key") or ""
-            if ":" not in key:
-                continue
-            channel, chat_id = key.split(":", 1)
-            if channel in {"cli", "system"}:
-                continue
-            if channel in enabled and chat_id:
-                return channel, chat_id
-        # Fallback keeps prior behavior but remains explicit.
-        return "cli", "direct"
-
-    # Create heartbeat service
-    async def on_heartbeat_execute(tasks: str) -> str:
-        """Phase 2: execute heartbeat tasks through the full agent loop."""
-        channel, chat_id = _pick_heartbeat_target()
-
-        async def _silent(*_args, **_kwargs):
-            pass
-
-        resp = await agent.process_direct(
-            tasks,
-            session_key="heartbeat",
-            channel=channel,
-            chat_id=chat_id,
-            on_progress=_silent,
-        )
-
-        # Keep a small tail of heartbeat history so the loop stays bounded
-        # without losing all short-term context between runs.
-        session = agent.sessions.get_or_create("heartbeat")
-        session.retain_recent_legal_suffix(hb_cfg.keep_recent_messages)
-        agent.sessions.save(session)
-
-        return resp.content if resp else ""
-
-    async def on_heartbeat_notify(response: str) -> None:
-        """Deliver a heartbeat response to the user's channel."""
-        from hahobot.bus.events import OutboundMessage
-
-        channel, chat_id = _pick_heartbeat_target()
-        if channel == "cli":
-            return  # No external channel available to deliver to
-        outbound = OutboundMessage(channel=channel, chat_id=chat_id, content=response)
-        await bus.publish_outbound(outbound)
-        await agent._record_proactive_delivery(outbound)
+    from hahobot.gateway.heartbeat import prepare_heartbeat_cycle
 
     hb_cfg = config.gateway.heartbeat
     heartbeat = HeartbeatService(
         workspace=config.workspace_path,
         provider=provider,
         model=agent.model,
-        on_execute=on_heartbeat_execute,
-        on_notify=on_heartbeat_notify,
+        prepare_cycle=lambda workspace: prepare_heartbeat_cycle(
+            workspace,
+            agent=agent,
+            sessions=session_manager,
+            channels=channels,
+            bus=bus,
+            keep_recent_messages=active_config.gateway.heartbeat.keep_recent_messages,
+        ),
         interval_s=hb_cfg.interval_s,
         enabled=hb_cfg.enabled,
         timezone=config.agents.defaults.timezone,

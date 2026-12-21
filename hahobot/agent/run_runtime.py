@@ -14,6 +14,7 @@ from hahobot.agent.loop_hooks import LoopHookChain, LoopRunHook
 from hahobot.agent.runner import AgentRunSpec
 from hahobot.agent.tools.context import group_memory_session
 from hahobot.bus.events import InboundMessage, OutboundMessage
+from hahobot.session.origin import TurnOrigin
 
 if TYPE_CHECKING:
     from hahobot.agent.loop import AgentLoop
@@ -101,6 +102,7 @@ class RunRuntimeManager:
         session_key: str = "cli:direct",
         channel: str = "cli",
         chat_id: str = "direct",
+        origin: TurnOrigin | None = None,
         on_progress: Callable[[str], Awaitable[None]] | None = None,
         on_stream: Callable[[str], Awaitable[None]] | None = None,
         on_stream_end: Callable[..., Awaitable[None]] | None = None,
@@ -108,8 +110,21 @@ class RunRuntimeManager:
         """Process a message directly and return the outbound payload."""
         async with self.loop.workspace_operation(interrupt=content.strip().lower() == "/stop"):
             await self.loop._connect_mcp()
+            if origin is not None:
+                if session_key == origin.session_key or not (
+                    session_key.startswith(("cron:", "heartbeat:")) or session_key == "heartbeat"
+                ):
+                    raise ValueError("Proactive execution requires an isolated session key")
+                if self.loop.context.find_persona(origin.persona) != origin.persona:
+                    raise ValueError(f"Scheduled persona unavailable: {origin.persona}")
+                channel, chat_id = origin.channel, origin.chat_id
             msg = InboundMessage(
-                channel=channel, sender_id="user", chat_id=chat_id, content=content
+                channel=channel,
+                sender_id="user",
+                chat_id=chat_id,
+                content=content,
+                metadata=origin.route_metadata() if origin else {},
+                proactive_origin=origin,
             )
             # A call addressed to a physical chat participates in the same routing as
             # channel admission, including audience-separated and named sessions.
@@ -128,6 +143,17 @@ class RunRuntimeManager:
                 )
                 return await self.loop._command_router.dispatch_priority(ctx)
             async with dispatch.turn_guard(msg, key):
+                if origin is not None:
+                    session = self.loop.sessions.get_or_create(key)
+                    previous = session.metadata.get("execution_origin")
+                    if session.messages and previous != origin.to_dict():
+                        session.clear()
+                        session.metadata.clear()
+                    self.loop._set_session_persona(session, origin.persona)
+                    self.loop._set_session_language(session, origin.language)
+                    session.metadata.update(
+                        audience=origin.audience, execution_origin=origin.to_dict()
+                    )
                 return await self.loop._process_message(
                     msg,
                     session_key=key,

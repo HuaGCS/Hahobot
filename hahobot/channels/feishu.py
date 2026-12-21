@@ -1089,17 +1089,20 @@ class FeishuChannel(BaseChannel):
             logger.debug("Feishu: error fetching parent message {}: {}", message_id, e)
             return None
 
-    def _reply_message_sync(self, parent_message_id: str, msg_type: str, content: str) -> bool:
+    def _reply_message_sync(
+        self, parent_message_id: str, msg_type: str, content: str, *, in_thread: bool = False
+    ) -> bool:
         """Reply to an existing Feishu message using the Reply API."""
         from lark_oapi.api.im.v1 import ReplyMessageRequest, ReplyMessageRequestBody
 
         try:
+            body = ReplyMessageRequestBody.builder().msg_type(msg_type).content(content)
+            if in_thread:
+                body.reply_in_thread(True)
             request = (
                 ReplyMessageRequest.builder()
                 .message_id(parent_message_id)
-                .request_body(
-                    ReplyMessageRequestBody.builder().msg_type(msg_type).content(content).build()
-                )
+                .request_body(body.build())
                 .build()
             )
             response = self._client.im.v1.message.reply(request)
@@ -1388,14 +1391,21 @@ class FeishuChannel(BaseChannel):
             if self.config.reply_to_message and not msg.metadata.get("_progress", False):
                 reply_message_id = msg.metadata.get("message_id") or None
             # For topic group messages, always reply to keep context in thread
-            elif msg.metadata.get("thread_id"):
+            if not reply_message_id and msg.metadata.get("thread_id"):
                 reply_message_id = (
                     msg.metadata.get("root_id") or msg.metadata.get("message_id") or None
                 )
 
             reply_every_part = bool(msg.metadata.get("thread_id"))
+            bound_thread = msg.proactive_origin is not None and reply_every_part
 
             def _do_send(m_type: str, content: str) -> str:
+                if bound_thread:
+                    if not reply_message_id or not self._reply_message_sync(
+                        reply_message_id, m_type, content, in_thread=True
+                    ):
+                        raise RuntimeError("Feishu proactive thread reply was not delivered")
+                    return reply_message_id
                 if reply_message_id and (not progress.sent or reply_every_part):
                     if self._reply_message_sync(reply_message_id, m_type, content):
                         return reply_message_id

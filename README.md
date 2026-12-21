@@ -825,6 +825,23 @@ memory-layer summary using the same terminology: `PROFILE.md` for stable user fa
 `INSIGHTS.md` for proven collaboration guidance, and structured `hahobot-meta` comments for
 confidence / verification tracking.
 
+### Reminders and heartbeat across sessions
+
+A reminder created in chat with the cron tool or in the WebUI reminder form captures the
+source session, active persona, language and audience. Its delivery route includes the channel
+instance, recipient and supported thread information. After a restart or a persona switch, it
+runs in its own `cron:<id>` history with the original persona. Text and media go back to the
+bound conversation. If the bound persona has been removed, execution reports a failure.
+Existing jobs without a binding retain their previous routing and execution behavior.
+WebUI labels proactive messages with their originating persona, live and after refresh. If the session switches persona, the original reply stays visible in the transcript and archive. Its text is excluded from the other persona’s model history and private memory consolidation.
+
+Each gateway heartbeat selects one eligible private conversation before reading its plan.
+The decision, execution and delivery use that snapshot even if a different chat becomes active.
+A named persona may provide `personas/<name>/HEARTBEAT.md`. A missing plan inherits the root
+file; an empty persona plan skips the check. With no eligible external target, the gateway
+uses the local CLI context without an outbound notification. Use an explicitly scheduled
+group reminder when the intended audience is a group.
+
 ## Channels, Gateway, and API
 
 ### Built-in channel surfaces

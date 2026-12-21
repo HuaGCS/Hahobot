@@ -797,3 +797,29 @@ async def test_send_local_silk_voice_uses_file_type_three_direct_upload(tmp_path
             "msg_seq": 2,
         }
     ]
+
+
+@pytest.mark.parametrize("audience", ["group", "private"])
+async def test_restored_reminder_uses_bound_qq_api_with_cold_cache(monkeypatch, audience):
+    from hahobot.session.origin import TurnOrigin
+
+    route = "qq/work"
+    chat_id = "opaque-openid"
+    origin = TurnOrigin(f"{route}:{chat_id}", route, chat_id, "Aria", "zh", audience)
+    restored_origin = TurnOrigin.from_dict(origin.to_dict())
+    channel = QQChannel(QQConfig(app_id="app", secret="secret", allow_from=["*"]), MessageBus())
+    channel._client = _FakeClient()
+    assert channel._chat_type_cache == {}
+    monkeypatch.setattr(
+        "hahobot.channels.qq.validate_url_target", AsyncMock(return_value=(True, ""))
+    )
+
+    response = OutboundMessage("cli", "direct", "reminder", media=["https://example.com/cat.jpg"])
+    await channel.send(restored_origin.outbound(response))
+    api = channel._client.api
+    calls = api.group_calls if audience == "group" else api.c2c_calls
+    uploads = api.group_file_calls if audience == "group" else api.c2c_file_calls
+    identity_field = "group_openid" if audience == "group" else "openid"
+    assert [call[identity_field] for call in uploads] == [chat_id]
+    assert [call[identity_field] for call in calls] == [chat_id]
+    assert len(api.group_calls) + len(api.c2c_calls) == 1

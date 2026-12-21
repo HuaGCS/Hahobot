@@ -96,6 +96,8 @@ class WebUIChannel(BaseChannel):
             "media": media,
             "checkpoint": self._checkpoint_for(session_key),
         }
+        if author := msg.metadata.get("proactive_persona"):
+            frame["author"] = author
         await self._broadcaster.broadcast(session_key, frame)
 
     def _checkpoint_for(self, session_key: str) -> dict | None:

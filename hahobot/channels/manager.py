@@ -21,6 +21,7 @@ from hahobot.channels.base import (
     channel_allow_from,
 )
 from hahobot.config.schema import Config
+from hahobot.session.origin import TurnOrigin
 from hahobot.utils.restart import (
     RestartNotice,
     consume_restart_notice_from_env,
@@ -386,6 +387,14 @@ class ChannelManager:
         if msg.metadata.get("_tool_hint"):
             return self.config.channels.send_tool_hints
         return self.config.channels.send_progress
+
+    def validate_proactive_origin(self, origin: TurnOrigin) -> None:
+        """Revalidate private destinations whose audience can change without a new chat ID."""
+        if origin.audience == "private" and origin.channel.partition("/")[0] == "matrix":
+            channel = self.channels.get(origin.channel)
+            permits = getattr(channel, "permits_private_proactive", None)
+            if permits is None or not permits(origin.chat_id, origin.peer):
+                raise ValueError("Private Matrix delivery audience is no longer confirmed")
 
     @staticmethod
     async def _send_once(channel: BaseChannel, msg: OutboundMessage) -> None:

@@ -194,6 +194,7 @@ body {
 }
 .msg.user .bubble { background: var(--user-bubble); color: #fff; border-color: transparent; border-bottom-right-radius: 6px; }
 .msg.assistant .bubble { background: var(--assistant-bubble); border-bottom-left-radius: 6px; }
+.message-author { display: block; color: var(--muted); }
 .bubble.thinking { padding: 14px 16px; }
 .typing { display: inline-flex; gap: 5px; align-items: center; }
 .typing i {

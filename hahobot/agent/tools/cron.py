@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from hahobot.agent.tools.base import Tool, tool_parameters
-from hahobot.agent.tools.context import bind_tool_context
+from hahobot.agent.tools.context import bind_tool_context, turn_origin
 from hahobot.agent.tools.schema import (
     BooleanSchema,
     IntegerSchema,
@@ -225,6 +225,7 @@ class CronTool(Tool):
             channel=channel,
             to=chat_id,
             delete_after_run=delete_after,
+            origin=turn_origin.get(),
         )
         return f"Created job '{job.name}' (id: {job.id})"
 

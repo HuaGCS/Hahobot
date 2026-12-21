@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -89,6 +89,34 @@ class HeartbeatStatusSnapshot:
         }
 
 
+def heartbeat_file_for_persona(workspace: Path, persona: str) -> Path:
+    """Select this persona's plan. Only an absent plan falls back to the workspace plan."""
+    from hahobot.agent.personas import DEFAULT_PERSONA, persona_workspace, resolve_persona_name
+
+    root = workspace.resolve()
+    resolved = resolve_persona_name(root, persona)
+    if resolved is None:
+        raise ValueError(f"Unknown heartbeat persona: {persona}")
+    path = persona_workspace(root, resolved) / "HEARTBEAT.md"
+    if path.resolve() != path:
+        raise ValueError("Heartbeat plan is redirected")
+    if resolved != DEFAULT_PERSONA and not path.exists():
+        path = root / "HEARTBEAT.md"
+        if path.resolve() != path:
+            raise ValueError("Heartbeat plan is redirected")
+    if path.exists() and not path.is_file():
+        raise ValueError("Heartbeat plan must be a regular file")
+    return path
+
+
+@dataclass(frozen=True, slots=True)
+class HeartbeatCycle:
+    """The plan and its execution callback share one destination snapshot."""
+
+    plan: Path
+    execute: Callable[[str, bool], Awaitable[str]] | None
+
+
 class HeartbeatService:
     """
     Periodic heartbeat service that wakes the agent to check for tasks.
@@ -112,6 +140,8 @@ class HeartbeatService:
         interval_s: int = 30 * 60,
         enabled: bool = True,
         timezone: str | None = None,
+        *,
+        prepare_cycle: Callable[[Path], HeartbeatCycle] | None = None,
     ):
         self.workspace = workspace
         self.workspace_gate = None
@@ -119,6 +149,7 @@ class HeartbeatService:
         self.model = model
         self.on_execute = on_execute
         self.on_notify = on_notify
+        self.prepare_cycle = prepare_cycle
         self.interval_s = interval_s
         self.enabled = enabled
         self.timezone = timezone
@@ -132,13 +163,20 @@ class HeartbeatService:
     def heartbeat_file(self) -> Path:
         return self.workspace / "HEARTBEAT.md"
 
-    def _read_heartbeat_file(self) -> str | None:
-        if self.heartbeat_file.exists():
-            try:
-                return self.heartbeat_file.read_text(encoding="utf-8")
-            except Exception:
-                return None
-        return None
+    def _prepare_cycle(self) -> HeartbeatCycle:
+        if self.prepare_cycle is not None:
+            return self.prepare_cycle(self.workspace)
+        execute, notify = self.on_execute, self.on_notify
+        if execute is None:
+            return HeartbeatCycle(self.heartbeat_file, None)
+
+        async def run(tasks: str, deliver: bool) -> str:
+            result = await execute(tasks)
+            if result and deliver and notify:
+                await notify(result)
+            return result
+
+        return HeartbeatCycle(self.heartbeat_file, run)
 
     def _set_status(self, status: str, detail: str, *, checked: bool = False) -> None:
         self._last_status = status
@@ -267,57 +305,33 @@ class HeartbeatService:
             await self._run_tick()
 
     async def _run_tick(self) -> None:
-        content = self._read_heartbeat_file()
-        if not content:
-            self._set_status("missing", "HEARTBEAT.md missing or empty", checked=True)
-            logger.debug("Heartbeat: HEARTBEAT.md missing or empty")
-            return
-
-        self._set_status("checking", "Checking HEARTBEAT.md", checked=True)
-        logger.info("Heartbeat: checking for tasks...")
-
         try:
-            action, tasks = await self._decide(content)
-
-            if action != "run":
-                self._set_status("skipped", "No active heartbeat tasks detected", checked=True)
-                logger.info("Heartbeat: OK (nothing to report)")
-                return
-
-            self._set_status(
-                "running",
-                tasks or "Heartbeat tasks found, executing",
-                checked=True,
-            )
-            logger.info("Heartbeat: tasks found, executing...")
-            if self.on_execute:
-                response = await self.on_execute(tasks)
-                if response and self.on_notify:
-                    logger.info("Heartbeat: completed, delivering response")
-                    await self.on_notify(response)
-                self._set_status(
-                    "ok",
-                    response or tasks or "Heartbeat tasks completed",
-                    checked=True,
-                )
-                return
-            self._set_status("ok", tasks or "Heartbeat tasks completed", checked=True)
+            await self._run_cycle(deliver=True)
         except Exception:
             self._set_status("error", "Heartbeat execution failed", checked=True)
             logger.exception("Heartbeat execution failed")
 
+    async def _run_cycle(self, *, deliver: bool) -> str | None:
+        cycle = self._prepare_cycle()
+        try:
+            content = cycle.plan.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            content = ""
+        if not content.strip():
+            self._set_status("missing", "HEARTBEAT.md missing or empty", checked=True)
+            return None
+
+        self._set_status("checking", "Checking HEARTBEAT.md", checked=True)
+        action, tasks = await self._decide(content)
+        if action != "run" or cycle.execute is None:
+            self._set_status("skipped", "No active heartbeat tasks to execute", checked=True)
+            return None
+        self._set_status("running", tasks or "Heartbeat tasks found, executing", checked=True)
+        result = await cycle.execute(tasks, deliver)
+        self._set_status("ok", result or tasks or "Heartbeat tasks completed", checked=True)
+        return result
+
     async def trigger_now(self) -> str | None:
-        """Manually trigger a heartbeat."""
+        """Run a manual check and return the response directly to the caller."""
         async with self.workspace_gate.use() if self.workspace_gate else nullcontext():
-            content = self._read_heartbeat_file()
-            if not content:
-                self._set_status("missing", "HEARTBEAT.md missing or empty", checked=True)
-                return None
-            action, tasks = await self._decide(content)
-            if action != "run" or not self.on_execute:
-                self._set_status("skipped", "No active heartbeat tasks detected", checked=True)
-                return None
-            self._set_status("running", tasks or "Heartbeat tasks found, executing", checked=True)
-            result = await self.on_execute(tasks)
-            self._set_status("ok", result or tasks or "Heartbeat tasks completed", checked=True)
-            return result
+            return await self._run_cycle(deliver=False)
