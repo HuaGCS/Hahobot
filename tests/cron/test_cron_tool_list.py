@@ -217,7 +217,8 @@ def test_list_every_job_milliseconds(tmp_path) -> None:
     assert "every 200ms" in result
 
 
-def test_list_at_job_shows_iso_timestamp(tmp_path) -> None:
+def test_list_at_job_shows_iso_timestamp(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("hahobot.cron.service._now_ms", lambda: 1773684000000 - 60_000)
     tool = _make_tool_with_tz(tmp_path, "Asia/Shanghai")
     tool._cron.add_job(
         name="One-shot",

@@ -231,7 +231,9 @@ def _compute_next_run(schedule: CronSchedule, now_ms: int) -> int | None:
             base_time = now_ms / 1000
             tz = ZoneInfo(schedule.tz) if schedule.tz else datetime.now().astimezone().tzinfo
             base_dt = datetime.fromtimestamp(base_time, tz=tz)
-            cron = croniter(schedule.expr, base_dt)
+            # The optional year field spans 1970–2099; the default 50-year search
+            # horizon would reject valid distant one-offs.
+            cron = croniter(schedule.expr, base_dt, max_years_between_matches=130)
             next_dt = cron.get_next(datetime)
             return int(next_dt.timestamp() * 1000)
         except Exception:
@@ -248,20 +250,14 @@ def _resume_next_run(schedule: CronSchedule, persisted: int | None, now: int) ->
     return _compute_next_run(schedule, now)
 
 
-def _validate_schedule_for_add(schedule: CronSchedule) -> None:
-    """Validate schedule fields that would otherwise create non-runnable jobs."""
+def _next_run_for_activation(schedule: CronSchedule, now: int, persisted: int | None = None) -> int:
+    """Require a reachable next occurrence when adding or enabling a schedule."""
     if schedule.tz and schedule.kind != "cron":
         raise ValueError("tz can only be used with cron schedules")
 
     if schedule.kind == "cron":
-        if not schedule.expr or not schedule.expr.strip():
+        if not isinstance(schedule.expr, str) or not schedule.expr.strip():
             raise ValueError("cron schedule requires a non-empty 'expr'")
-        try:
-            from croniter import croniter
-
-            croniter(schedule.expr)
-        except Exception as exc:
-            raise ValueError(f"invalid cron expression '{schedule.expr}': {exc}") from None
         if schedule.tz:
             try:
                 from zoneinfo import ZoneInfo
@@ -269,6 +265,13 @@ def _validate_schedule_for_add(schedule: CronSchedule) -> None:
                 ZoneInfo(schedule.tz)
             except Exception:
                 raise ValueError(f"unknown timezone '{schedule.tz}'") from None
+
+    next_run = _resume_next_run(schedule, persisted, now)
+    if next_run is None:
+        if schedule.kind == "cron":
+            raise ValueError(f"invalid cron expression '{schedule.expr}': no reachable next run")
+        raise ValueError(f"invalid {schedule.kind} schedule: no future occurrence")
+    return next_run
 
 
 class CronService:
@@ -937,7 +940,6 @@ class CronService:
         delete_after_run: bool = False,
     ) -> CronJob:
         """Add a new job."""
-        _validate_schedule_for_add(schedule)
         now = _now_ms()
 
         job = CronJob(
@@ -952,7 +954,7 @@ class CronService:
                 channel=channel,
                 to=to,
             ),
-            state=CronJobState(next_run_at_ms=_compute_next_run(schedule, now)),
+            state=CronJobState(next_run_at_ms=_next_run_for_activation(schedule, now)),
             created_at_ms=now,
             updated_at_ms=now,
             delete_after_run=delete_after_run,
@@ -984,7 +986,7 @@ class CronService:
                 job.state.next_run_at_ms = None
             elif not (same_schedule and job.state.running_token):
                 persisted = job.state.next_run_at_ms if same_schedule else None
-                job.state.next_run_at_ms = _resume_next_run(job.schedule, persisted, now)
+                job.state.next_run_at_ms = _next_run_for_activation(job.schedule, now, persisted)
             job.created_at_ms = existing.created_at_ms if existing else now
             job.updated_at_ms = now
             if existing:
@@ -1027,7 +1029,9 @@ class CronService:
                     job.enabled = enabled
                     job.updated_at_ms = _now_ms()
                     if enabled:
-                        job.state.next_run_at_ms = _compute_next_run(job.schedule, _now_ms())
+                        job.state.next_run_at_ms = _next_run_for_activation(
+                            job.schedule, job.updated_at_ms
+                        )
                     else:
                         job.state.next_run_at_ms = None
                     return job

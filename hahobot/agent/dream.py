@@ -21,6 +21,14 @@ if TYPE_CHECKING:
     from hahobot.providers.base import LLMProvider
 
 
+class DreamBatchError(RuntimeError):
+    """A stage failed. Keep its summary safe for cron history and chat."""
+
+    def __init__(self, stage: str, reason: str):
+        super().__init__(f"{stage}: {reason}")
+        self.stage = stage
+
+
 class Dream:
     """Two-phase memory processor: analyze history.jsonl, then update files via AgentRunner.
 
@@ -59,7 +67,14 @@ class Dream:
         )
 
     async def run(self) -> bool:
-        """Process unprocessed history entries. Returns True if a batch was attempted."""
+        """Legacy boolean result: False for no input or failed analysis, True after analysis."""
+        try:
+            return await self.run_batch()
+        except DreamBatchError as exc:
+            return exc.stage != "analysis"
+
+    async def run_batch(self) -> bool:
+        """Return False for no input, True for success, and raise on failure."""
         with ExitStack() as cleanup:
             with persona_write_lock(self.store.workspace):
                 last_cursor = self.store.get_last_dream_cursor()
@@ -127,9 +142,13 @@ class Dream:
             )
             analysis = phase1_response.content or ""
             logger.debug("Dream Phase 1 analysis ({} chars): {}", len(analysis), analysis[:500])
-        except Exception:
+        except Exception as exc:
             logger.exception("Dream Phase 1 failed")
-            return False
+            raise DreamBatchError("analysis", type(exc).__name__) from exc
+        finish = getattr(phase1_response, "finish_reason", None)
+        if finish in ("error", "length", "content_filter"):
+            logger.warning("Dream analysis incomplete ({})", finish)
+            raise DreamBatchError("analysis", finish)
 
         # Phase 2: Delegate to AgentRunner with read_file / edit_file / write_file
         phase2_prompt = f"## Analysis Result\n{analysis}\n\n{file_context}"
@@ -165,22 +184,24 @@ class Dream:
                     ev.get("status"),
                     ev.get("detail", "")[:200],
                 )
-        except Exception:
+        except Exception as exc:
             logger.exception("Dream Phase 2 failed")
-            result = None
+            raise DreamBatchError("editing", type(exc).__name__) from exc
 
-        if result and result.stop_reason == "completed":
-            try:
-                draft.publish(last_cursor, batch)
-            except (OSError, ValueError, RuntimeError) as exc:
-                logger.warning("Dream could not publish batch: {}", exc)
-            else:
-                logger.info("Dream batch complete through cursor {}", batch[-1]["cursor"])
-                try:
-                    self.store.compact_history()
-                except OSError as exc:
-                    logger.warning("Dream batch saved; history compaction failed: {}", exc)
-        else:
-            reason = result.stop_reason if result else "exception"
-            logger.warning("Dream incomplete ({}): discarded draft for retry", reason)
+        if result.stop_reason != "completed":
+            logger.warning("Dream incomplete ({}): discarded draft for retry", result.stop_reason)
+            raise DreamBatchError("editing", result.stop_reason)
+
+        try:
+            draft.publish(last_cursor, batch)
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("Dream could not publish batch: {}", exc)
+            raise DreamBatchError("publication", type(exc).__name__) from exc
+
+        logger.info("Dream batch complete through cursor {}", batch[-1]["cursor"])
+        try:
+            self.store.compact_history()
+        except OSError as exc:
+            logger.warning("Dream batch saved; history compaction failed: {}", exc)
+            raise DreamBatchError("post-publication compaction", type(exc).__name__) from exc
         return True

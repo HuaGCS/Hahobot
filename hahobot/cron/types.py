@@ -23,6 +23,21 @@ def _store_int(value: Any, default: int | None = 0) -> int | None:
     return int(value)
 
 
+def _store_bool(value: Any) -> bool:
+    """Read booleans from JSON and older stores with string or integer flags."""
+    if value is None or value == "":
+        return False
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value in ("true", "1"):
+            return True
+        if value in ("false", "0"):
+            return False
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ValueError(f"invalid cron boolean: {value!r}")
+
+
 @dataclass
 class CronSchedule:
     """Schedule definition for a cron job."""
@@ -64,7 +79,7 @@ class CronPayload:
         return cls(
             kind=data.get("kind", "agent_turn"),
             message=data.get("message", ""),
-            deliver=data.get("deliver", False),
+            deliver=_store_bool(data.get("deliver", False)),
             channel=data.get("channel"),
             to=data.get("to"),
         )
@@ -166,13 +181,13 @@ class CronJob:
         return cls(
             id=data["id"],
             name=data["name"],
-            enabled=data.get("enabled", True),
+            enabled=_store_bool(data.get("enabled", True)),
             schedule=CronSchedule.from_store_dict(data["schedule"]),
             payload=CronPayload.from_store_dict(data.get("payload") or {}),
             state=CronJobState.from_store_dict(data.get("state") or {}),
             created_at_ms=_store_int(_get_camel_snake(data, "createdAtMs", "created_at_ms", 0)),
             updated_at_ms=_store_int(_get_camel_snake(data, "updatedAtMs", "updated_at_ms", 0)),
-            delete_after_run=bool(
+            delete_after_run=_store_bool(
                 _get_camel_snake(data, "deleteAfterRun", "delete_after_run", False)
             ),
         )

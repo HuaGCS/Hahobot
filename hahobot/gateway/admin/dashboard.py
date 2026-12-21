@@ -208,35 +208,18 @@ def _load_cron_jobs(workspace: Path) -> tuple[list[CronJob], str | None, Path]:
         if not isinstance(item, dict):
             continue
         try:
-            normalized = {
-                "id": str(item["id"]),
-                "name": str(item.get("name", "")),
-                "enabled": bool(item.get("enabled", True)),
-                "schedule": {
-                    "kind": item.get("schedule", {}).get("kind", "every"),
-                    "at_ms": item.get("schedule", {}).get("atMs"),
-                    "every_ms": item.get("schedule", {}).get("everyMs"),
-                    "expr": item.get("schedule", {}).get("expr"),
-                    "tz": item.get("schedule", {}).get("tz"),
-                },
-                "payload": {
-                    "kind": item.get("payload", {}).get("kind", "agent_turn"),
-                    "message": item.get("payload", {}).get("message", ""),
-                    "deliver": item.get("payload", {}).get("deliver", False),
-                    "channel": item.get("payload", {}).get("channel"),
-                    "to": item.get("payload", {}).get("to"),
-                },
-                "state": {
-                    "next_run_at_ms": item.get("state", {}).get("nextRunAtMs"),
-                    "last_run_at_ms": item.get("state", {}).get("lastRunAtMs"),
-                    "last_status": item.get("state", {}).get("lastStatus"),
-                    "last_error": item.get("state", {}).get("lastError"),
-                },
-                "created_at_ms": int(item.get("createdAtMs", 0) or 0),
-                "updated_at_ms": int(item.get("updatedAtMs", 0) or 0),
-                "delete_after_run": bool(item.get("deleteAfterRun", False)),
-            }
-            jobs.append(CronJob.from_dict(normalized))
+            # Preserve the dashboard's defaults for incomplete historical entries while
+            # interpreting the stored fields exactly as the scheduler does.
+            jobs.append(
+                CronJob.from_store_dict(
+                    {
+                        **item,
+                        "id": str(item["id"]),
+                        "name": str(item.get("name", "")),
+                        "schedule": {"kind": "every", **item.get("schedule", {})},
+                    }
+                )
+            )
         except Exception:
             continue
     return jobs, None, jobs_path

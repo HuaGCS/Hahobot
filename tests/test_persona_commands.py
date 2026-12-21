@@ -613,3 +613,55 @@ async def test_archive_retry_and_sidecar_keep_original_persona(tmp_path, monkeyp
     archive = tmp_path / "personas/coder/memory/archive"
     assert any("coder-only summary" in item.read_text() for item in archive.glob("*.jsonl"))
     assert not (tmp_path / "personas/writer/memory/archive").exists()
+
+
+async def test_scheduled_dream_persists_partial_failure_then_retries_only_pending_persona(
+    tmp_path, monkeypatch
+):
+    from hahobot.cron.service import CronService
+    from hahobot.cron.types import CronJob, CronPayload, CronSchedule
+
+    _make_persona(tmp_path, "coder", "coder")
+    loop, provider = _make_loop(tmp_path)
+    first = loop.context.memory_store("default")
+    second = loop.context.memory_store("coder")
+    first.append_history("first pending")
+    second.append_history("second pending")
+    provider.chat_with_retry = AsyncMock(return_value=SimpleNamespace(content="analysis"))
+    phase_two = AsyncMock(return_value=SimpleNamespace(stop_reason="completed", tool_events=[]))
+    monkeypatch.setattr("hahobot.agent.runner.AgentRunner.run", phase_two)
+
+    async def scheduled(_job):
+        await loop.run_scheduled_dreams()
+
+    jobs = tmp_path / "cron/jobs.json"
+    cron = CronService(jobs, on_job=scheduled)
+    cron.register_system_job(
+        CronJob(
+            id="dream",
+            name="dream",
+            schedule=CronSchedule(kind="every", every_ms=3600000),
+            payload=CronPayload(kind="system_event"),
+        )
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            first, "set_last_dream_cursor", MagicMock(side_effect=OSError("private payload"))
+        )
+        assert await cron.run_job("dream")
+    (job,) = CronService(jobs).list_jobs()
+    assert job.state.last_status == job.state.run_history[-1].status == "error"
+    assert job.state.last_error == job.state.run_history[-1].error
+    assert "1 failed, 1 completed" in job.state.last_error
+    assert "default (publication: OSError)" in job.state.last_error
+    assert "private payload" not in job.state.last_error
+    assert first.get_last_dream_cursor() == 0
+    assert second.get_last_dream_cursor() == 1
+
+    assert await cron.run_job("dream")
+    assert first.get_last_dream_cursor() == 1
+    assert await cron.run_job("dream")  # All acknowledged now.
+    assert phase_two.await_count == 3
+    (job,) = CronService(jobs).list_jobs()
+    assert [r.status for r in job.state.run_history] == ["error", "ok", "ok"]
+    assert job.state.last_error is None

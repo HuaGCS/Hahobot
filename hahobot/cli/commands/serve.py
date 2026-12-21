@@ -205,11 +205,8 @@ def gateway(
         """Execute a cron job through the agent."""
         # Dream is an internal job — run directly, not through the agent loop.
         if job.id == "dream" and job.payload.kind == "system_event":
-            try:
-                await agent.run_scheduled_dreams()
-                logger.info("Dream cron job completed")
-            except Exception:
-                logger.exception("Dream cron job failed")
+            await agent.run_scheduled_dreams()
+            logger.info("Dream cron job completed")
             return None
 
         from hahobot.agent.tools.cron import CronTool

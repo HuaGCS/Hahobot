@@ -3,6 +3,7 @@ import json
 import threading
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from datetime import UTC, datetime
 from multiprocessing import get_context
 from pathlib import Path
 
@@ -61,6 +62,110 @@ def test_add_job_rejects_invalid_cron_expression(tmp_path, expr) -> None:
         )
 
     assert service.list_jobs(include_disabled=True) == []
+
+
+def test_new_or_enabled_cron_requires_reachable_occurrence(tmp_path, monkeypatch):
+    now = int(datetime(2026, 1, 1, tzinfo=UTC).timestamp() * 1000)
+    monkeypatch.setattr(cron_service_module, "_now_ms", lambda: now)
+    path = tmp_path / "jobs.json"
+    service = CronService(path)
+    invalid = CronSchedule("cron", expr="0 9 31 2 *", tz="UTC")
+    with pytest.raises(ValueError, match="no reachable next run"):
+        service.add_job("impossible", invalid, "hello")
+    assert not path.exists()
+
+    leap = service.add_job("leap", CronSchedule("cron", expr="0 9 29 2 *", tz="UTC"), "hello")
+    deadline = int(datetime(2028, 2, 29, 9, tzinfo=UTC).timestamp() * 1000)
+    assert leap.state.next_run_at_ms == deadline
+
+    data = json.loads(path.read_text())
+    data["jobs"][0]["schedule"]["expr"] = invalid.expr
+    path.write_text(json.dumps(data))
+    restored = CronService(path)
+    assert restored.list_jobs()[0].schedule == invalid
+    restored.enable_job(leap.id, False)
+    disabled = path.read_bytes()
+    with pytest.raises(ValueError, match="no reachable next run"):
+        restored.enable_job(leap.id)
+    assert path.read_bytes() == disabled
+    assert restored.list_jobs(include_disabled=True)[0].state.next_run_at_ms is None
+
+    data = json.loads(disabled)
+    data["jobs"][0]["schedule"]["expr"] = leap.schedule.expr
+    path.write_text(json.dumps(data))
+    assert restored.enable_job(leap.id).state.next_run_at_ms == deadline
+
+
+@pytest.mark.parametrize("flag", ["false", "FALSE", 0, "0", False])
+async def test_store_false_flags_do_not_run_deliver_or_delete(tmp_path, flag):
+    path = tmp_path / "cron" / "jobs.json"
+    job = CronService(path).add_job("legacy", CronSchedule("every", every_ms=1000), "task")
+    row = json.loads(path.read_text())["jobs"][0]
+    row["enabled"] = row["deleteAfterRun"] = row["payload"]["deliver"] = flag
+    path.write_text(json.dumps({"jobs": [row]}))
+
+    from hahobot.gateway.admin.dashboard import _load_cron_jobs
+
+    deliveries = []
+
+    async def run(saved):
+        deliveries.append(saved.payload.deliver)
+
+    visible, error, _ = _load_cron_jobs(tmp_path)
+    assert error is None
+    assert visible[0].enabled is visible[0].payload.deliver is visible[0].delete_after_run is False
+    service = CronService(path, on_job=run)
+    assert service.get_job(job.id).enabled is False
+    assert not await service.run_job(job.id)
+    assert not deliveries
+    assert await service.run_job(job.id, force=True)
+    assert deliveries == [False]
+    assert service.get_job(job.id).delete_after_run is False
+
+
+@pytest.mark.parametrize("flag", ["true", " TRUE ", 1, "1", True])
+def test_store_accepts_explicit_true_flags(flag):
+    row = {
+        "id": "job",
+        "name": "legacy",
+        "schedule": {"kind": "every", "everyMs": 1000},
+        "enabled": flag,
+        "payload": {"deliver": flag},
+        "delete_after_run": flag,
+    }
+    job = CronJob.from_store_dict(row)
+    assert job.enabled is job.payload.deliver is job.delete_after_run is True
+
+
+def test_distant_explicit_cron_year_is_reachable(tmp_path, monkeypatch):
+    now = int(datetime(2026, 1, 1, tzinfo=UTC).timestamp() * 1000)
+    monkeypatch.setattr(cron_service_module, "_now_ms", lambda: now)
+    job = CronService(tmp_path / "jobs.json").add_job(
+        "distant", CronSchedule("cron", expr="0 9 1 1 * 0 2099", tz="UTC"), "hello"
+    )
+    assert job.state.next_run_at_ms == int(datetime(2099, 1, 1, 9, tzinfo=UTC).timestamp() * 1000)
+
+
+@pytest.mark.parametrize(
+    "schedule", [CronSchedule("at", at_ms=1), CronSchedule("every", every_ms=0)]
+)
+def test_service_refuses_other_schedules_without_a_future_occurrence(tmp_path, schedule):
+    with pytest.raises(ValueError, match="no future occurrence"):
+        CronService(tmp_path / "jobs.json").add_job("invalid", schedule, "hello")
+
+
+def test_unknown_store_boolean_refuses_mutation_without_overwriting(tmp_path):
+    path = tmp_path / "jobs.json"
+    job = CronService(path).add_job("test", CronSchedule("every", every_ms=1000), "task")
+    data = json.loads(path.read_text())
+    data["jobs"][0]["enabled"] = "maybe"
+    path.write_text(json.dumps(data))
+    before = path.read_bytes()
+
+    with pytest.raises(ValueError, match="invalid cron boolean"):
+        CronService(path).enable_job(job.id)
+
+    assert path.read_bytes() == before
 
 
 @pytest.mark.asyncio

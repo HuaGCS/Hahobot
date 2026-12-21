@@ -31,6 +31,7 @@ from hahobot.agent.commands import (
 )
 from hahobot.agent.context import ContextBuilder
 from hahobot.agent.dispatch_runtime import DispatchRuntimeManager
+from hahobot.agent.dream import DreamBatchError
 from hahobot.agent.hook import AgentHook
 from hahobot.agent.mcp_facade_runtime import MCPFacadeRuntimeManager
 from hahobot.agent.mcp_runtime import MCPRuntime
@@ -469,7 +470,7 @@ class AgentLoop:
         if self.dream_running(store):
             return None
         root = store.workspace.resolve()
-        task = self._schedule_background(self.dream.for_store(store).run())
+        task = self._schedule_background(self.dream.for_store(store).run_batch())
         self._dream_tasks[root] = task
 
         def release(done: asyncio.Task) -> None:
@@ -484,17 +485,27 @@ class AgentLoop:
         from loguru import logger
 
         workspace = self.workspace
+        failures: list[str] = []
+        completed = 0
         for persona in self.context.list_personas():
             if self.workspace != workspace:
                 break
-            history = persona_workspace(workspace, persona) / "memory" / "history.jsonl"
-            if history.is_file():
-                try:
-                    task = self.start_dream(self.context.memory_store(persona))
-                    if task is not None:
-                        await task
-                except Exception:
-                    logger.exception("Dream cron job failed for persona {}", persona)
+            try:
+                history = persona_workspace(workspace, persona) / "memory" / "history.jsonl"
+                if not history.is_file():
+                    continue
+                task = self.start_dream(self.context.memory_store(persona))
+                if task is not None and await task:
+                    completed += 1
+            except Exception as exc:
+                logger.exception("Dream cron job failed for persona {}", persona)
+                reason = str(exc) if isinstance(exc, DreamBatchError) else type(exc).__name__
+                failures.append(f"{persona} ({reason})")
+
+        if failures:
+            raise RuntimeError(
+                f"Dream: {len(failures)} failed, {completed} completed: " + ", ".join(failures)
+            )
 
     def _get_session_persona(self, session: Session) -> str:
         """Return the active persona name for a session."""

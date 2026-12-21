@@ -385,3 +385,27 @@ async def test_history_compaction_failure_keeps_completed_batch_acknowledged(
     assert store.get_last_dream_cursor() == 1
     assert not await dream.run()
     dream._runner.run.assert_awaited_once()
+
+
+@pytest.mark.parametrize("failure", ["provider", "exception", "max_iterations"])
+async def test_dream_batch_reports_failed_stage_without_acknowledging(dream, store, failure):
+    from hahobot.agent.dream import DreamBatchError
+
+    store.append_history("pending")
+    if failure == "provider":
+        dream.provider.chat_with_retry.return_value = MagicMock(
+            content="provider text", finish_reason="error"
+        )
+    elif failure == "exception":
+        dream._runner.run = AsyncMock(side_effect=OSError("private detail"))
+    else:
+        dream._runner.run = AsyncMock(return_value=_make_run_result(stop_reason=failure))
+    with pytest.raises(DreamBatchError) as error:
+        await dream.run_batch()
+    expected = {
+        "provider": "analysis: error",
+        "exception": "editing: OSError",
+        "max_iterations": "editing: max_iterations",
+    }
+    assert str(error.value) == expected[failure]
+    assert store.get_last_dream_cursor() == 0

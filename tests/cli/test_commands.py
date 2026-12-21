@@ -1916,6 +1916,9 @@ def test_gateway_registers_dream_job_from_config(monkeypatch, tmp_path: Path) ->
     run_async(on_job(job))
     run_async(on_job(CronJob(id="user-task", name="dream", payload=CronPayload(message="hello"))))
     agent.run_scheduled_dreams.assert_awaited_once()
+    agent.run_scheduled_dreams.side_effect = RuntimeError("one persona failed")
+    with pytest.raises(RuntimeError, match="one persona failed"):
+        run_async(on_job(job))
     agent.process_direct.assert_awaited_once()
     assert agent.process_direct.await_args.kwargs["session_key"] == "cron:user-task"
 
