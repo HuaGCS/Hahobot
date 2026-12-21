@@ -272,3 +272,97 @@ async def test_scene_reports_disabled_image_generation(tmp_path: Path) -> None:
     assert (
         response.content == "Image generation is not enabled. Turn on tools.imageGen.enabled first."
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["sdk", "channel"])
+async def test_generated_scene_is_one_durable_persona_exchange(tmp_path, surface):
+    from hahobot.hahobot import Hahobot
+    from hahobot.session.manager import SessionManager
+
+    loop = _make_loop(tmp_path)
+    metadata = tmp_path / "personas" / "Aria" / ".hahobot"
+    metadata.mkdir(parents=True)
+    (metadata / "st_manifest.json").write_text(
+        json.dumps(
+            {"scene_captions": {"generate": "{persona} in the park <private>quiet note</private>"}}
+        )
+    )
+    artifact = tmp_path / "out" / "image_gen" / "park.png"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_bytes(b"png")
+    loop.tools.register(_RecordingImageTool(f"File path: {artifact}"))
+    key = "sdk:chat" if surface == "sdk" else "telegram:42"
+    session = loop.sessions.get_or_create(key)
+    session.metadata["persona"] = "Aria"
+    loop.sessions.save(session)
+    command = "/scene generate park <private>exact meeting address</private>"
+    if surface == "sdk":
+        async with Hahobot(loop) as agent:
+            result = await agent.run(command, session_key=key)
+    else:
+        await loop._dispatch(InboundMessage("telegram", "owner", "42", command))
+        result = await loop.bus.consume_outbound()
+        await loop.close_mcp()
+    assert result.content.startswith("Aria in the park")
+
+    saved = SessionManager(tmp_path).get_or_create(key)
+    user, assistant = saved.messages
+    assert user["role"] == "user"
+    assert user["content"] == "/scene generate park [private redacted]"
+    assert assistant["role"] == "assistant"
+    assert assistant["content"] == "Aria in the park [private redacted]"
+    assert assistant["media"] == [str(artifact)]
+    assert assistant["persona"] == "Aria"
+    assert assistant["delivered_event"] == "scene_generated"
+    assert saved.get_history()[-1]["content"] == assistant["content"] + f"\n[file: {artifact}]"
+
+
+async def test_failed_and_temporary_scenes_leave_no_experience(tmp_path):
+    loop = _make_loop(tmp_path)
+    outside = tmp_path / "not-a-delivery-artifact.png"
+    outside.write_bytes(b"unrelated")
+    loop.tools.register(_RecordingImageTool(f"File path: {outside}"))
+    response = await loop.process_direct("/scene daily")
+    assert not response.media
+    regular = loop.sessions.get_or_create("cli:direct")
+    assert regular.messages == []
+
+    valid = tmp_path / "out" / "image_gen" / "daily.png"
+    valid.parent.mkdir(parents=True)
+    valid.write_bytes(b"png")
+    tool = _RecordingImageTool(f"Error generating scene.\nFile path: {valid}")
+    loop.tools.register(tool)
+    failed = await loop.process_direct("/scene daily")
+    assert not failed.media and regular.messages == []
+    assert not loop.sessions._get_session_path(regular.key).exists()
+    tool._result = f"File path: {valid}"
+    key = "webui:__temporary__-scene"
+    transient = await loop.process_direct("/scene daily", session_key=key)
+    assert transient.media == [str(valid)]
+    assert loop.sessions.get_or_create(key).messages == []
+    assert not loop.sessions._get_session_path(key).exists()
+    await loop.close_mcp()
+
+
+async def test_scene_history_write_failure_preserves_original_transcript(tmp_path, monkeypatch):
+    from hahobot.session.manager import SessionManager
+
+    loop = _make_loop(tmp_path)
+    artifact = tmp_path / "out" / "image_gen" / "a.png"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_bytes(b"png")
+    loop.tools.register(_RecordingImageTool(f"File path: {artifact}"))
+    session = loop.sessions.get_or_create("cli:direct")
+    session.add_message("user", "existing history")
+    loop.sessions.save(session)
+
+    def disk_error(*args):
+        raise OSError("no space")
+
+    monkeypatch.setattr(loop.sessions, "_rewrite_session_file", disk_error)
+    with pytest.raises(OSError, match="no space"):
+        await loop.process_direct("/scene daily")
+    assert [message["content"] for message in session.messages] == ["existing history"]
+    assert SessionManager(tmp_path).get_or_create("cli:direct").messages == session.messages
+    await loop.close_mcp()

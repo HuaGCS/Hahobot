@@ -15,6 +15,7 @@ from hahobot.agent.personas import (
 )
 from hahobot.agent.tools.context import tool_context_scope
 from hahobot.bus.events import InboundMessage, OutboundMessage
+from hahobot.utils.delivery import delivery_artifacts_root
 
 if TYPE_CHECKING:
     from hahobot.agent.loop import AgentLoop
@@ -88,7 +89,7 @@ def extract_generated_path(result: str) -> str | None:
     marker = "File path: "
     if marker not in result:
         return None
-    raw_path = result.split(marker, 1)[1].splitlines()[0].strip()
+    raw_path = result.partition(marker)[2].partition("\n")[0].strip()
     if not raw_path:
         return None
     return str(Path(raw_path))
@@ -290,18 +291,33 @@ class SceneCommandHandler:
             except Exception as exc:
                 result = f"Error generating scene: {exc}"
 
-        output_path = extract_generated_path(result) if isinstance(result, str) else None
-        if output_path is None or not Path(output_path).exists():
+        output_path = (
+            extract_generated_path(result)
+            if isinstance(result, str) and not result.startswith("Error")
+            else None
+        )
+        if output_path is None or not Path(output_path).is_file():
             error_message = result if isinstance(result, str) else text(language, "generic_error")
             return self._response(
                 msg,
                 text(language, "scene_generation_failed", error=error_message),
             )
 
+        artifact = Path(output_path).resolve()
+        if not artifact.is_relative_to(delivery_artifacts_root(self.loop.workspace)):
+            return self._response(
+                msg,
+                text(language, "scene_generation_failed", error=text(language, "generic_error")),
+            )
+
         persona_label = self._persona_label(language, persona)
-        return OutboundMessage(
+        response = OutboundMessage(
             channel=msg.channel,
             chat_id=msg.chat_id,
             content=render_scene_caption(language, persona_label=persona_label, spec=spec),
-            media=[output_path],
+            media=[str(artifact)],
         )
+        self.loop.sessions.save_visible_exchange(
+            session, msg.content, response, persona=persona, delivered_event="scene_generated"
+        )
+        return response

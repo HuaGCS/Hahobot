@@ -403,6 +403,10 @@ image when `tools.imageGen.enabled` is configured, and it automatically prefers 
 persona's reference images when available. If `.hahobot/st_manifest.json` defines custom
 `scene_prompts`, `scene_captions`, or scene-specific `reference_images`, those scene names also
 become valid `/scene <name>` shortcuts.
+A successful `/scene` in a persistent chat records the request, persona, caption and local
+output file in that conversation. Refreshing the WebUI restores the same picture; the next
+turn receives the caption and file reference. Temporary chats display the generated result
+without adding this exchange to persistent history.
 For Gemini image models, hahobot sends aspect ratio and image-size hints only where that exact model
 family supports them through `generationConfig.imageConfig`, avoiding legacy or unsupported shapes.
 Images returned by URL are downloaded with redirect-by-redirect SSRF validation, direct-connect DNS

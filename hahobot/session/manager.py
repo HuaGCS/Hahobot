@@ -1,5 +1,7 @@
 """Session management for conversation history."""
 
+from __future__ import annotations
+
 import asyncio
 import base64
 import copy
@@ -12,15 +14,19 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
 from loguru import logger
 
+from hahobot.agent.privacy import strip_private_text
 from hahobot.config.paths import get_legacy_sessions_dir
 from hahobot.session.temporary import is_temporary_session_key
 from hahobot.session.workspace import WorkspaceGate
 from hahobot.utils.helpers import ensure_dir, find_legal_message_start, safe_filename
+
+if TYPE_CHECKING:
+    from hahobot.bus.events import OutboundMessage
 
 SESSION_CACHE_MAX_SIZE = 128
 TEMPORARY_SESSION_CACHE_MAX_SIZE = 32
@@ -103,6 +109,21 @@ class Session:
         self.messages.append(msg)
         self.updated_at = datetime.now()
 
+    def add_visible_reply(
+        self,
+        response: OutboundMessage,
+        *,
+        persona: str | None = None,
+        delivered_event: str | None = None,
+    ) -> None:
+        """Record the visible caption and media independently of wire/request metadata."""
+        fields: dict[str, Any] = {"media": list(response.media or [])}
+        if persona:
+            fields["persona"] = persona
+        if delivered_event:
+            fields["delivered_event"] = delivered_event
+        self.add_message("assistant", strip_private_text(response.content), **fields)
+
     def get_history(
         self,
         max_messages: int = 500,
@@ -127,6 +148,16 @@ class Session:
         out: list[dict[str, Any]] = []
         for message in sliced:
             content = message.get("content", "")
+            if (
+                message.get("delivered_event") == "scene_generated"
+                and isinstance(content, str)
+                and isinstance(media := message.get("media"), list)
+            ):
+                # The browser renders the attachment separately; later model turns
+                # need its artifact reference alongside the caption.
+                content = "\n".join(
+                    [content, *(f"[file: {path}]" for path in media if isinstance(path, str))]
+                )
             if include_timestamps:
                 content = self._annotate_message_time(message, content)
             entry: dict[str, Any] = {"role": message["role"], "content": content}
@@ -630,6 +661,34 @@ class SessionManager:
         except Exception as e:
             logger.warning("Repair failed for session {}: {}", key, e)
             return None
+
+    def save_visible_exchange(
+        self,
+        session: Session,
+        request_text: str,
+        response: OutboundMessage,
+        *,
+        persona: str,
+        delivered_event: str,
+    ) -> None:
+        """Publish a completed command and its reply together under the caller's turn lock."""
+        if is_temporary_session_key(session.key):
+            return
+        start = len(session.messages)
+        previous_update = session.updated_at
+        previously_dirty = session._requires_full_save
+        try:
+            session.add_message("user", strip_private_text(request_text))
+            session.add_visible_reply(response, persona=persona, delivered_event=delivered_event)
+            # A short-circuited command has no early-persisted user turn to recover.
+            # Its two records must also appear together after a disk/replace failure.
+            session._requires_full_save = True
+            self.save(session)
+        except BaseException:
+            del session.messages[start:]
+            session.updated_at = previous_update
+            session._requires_full_save = previously_dirty
+            raise
 
     def save(self, session: Session) -> None:
         """Save a session to the workspace that admitted it."""

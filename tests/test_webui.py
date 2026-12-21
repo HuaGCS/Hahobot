@@ -2013,3 +2013,60 @@ async def test_webui_private_memory_commands_retain_last_turn_receipt(tmp_path, 
         assert fragment_id in await send("/memory inspect")
         assert fragment_id not in await send("/memory list")
     assert provider.chat_with_retry.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_webui_scene_request_persists_one_picture_and_caption_on_refresh(
+    tmp_path, client_factory
+):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from hahobot.agent.loop import AgentLoop
+    from hahobot.agent.tools.image_gen import ImageGenTool
+    from hahobot.bus.queue import MessageBus
+
+    workspace = tmp_path / "workspace"
+    (workspace / "personas/Aria").mkdir(parents=True)
+    image = workspace / "out/image_gen/daily.png"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"fixture-image")
+    provider = MagicMock()
+    provider.get_default_model.return_value = "test-model"
+    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=workspace)
+    tool = ImageGenTool(workspace=workspace)
+    tool.execute = AsyncMock(return_value=f"File path: {image}")
+    loop.tools.register(tool)
+    session = loop.sessions.get_or_create("webui:default")
+    session.metadata["persona"] = "Aria"
+    loop.sessions.save(session)
+    client = await client_factory(
+        _make_app(tmp_path, webui_enabled=True, agent=loop, session_manager=loop.sessions)
+    )
+
+    payload = {
+        "event": "message",
+        "text": "/scene daily",
+        "session": session.key,
+        "request_id": "scene-one",
+    }
+    async with client.ws_connect("/app/ws", headers={"Cookie": _cookie_header()}) as ws:
+        assert (await ws.receive_json())["event"] == "ready"
+        await ws.send_json(payload)
+        assert (await ws.receive_json())["event"] == "accepted"
+        terminal = await ws.receive_json()
+        assert terminal["event"] == "stream_end" and terminal["request_id"] == "scene-one"
+        url = f"/app/media/image_gen/daily.png?workspace={_workspace_scope(workspace)}"
+        assert terminal["media"] == [url]
+        await ws.send_json(payload)
+        assert (await ws.receive_json())["event"] == "completed"
+    tool.execute.assert_awaited_once()
+
+    refreshed = await client_factory(
+        _make_app(tmp_path, webui_enabled=True, session_manager=SessionManager(workspace))
+    )
+    html = await (await refreshed.get("/app", cookies=_auth_cookies())).text()
+    assert html.count(f'src="{url}"') == 1
+    assert html.count(terminal["text"]) == 1
+    assert html.count("/scene daily") == 1
+    assert await (await refreshed.get(url, cookies=_auth_cookies())).read() == b"fixture-image"
+    await loop.close_mcp()
