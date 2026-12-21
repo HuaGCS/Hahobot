@@ -4,6 +4,7 @@ import asyncio
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -289,6 +290,48 @@ async def test_execute_returns_text_blocks() -> None:
     result = await wrapper.execute(value=1)
 
     assert result == "hello\n42"
+
+
+@pytest.mark.parametrize(
+    ("blocks", "structured", "expected"),
+    [
+        ([], {"城市": "北京"}, '{"城市": "北京"}'),
+        ([], {}, "{}"),
+        ([_FakeTextContent("primary")], {"value": 1}, "primary"),
+        ([], None, "(no output)"),
+    ],
+)
+async def test_mcp_structured_output_fallback(blocks, structured, expected):
+    call = AsyncMock(return_value=SimpleNamespace(content=blocks, structuredContent=structured))
+    wrapper = _make_wrapper(SimpleNamespace(call_tool=call))
+    assert await wrapper.execute() == expected
+    call.assert_awaited_once()
+
+
+@pytest.mark.parametrize("failure", ["format", "sdk_validation", "wire_validation"])
+async def test_mcp_result_failure_does_not_repeat_completed_tool(failure):
+    from jsonschema.exceptions import ValidationError
+    from pydantic import TypeAdapter
+    from pydantic import ValidationError as ModelValidationError
+
+    invalid = SimpleNamespace(content=[], structuredContent={"value": object()})
+    call = AsyncMock(return_value=invalid)
+    if failure == "sdk_validation":
+        exc = RuntimeError("Invalid structured content returned by tool: connection closed")
+        exc.__cause__ = ValidationError("connection closed")
+        call.side_effect = exc
+    elif failure == "wire_validation":
+        with pytest.raises(ModelValidationError) as invalid_wire:
+            TypeAdapter(dict).validate_python("connection closed")
+        call.side_effect = invalid_wire.value
+    wrapper = _make_wrapper(SimpleNamespace(call_tool=call))
+    coordinator = SimpleNamespace(reconnect=AsyncMock())
+    wrapper._coordinator = coordinator
+
+    result = await wrapper.execute()
+    assert "could not be rendered" in result or "failed output validation" in result
+    call.assert_awaited_once()
+    coordinator.reconnect.assert_not_awaited()
 
 
 @pytest.mark.asyncio

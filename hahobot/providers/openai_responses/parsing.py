@@ -47,7 +47,8 @@ async def iter_sse(response: httpx.Response) -> AsyncGenerator[dict[str, Any], N
         if not data or data == "[DONE]":
             return None
         try:
-            return json.loads(data)
+            event = json.loads(data)
+            return event if isinstance(event, dict) else None
         except Exception:
             logger.warning("Failed to parse SSE event JSON: {}", data[:200])
             return None

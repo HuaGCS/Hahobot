@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import urllib.parse
 from contextlib import AsyncExitStack
 from typing import Any, TextIO
@@ -214,6 +215,23 @@ def _normalize_schema_for_openai(schema: Any) -> dict[str, Any]:
 
 
 # ── Session-termination detection ──────────────────────────────────────────────
+
+
+def _is_tool_output_error(exc: Exception) -> bool:
+    """The MCP SDK validates the result after the server has executed the tool."""
+    from jsonschema.exceptions import SchemaError, ValidationError
+    from pydantic import ValidationError as ModelValidationError
+    from referencing.exceptions import Unresolvable
+
+    if isinstance(exc, RuntimeError):
+        cause = exc.__cause__ or exc.__context__
+        if cause is None:
+            return str(exc).startswith("Tool ") and str(exc).endswith(
+                " has an output schema but did not return structured content"
+            )
+    else:
+        cause = exc
+    return isinstance(cause, (SchemaError, ValidationError, ModelValidationError, Unresolvable))
 
 
 def _is_session_terminated(exc: BaseException) -> bool:
@@ -679,6 +697,8 @@ class MCPToolWrapper(_MCPWrapperBase):
                 logger.warning("MCP tool '{}' was cancelled by server/SDK", self._name)
                 return "(MCP tool call was cancelled)"
             except Exception as exc:
+                if _is_tool_output_error(exc):
+                    return "(MCP tool ran, but its response failed output validation; do not repeat the call)"
                 if await self._refresh_session_after_termination(exc, refreshed_session, "tool"):
                     refreshed_session = True
                     continue
@@ -690,13 +710,28 @@ class MCPToolWrapper(_MCPWrapperBase):
                 )
                 return f"(MCP tool call failed: {type(exc).__name__})"
 
-            parts = []
-            for block in result.content:
-                if isinstance(block, types.TextContent):
-                    parts.append(block.text)
-                else:
-                    parts.append(str(block))
-            return "\n".join(parts) or "(no output)"
+            break  # The remote call has completed. Rendering must never trigger a replay.
+
+        try:
+            if result.content:
+                return (
+                    "\n".join(
+                        block.text if isinstance(block, types.TextContent) else str(block)
+                        for block in result.content
+                    )
+                    or "(no output)"
+                )
+            structured = getattr(result, "structuredContent", None)
+            return (
+                json.dumps(structured, ensure_ascii=False)
+                if structured is not None
+                else "(no output)"
+            )
+        except Exception as exc:
+            return (
+                f"(MCP tool completed, but its result could not be rendered: {type(exc).__name__}; "
+                "do not repeat the call)"
+            )
 
 
 class MCPResourceWrapper(_MCPWrapperBase):

@@ -471,6 +471,29 @@ class TestParseResponseOutput:
 # ======================================================================
 
 
+@pytest.mark.asyncio
+async def test_raw_sse_skips_non_object_frames_and_keeps_later_deltas():
+    frames = [
+        {"type": "response.output_text.delta", "delta": "A"},
+        [],
+        True,
+        1,
+        "",
+        None,
+        {"type": "response.output_text.delta", "delta": "B"},
+        {"type": "response.completed", "response": {"status": "completed"}},
+        {"type": "response.output_text.delta", "delta": "too late"},
+    ]
+    wire = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+    observer = AsyncMock()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, text=wire))
+    ) as client:
+        async with client.stream("GET", "https://provider.example") as stream:
+            assert await consume_sse(stream, observer) == ("AB", [], "stop")
+    assert [call.args[0] for call in observer.await_args_list] == ["A", "B"]
+
+
 @pytest.mark.parametrize(
     ("status", "reason", "expected"),
     [

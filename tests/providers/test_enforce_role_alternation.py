@@ -48,6 +48,16 @@ class TestEnforceRoleAlternation:
         assert "Hello!" in result[1]["content"]
         assert "How can I help?" in result[1]["content"]
 
+    def test_preserves_indented_code_and_trailing_newlines_in_both_roles(self):
+        messages = [
+            {"role": role, "content": fragment}
+            for role in ("user", "assistant")
+            for fragment in ("", "    one\n", "    two\n", "")
+        ]
+        messages.append({"role": "user", "content": "continue"})
+        result = LLMProvider._enforce_role_alternation(messages)
+        assert [m["content"] for m in result[:2]] == ["    one\n\n\n    two\n"] * 2
+
     def test_system_messages_not_merged(self):
         msgs = [
             {"role": "system", "content": "System A"},
