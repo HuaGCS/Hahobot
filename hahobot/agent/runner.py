@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -90,6 +91,7 @@ class AgentRunSpec:
     checkpoint_callback: Any | None = None
     llm_timeout_s: float | None = None
     language: str | None = None
+    on_model_request: Callable[[list[dict[str, Any]]], None] | None = None
 
 
 @dataclass(slots=True)
@@ -514,6 +516,8 @@ class AgentRunner:
             )
         else:
             coro = self.provider.chat_with_retry(**kwargs)
+        if spec.on_model_request is not None:
+            spec.on_model_request(messages)
         return await self._await_provider_response(
             coro,
             self._request_timeout_s(spec, streaming=wants_streaming),

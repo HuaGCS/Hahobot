@@ -1,4 +1,4 @@
-"""Privacy-aware chat commands for importing local memory into shared Mem0."""
+"""Chat commands for inspecting/correcting local memory and guarded Mem0 backfill."""
 
 from __future__ import annotations
 
@@ -12,24 +12,29 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from hahobot.agent.i18n import text
+from hahobot.agent.memory_models import format_memory_preview, is_group_memory_turn
 from hahobot.agent.memory_shared_backfill import (
     build_shared_memory_backfill_plan,
     execute_shared_memory_backfill,
     shared_memory_backfill_plan_fingerprint,
     validate_backfill_config,
 )
+from hahobot.agent.memory_store import _FRAGMENT_KNOWN_TAGS
 from hahobot.agent.personas import resolve_persona_name
 from hahobot.bus.events import InboundMessage, OutboundMessage
+from hahobot.session.temporary import is_temporary_session_key
 
 if TYPE_CHECKING:
     from hahobot.agent.loop import AgentLoop
     from hahobot.agent.memory_shared_backfill import SharedMemoryBackfillPlan
+    from hahobot.agent.memory_store import MemoryStore
     from hahobot.session.manager import Session
 
 
 _CONFIRMATION_KEY = "_shared_memory_backfill_confirmation"
 _CONFIRMATION_VERSION = 1
 _CONFIRMATION_TTL_SECONDS = 10 * 60
+_MAX_LIST_FRAGMENTS = 20
 
 
 def shared_memory_backfill_available(config: Any) -> bool:
@@ -42,7 +47,7 @@ def shared_memory_backfill_available(config: Any) -> bool:
 
 
 class MemoryCommandHandler:
-    """Handle the guarded two-step ``/memory backfill`` chat workflow."""
+    """Handle local ``/memory`` inspection/correction and guarded ``/memory backfill``."""
 
     def __init__(self, loop: AgentLoop) -> None:
         self.loop = loop
@@ -53,20 +58,238 @@ class MemoryCommandHandler:
             channel=msg.channel,
             chat_id=msg.chat_id,
             content=content,
-            metadata={"render_as": "text"},
+            metadata={**(msg.metadata or {}), "render_as": "text"},
         )
 
     def available(self) -> bool:
-        """Return whether the current hot-reloaded config exposes this command."""
+        """Return whether the optional shared-memory backfill capability is active."""
         return shared_memory_backfill_available(self.loop.memory_config.shared)
+
+    def _persona_store(self, session: Session) -> tuple[str, MemoryStore]:
+        persona = self.loop._get_session_persona(session)
+        return persona, self.loop.context.memory_store(persona)
 
     async def handle(self, msg: InboundMessage, session: Session) -> OutboundMessage:
         language = self.loop._get_session_language(session)
+        if is_group_memory_turn(msg, session):
+            return self._response(msg, text(language, "memory_group_restricted"))
+
+        raw = msg.content.strip()
+        parts = raw.split()
+        if len(parts) == 1:
+            return await self._inspect(msg, session, language)
+
+        sub = parts[1].casefold()
+        if sub == "inspect" and len(parts) == 2:
+            return await self._inspect(msg, session, language)
+        if sub == "list" and len(parts) <= 3:
+            tag = parts[2].strip().lower() if len(parts) == 3 else None
+            return await self._list_fragments(msg, session, language, tag=tag)
+        if sub == "forget" and len(parts) == 3:
+            return await self._forget(msg, session, language, parts[2])
+        if sub == "replace" and len(parts) >= 4:
+            _, _, fragment_id, new_fact = raw.split(maxsplit=3)
+            return await self._replace(msg, session, language, fragment_id, new_fact)
+        if sub == "backfill":
+            return await self._handle_backfill(msg, session, language, parts)
+
+        return self._response(msg, self._usage_text(language))
+
+    def _usage_text(self, language: str) -> str:
+        base = text(language, "memory_local_usage")
+        if self.available():
+            return f"{base}\n{text(language, 'memory_backfill_usage')}"
+        return base
+
+    async def _inspect(
+        self,
+        msg: InboundMessage,
+        session: Session,
+        language: str,
+    ) -> OutboundMessage:
+        persona, store = self._persona_store(session)
+        fragments = await asyncio.to_thread(store.list_memory_fragments)
+        backend = getattr(getattr(self.loop.memory_config, "user", None), "backend", "file")
+        header = text(
+            language,
+            "memory_inspect_header",
+            persona=persona,
+            backend=backend,
+            total=len(fragments),
+        )
+        recall = session.metadata.get("last_memory_recall")
+        if not isinstance(recall, dict) or recall.get("persona") != persona:
+            return self._response(
+                msg,
+                f"{header}\n\n{text(language, 'memory_inspect_no_turn')}",
+            )
+
+        items = recall.get("items")
+        source = str(recall.get("source") or backend)
+        updated_at = str(recall.get("updated_at") or "-")
+        if not isinstance(items, list) or not items:
+            body = text(
+                language,
+                "memory_inspect_turn_empty",
+                source=source,
+                updated_at=updated_at,
+            )
+            return self._response(msg, f"{header}\n\n{body}")
+
+        lines = [
+            header,
+            "",
+            text(
+                language,
+                "memory_inspect_provided_header",
+                count=len(items),
+                source=source,
+                updated_at=updated_at,
+            ),
+        ]
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            short_id = str(entry.get("id") or "") or "--------"
+            tag = str(entry.get("tag") or "legacy")
+            src = str(entry.get("src") or "unknown")
+            ts = str(entry.get("ts") or "-")
+            preview = str(entry.get("preview") or "")
+            lines.append(f"- [{short_id}] ({tag} | src:{src} | {ts}) {preview}")
+        lines.append("")
+        lines.append(text(language, "memory_inspect_footer"))
+        return self._response(msg, "\n".join(lines))
+
+    async def _list_fragments(
+        self,
+        msg: InboundMessage,
+        session: Session,
+        language: str,
+        *,
+        tag: str | None,
+    ) -> OutboundMessage:
+        if tag is not None and tag not in _FRAGMENT_KNOWN_TAGS:
+            return self._response(
+                msg,
+                text(
+                    language,
+                    "memory_invalid_tag",
+                    tag=tag,
+                    tags=", ".join(sorted(_FRAGMENT_KNOWN_TAGS)),
+                ),
+            )
+        persona, store = self._persona_store(session)
+        fragments = await asyncio.to_thread(store.list_memory_fragments)
+        if tag is not None:
+            fragments = [f for f in fragments if f.get("tag") == tag]
+        if not fragments:
+            return self._response(
+                msg,
+                text(language, "memory_list_empty", persona=persona),
+            )
+
+        ordered = sorted(
+            fragments,
+            key=lambda f: (str(f.get("ts") or ""), int(f.get("fragment_order") or 0)),
+            reverse=True,
+        )
+        shown = ordered[:_MAX_LIST_FRAGMENTS]
+        lines = [
+            text(
+                language,
+                "memory_list_header",
+                persona=persona,
+                shown=len(shown),
+                total=len(ordered),
+            )
+        ]
+        for frag in shown:
+            short_id = str(frag.get("id") or "")
+            frag_tag = str(frag.get("tag") or "legacy")
+            src = str(frag.get("src") or "unknown")
+            ts = str(frag.get("ts") or "-")
+            preview = format_memory_preview(str(frag.get("fragment") or ""))
+            lines.append(f"- [{short_id}] ({frag_tag} | src:{src} | {ts}) {preview}")
+        return self._response(msg, "\n".join(lines))
+
+    async def _forget(
+        self,
+        msg: InboundMessage,
+        session: Session,
+        language: str,
+        prefix: str,
+    ) -> OutboundMessage:
+        if is_temporary_session_key(session.key):
+            return self._response(msg, text(language, "memory_temporary_restricted"))
+        persona, store = self._persona_store(session)
+        try:
+            deleted = await asyncio.to_thread(store.forget_memory_fragment, prefix)
+        except LookupError:
+            return self._response(msg, text(language, "memory_fragment_not_found", id=prefix))
+        except ValueError as exc:
+            return self._response(msg, text(language, "memory_edit_invalid", error=str(exc)))
+        except Exception:
+            logger.exception("/memory forget failed for {}", session.key)
+            return self._response(msg, text(language, "generic_error"))
+
+        return self._response(
+            msg,
+            text(
+                language,
+                "memory_forget_done",
+                persona=persona,
+                id=deleted["id"],
+                preview=format_memory_preview(deleted["fragment"]),
+            ),
+        )
+
+    async def _replace(
+        self,
+        msg: InboundMessage,
+        session: Session,
+        language: str,
+        prefix: str,
+        new_fact: str,
+    ) -> OutboundMessage:
+        if is_temporary_session_key(session.key):
+            return self._response(msg, text(language, "memory_temporary_restricted"))
+        persona, store = self._persona_store(session)
+        try:
+            updated = await asyncio.to_thread(store.replace_memory_fragment, prefix, new_fact)
+        except LookupError:
+            return self._response(msg, text(language, "memory_fragment_not_found", id=prefix))
+        except ValueError as exc:
+            return self._response(msg, text(language, "memory_edit_invalid", error=str(exc)))
+        except Exception:
+            logger.exception("/memory replace failed for {}", session.key)
+            return self._response(msg, text(language, "generic_error"))
+
+        old_item = updated["old"]
+        new_item = updated["new"]
+        return self._response(
+            msg,
+            text(
+                language,
+                "memory_replace_done",
+                persona=persona,
+                old_id=old_item["id"],
+                new_id=new_item["id"],
+                preview=format_memory_preview(new_item["fragment"]),
+            ),
+        )
+
+    async def _handle_backfill(
+        self,
+        msg: InboundMessage,
+        session: Session,
+        language: str,
+        parts: list[str],
+    ) -> OutboundMessage:
         if not self.available():
             return self._response(msg, text(language, "memory_backfill_unavailable"))
-
-        parts = msg.content.strip().split()
-        if len(parts) < 3 or parts[1].casefold() != "backfill":
+        if is_temporary_session_key(session.key):
+            return self._response(msg, text(language, "memory_temporary_restricted"))
+        if len(parts) < 3:
             return self._response(msg, text(language, "memory_backfill_usage"))
 
         action = parts[2].casefold()
@@ -200,10 +423,6 @@ class MemoryCommandHandler:
             self._clear_confirmation(session)
             return self._response(msg, text(language, "memory_backfill_plan_changed"))
 
-        # ``process_direct`` callers are not necessarily behind DispatchRuntime's
-        # per-session lock. Re-check the live record after the thread hop, then
-        # consume it before any network await so two concurrent confirms cannot
-        # execute the same preview.
         if self._confirmation_record(session) != record:
             return self._response(msg, text(language, "memory_backfill_confirmation_invalid"))
         self._clear_confirmation(session)

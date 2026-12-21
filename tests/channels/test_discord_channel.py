@@ -100,6 +100,7 @@ class _FakeChannel:
     # Channel double that records outbound payloads and typing activity.
     def __init__(self, channel_id: int = 123) -> None:
         self.id = channel_id
+        self.type = discord.ChannelType.private
         self.sent_payloads: list[dict] = []
         self.sent_messages: list[_FakeSentMessage] = []
         self.trigger_typing_calls = 0
@@ -157,6 +158,7 @@ def _make_interaction(
         user=SimpleNamespace(id=user_id),
         channel_id=channel_id,
         guild_id=guild_id,
+        channel=_FakeChannel(),
         id=interaction_id,
         command=SimpleNamespace(qualified_name="new"),
         response=_FakeInteractionResponse(),
@@ -316,7 +318,12 @@ async def test_on_message_accepts_allowlisted_dm(monkeypatch) -> None:
 
     assert len(handled) == 1
     assert handled[0]["chat_id"] == "456"
-    assert handled[0]["metadata"] == {"message_id": "789", "guild_id": None, "reply_to": None}
+    assert handled[0]["metadata"] == {
+        "message_id": "789",
+        "guild_id": None,
+        "reply_to": None,
+        "is_group": False,
+    }
 
 
 async def test_overflow_preserves_accepted_message_reactions_and_typing():
@@ -1070,3 +1077,18 @@ async def test_manager_does_not_retry_final_frame_without_primary_message(discon
     send.assert_awaited_once()
     backoff.assert_not_awaited()
     assert not owner._stream_bufs
+
+
+@pytest.mark.parametrize(
+    ("guild", "channel_type", "expected"),
+    [
+        (None, discord.ChannelType.private, False),
+        (None, discord.ChannelType.group, True),
+        (1, discord.ChannelType.text, True),
+        (1, discord.ChannelType.private_thread, True),
+    ],
+)
+def test_inbound_memory_audience_for_discord_destinations(guild, channel_type, expected):
+    message = _make_message(guild_id=guild)
+    message.channel.type = channel_type
+    assert DiscordChannel._build_inbound_metadata(message)["is_group"] is expected

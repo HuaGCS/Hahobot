@@ -1973,3 +1973,43 @@ async def test_public_login_assets_are_allowlisted_and_revalidated(tmp_path, cli
     assert (await client.get("/admin/assets/config.html")).status == 404
     disabled = await client_factory(_make_app(tmp_path, webui_enabled=False, admin_enabled=False))
     assert (await disabled.get(url)).status == 404
+
+
+async def test_webui_private_memory_commands_retain_last_turn_receipt(tmp_path, client_factory):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from hahobot.agent.loop import AgentLoop
+    from hahobot.bus.queue import MessageBus
+    from hahobot.providers.base import GenerationSettings, LLMResponse
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    provider = MagicMock()
+    provider.generation = GenerationSettings()
+    provider.get_default_model.return_value = "test"
+    provider.chat_with_retry = AsyncMock(return_value=LLMResponse(content="ok"))
+    provider.chat_stream_with_retry = provider.chat_with_retry
+    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=workspace, model="test")
+    store = loop.context.memory
+    store.write_memory("The test port is 5432.")
+    app = _make_app(tmp_path, webui_enabled=True, agent=loop, session_manager=loop.sessions)
+    client = await client_factory(app)
+    async with client.ws_connect("/app/ws", headers={"Cookie": _cookie_header()}) as ws:
+        assert (await ws.receive_json())["event"] == "ready"
+
+        async def send(line):
+            await ws.send_json({"event": "message", "text": line, "session": "webui:default"})
+            while True:
+                frame = await ws.receive_json(timeout=5)
+                assert frame["event"] != "error", frame
+                if frame["event"] == "stream_end":
+                    return frame["text"]
+
+        assert await send("test port") == "ok"
+        fragment_id = store.list_memory_fragments()[0]["id"]
+        assert fragment_id in await send("/memory inspect")
+        assert fragment_id in await send(f"/memory forget {fragment_id}")
+        # A correction changes future recall; the receipt describes the earlier model input.
+        assert fragment_id in await send("/memory inspect")
+        assert fragment_id not in await send("/memory list")
+    assert provider.chat_with_retry.await_count == 1

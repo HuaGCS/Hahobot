@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from hahobot.agent.personas import build_persona_voice_instructions, load_persona_voice_settings
+from hahobot.agent.tools.context import group_memory_session
 from hahobot.bus.events import OutboundMessage
 from hahobot.providers.speech import (
     EdgeSpeechProvider,
@@ -121,6 +122,7 @@ class VoiceReplyHandler:
             self.workspace,
             persona,
             extra_instructions=" ".join(extra_instructions) if extra_instructions else None,
+            include_user=group_memory_session.get() is None,
         )
         speed = (
             persona_voice.speed

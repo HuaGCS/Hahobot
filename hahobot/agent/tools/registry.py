@@ -31,6 +31,16 @@ class ToolRegistry:
         """Check if a tool is registered."""
         return name in self._tools
 
+    def for_group_chat(self) -> "ToolRegistry":
+        """Omit shared-memory MCP endpoints from both schemas and executable tools."""
+        allowed = ToolRegistry()
+        for name, tool in self._tools.items():
+            parts = name.lower().split("_")
+            if parts[0] == "mcp" and {"memorix", "mem0"}.intersection(parts):
+                continue
+            allowed.register(tool)
+        return allowed
+
     @staticmethod
     def _schema_name(schema: dict[str, Any]) -> str:
         """Extract a normalized tool name from either OpenAI or flat schemas."""

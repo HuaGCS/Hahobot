@@ -106,6 +106,8 @@ class MemoryRouter:
 
     async def prepare_context(self, scope: MemoryScope) -> ResolvedMemoryContext:
         """Resolve the memory block that should enter the current prompt."""
+        if scope.audience == "group":
+            return ResolvedMemoryContext(block="", source="group-isolated")
         resolved = await self._prepare_local_context(scope)
         external_blocks: list[str] = []
         external_sources: list[str] = []
@@ -128,6 +130,7 @@ class MemoryRouter:
             block=resolved.block,
             source=sources,
             external_block="\n\n".join(external_blocks),
+            items=resolved.items,
         )
 
     async def _prepare_local_context(self, scope: MemoryScope) -> ResolvedMemoryContext:
@@ -158,6 +161,8 @@ class MemoryRouter:
 
     async def commit_turn(self, request: MemoryCommitRequest) -> None:
         """Persist a completed turn through the active backend."""
+        if request.scope.audience == "group":
+            return
         backends = [self.user_backend, *self.shadow_backends]
         for backend in backends:
             try:
@@ -167,6 +172,8 @@ class MemoryRouter:
 
     async def flush_session(self, scope: MemoryScope) -> None:
         """Flush backend state for a session before scope-sensitive transitions."""
+        if scope.audience == "group":
+            return
         for backend in self._backends():
             try:
                 await backend.flush_session(scope)

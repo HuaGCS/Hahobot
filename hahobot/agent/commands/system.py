@@ -11,6 +11,7 @@ from hahobot.agent.memory_metadata import (
     format_status_memory_layers,
     load_persona_memory_layer_status,
 )
+from hahobot.agent.memory_models import is_group_memory_turn
 from hahobot.bus.events import InboundMessage, OutboundMessage
 from hahobot.command.catalog import SHARED_MEMORY_BACKFILL_CAPABILITY
 from hahobot.session.temporary import is_temporary_session_key
@@ -88,13 +89,14 @@ class SystemCommandHandler:
         if ctx_est <= 0:
             ctx_est = self.loop._last_usage.get("prompt_tokens", 0)
         memory_layers_text: str | None = None
-        try:
-            persona = self.loop._get_session_persona(session)
-            memory_layers_text = format_status_memory_layers(
-                load_persona_memory_layer_status(self.loop.workspace, persona)
-            )
-        except Exception:
-            pass
+        if not is_group_memory_turn(msg, session):
+            try:
+                persona = self.loop._get_session_persona(session)
+                memory_layers_text = format_status_memory_layers(
+                    load_persona_memory_layer_status(self.loop.workspace, persona)
+                )
+            except Exception:
+                pass
         return self._response(
             msg,
             build_status_content(

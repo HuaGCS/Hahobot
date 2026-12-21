@@ -566,7 +566,9 @@ class DingTalkChannel(BaseChannel):
         """
         try:
             logger.info("DingTalk inbound: {} from {}", content, sender_name)
-            is_group = conversation_type == "2" and conversation_id
+            is_group = str(conversation_type) == "2"
+            if is_group and not conversation_id:
+                return
             chat_id = f"group:{conversation_id}" if is_group else sender_id
             await self._handle_message(
                 sender_id=sender_id,
@@ -576,6 +578,7 @@ class DingTalkChannel(BaseChannel):
                     "sender_name": sender_name,
                     "platform": "dingtalk",
                     "conversation_type": conversation_type,
+                    "is_group": is_group,
                 },
             )
         except Exception as e:

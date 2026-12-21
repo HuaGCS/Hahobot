@@ -82,6 +82,9 @@ def help_lines(
     lines = [text(active, "help_header")]
     for spec in help_command_specs(capabilities=capabilities):
         lines.extend(text(active, key) for key in spec.description_keys)
+        for cap, key in spec.optional_description_keys:
+            if capabilities is None or cap in capabilities:
+                lines.append(text(active, key))
     return lines
 
 

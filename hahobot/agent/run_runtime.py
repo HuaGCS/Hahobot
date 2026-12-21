@@ -12,6 +12,7 @@ from loguru import logger
 from hahobot.agent.hook import AgentHook
 from hahobot.agent.loop_hooks import LoopHookChain, LoopRunHook
 from hahobot.agent.runner import AgentRunSpec
+from hahobot.agent.tools.context import group_memory_session
 from hahobot.bus.events import InboundMessage, OutboundMessage
 
 if TYPE_CHECKING:
@@ -63,6 +64,7 @@ class RunRuntimeManager:
         message_id: str | None = None,
         persona: str | None = None,
         sender_id: str | None = None,
+        record_model_request: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> tuple[str | None, list[str], list[dict[str, Any]], str]:
         """Run the main agent iteration loop and normalize result bookkeeping."""
         result = await self.loop.runner.run(
@@ -77,6 +79,7 @@ class RunRuntimeManager:
                 message_id=message_id,
                 persona=persona,
                 sender_id=sender_id,
+                record_model_request=record_model_request,
             )
         )
         if _direct_turn.get() is not None:
@@ -108,8 +111,15 @@ class RunRuntimeManager:
             msg = InboundMessage(
                 channel=channel, sender_id="user", chat_id=chat_id, content=content
             )
+            # A call addressed to a physical chat participates in the same routing as
+            # channel admission, including audience-separated and named sessions.
+            # Hosts may instead explicitly address a logical SDK, cron or WebUI session.
+            if session_key == msg.session_key:
+                msg = self.loop._normalize_session_message(msg)
+            else:
+                msg = replace(msg, session_key_override=session_key)
             dispatch = self.loop._dispatch_runtime_manager()
-            key = dispatch.turn_key(msg, session_key)
+            key = dispatch.turn_key(msg, msg.session_key)
             if channel != "system" and self.loop._command_router.is_priority(content):
                 ctx = self.loop._command_context(
                     replace(msg, session_key_override=key),
@@ -120,7 +130,7 @@ class RunRuntimeManager:
             async with dispatch.turn_guard(msg, key):
                 return await self.loop._process_message(
                     msg,
-                    session_key=session_key,
+                    session_key=key,
                     on_progress=on_progress,
                     on_stream=on_stream,
                     on_stream_end=on_stream_end,
@@ -139,11 +149,14 @@ class RunRuntimeManager:
         message_id: str | None,
         persona: str | None,
         sender_id: str | None,
+        record_model_request: Callable[[list[dict[str, Any]]], None] | None,
     ) -> AgentRunSpec:
         """Build the AgentRunSpec used for one main-loop turn."""
         return AgentRunSpec(
             initial_messages=initial_messages,
-            tools=self.loop.tools,
+            tools=self.loop.tools.for_group_chat()
+            if group_memory_session.get()
+            else self.loop.tools,
             model=self.loop.model,
             max_iterations=self.loop.max_iterations,
             max_tool_result_chars=self.loop.max_tool_result_chars,
@@ -172,6 +185,7 @@ class RunRuntimeManager:
             provider_retry_mode=self.loop.provider_retry_mode,
             progress_callback=on_progress,
             checkpoint_callback=self._checkpoint_callback(session),
+            on_model_request=record_model_request,
             language=self.loop._get_session_language(session) if session is not None else None,
         )
 

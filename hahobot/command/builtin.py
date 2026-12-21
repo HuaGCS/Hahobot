@@ -10,6 +10,7 @@ from hahobot.agent.memory_metadata import (
     format_status_memory_layers,
     load_persona_memory_layer_status,
 )
+from hahobot.agent.memory_models import is_group_memory_turn
 from hahobot.bus.events import OutboundMessage
 from hahobot.command.router import CommandContext, CommandRouter
 from hahobot.session.temporary import is_temporary_session_key
@@ -239,13 +240,14 @@ async def cmd_status(ctx: CommandContext) -> OutboundMessage:
         ctx_est = loop._last_usage.get("prompt_tokens", 0)
 
     memory_layers_text: str | None = None
-    try:
-        persona = loop._get_session_persona(session)
-        memory_layers_text = format_status_memory_layers(
-            load_persona_memory_layer_status(loop.workspace, persona)
-        )
-    except Exception:
-        pass
+    if not is_group_memory_turn(ctx.msg, session):
+        try:
+            persona = loop._get_session_persona(session)
+            memory_layers_text = format_status_memory_layers(
+                load_persona_memory_layer_status(loop.workspace, persona)
+            )
+        except Exception:
+            pass
 
     # Fetch web search provider usage (best-effort, never blocks the response)
     search_usage_text: str | None = None
@@ -335,6 +337,8 @@ async def _cmd_dream_run(ctx: CommandContext) -> OutboundMessage:
     """Manually trigger a Dream consolidation run."""
     import time
 
+    if is_group_memory_turn(ctx.msg, ctx.session):
+        return _dream_reply(ctx, "memory_group_restricted")
     if is_temporary_session_key(ctx.key):
         return _dream_reply(ctx, "dream_temporary")
     task = ctx.loop.start_dream(_dream_store(ctx))
@@ -444,6 +448,8 @@ async def cmd_dream_log(ctx: CommandContext) -> OutboundMessage:
     Default: diff of the latest commit (HEAD~1 vs HEAD).
     With /dream-log <sha>: diff of that specific commit.
     """
+    if is_group_memory_turn(ctx.msg, ctx.session):
+        return _dream_reply(ctx, "memory_group_restricted")
     store = _dream_store(ctx)
     git = store.git
 
@@ -499,6 +505,8 @@ async def cmd_dream_restore(ctx: CommandContext) -> OutboundMessage:
         /dream-restore          — list recent commits
         /dream-restore <sha>    — revert a specific commit
     """
+    if is_group_memory_turn(ctx.msg, ctx.session):
+        return _dream_reply(ctx, "memory_group_restricted")
     args = ctx.args.strip()
     if args and is_temporary_session_key(ctx.key):
         return _dream_reply(ctx, "dream_temporary")

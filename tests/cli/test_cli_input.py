@@ -339,13 +339,27 @@ def test_interactive_slash_completer_matches_language_codes():
 
 
 def test_interactive_memory_backfill_completion_is_capability_gated(tmp_path):
-    disabled = list(
+    commands._set_interactive_completion_context(
+        workspace=tmp_path,
+        session_manager=None,
+        current_session_id=None,
+        shared_memory_backfill_enabled=False,
+    )
+    top_disabled = list(
         commands._INTERACTIVE_SLASH_COMPLETER.get_completions(
             Document(text="/mem", cursor_position=len("/mem")),
             None,
         )
     )
-    assert disabled == []
+    sub_disabled = list(
+        commands._INTERACTIVE_SLASH_COMPLETER.get_completions(
+            Document(text="/memory ", cursor_position=len("/memory ")),
+            None,
+        )
+    )
+    assert [completion.text for completion in top_disabled] == ["/memory"]
+    assert "inspect" in [completion.text for completion in sub_disabled]
+    assert "backfill" not in [completion.text for completion in sub_disabled]
 
     (tmp_path / "personas" / "Coder").mkdir(parents=True)
     commands._set_interactive_completion_context(
@@ -358,6 +372,12 @@ def test_interactive_memory_backfill_completion_is_capability_gated(tmp_path):
     top_level = list(
         commands._INTERACTIVE_SLASH_COMPLETER.get_completions(
             Document(text="/mem", cursor_position=len("/mem")),
+            None,
+        )
+    )
+    sub_enabled = list(
+        commands._INTERACTIVE_SLASH_COMPLETER.get_completions(
+            Document(text="/memory b", cursor_position=len("/memory b")),
             None,
         )
     )
@@ -381,6 +401,7 @@ def test_interactive_memory_backfill_completion_is_capability_gated(tmp_path):
     )
 
     assert [completion.text for completion in top_level] == ["/memory"]
+    assert [completion.text for completion in sub_enabled] == ["backfill"]
     assert [completion.text for completion in action] == ["preview"]
     assert [completion.text for completion in persona] == ["Coder"]
 
@@ -399,7 +420,7 @@ def test_interactive_memory_backfill_completion_reads_live_capability(tmp_path):
     )
     before = list(
         commands._INTERACTIVE_SLASH_COMPLETER.get_completions(
-            Document(text="/mem", cursor_position=len("/mem")),
+            Document(text="/memory b", cursor_position=len("/memory b")),
             None,
         )
     )
@@ -407,13 +428,13 @@ def test_interactive_memory_backfill_completion_reads_live_capability(tmp_path):
     enabled = True
     after = list(
         commands._INTERACTIVE_SLASH_COMPLETER.get_completions(
-            Document(text="/mem", cursor_position=len("/mem")),
+            Document(text="/memory b", cursor_position=len("/memory b")),
             None,
         )
     )
 
     assert before == []
-    assert [completion.text for completion in after] == ["/memory"]
+    assert [completion.text for completion in after] == ["backfill"]
 
 
 def test_interactive_slash_completer_ignores_plain_text():

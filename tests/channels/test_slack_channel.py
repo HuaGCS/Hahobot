@@ -201,3 +201,38 @@ def test_to_mrkdwn_still_converts_unfenced_markdown_tables() -> None:
 
     assert "| a | b |" not in rendered
     assert all(value in rendered for value in ("a", "1", "b", "2"))
+
+
+@pytest.mark.parametrize(
+    ("chat", "kind", "group"),
+    [
+        ("D123", "im", False),
+        ("D123", "", False),
+        ("C123", "channel", True),
+        ("G123", "group", True),
+        ("G123", "mpim", True),
+        ("C123", "", True),
+    ],
+)
+async def test_slack_inbound_reports_audience_even_on_thread_replies(chat, kind, group):
+    channel = SlackChannel(SlackConfig(allow_from=["*"], group_policy="open"), MessageBus())
+    channel.name = "slack/work"
+    channel._handle_message = AsyncMock(return_value=True)
+    req = SimpleNamespace(
+        type="events_api",
+        envelope_id="id",
+        payload={
+            "event": {
+                "user": "U123",
+                "channel": chat,
+                "type": "message",
+                "channel_type": kind,
+                "text": "hello",
+                "thread_ts": "123.1",
+            }
+        },
+    )
+    await channel._on_socket_request(AsyncMock(), req)
+    kwargs = channel._handle_message.await_args.kwargs
+    assert kwargs["metadata"]["is_group"] is group
+    assert kwargs["session_key"] == (f"slack/work:{chat}:123.1" if group else None)

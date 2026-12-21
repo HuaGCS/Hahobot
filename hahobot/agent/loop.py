@@ -152,6 +152,7 @@ class _PreparedTurnContext:
     memory_context: str
     shared_memory_context: str
     memorix_context: str
+    record_model_request: Callable[[list[dict[str, Any]]], None] | None = None
 
 
 class AgentLoop:
@@ -525,6 +526,8 @@ class AgentLoop:
         persona: str | None = None,
         language: str | None = None,
         query: str | None = None,
+        message_metadata: dict[str, Any] | None = None,
+        audience: str | None = None,
     ) -> MemoryScope:
         """Build the normalized scope used by memory backends."""
         return self._session_runtime_manager().memory_scope(
@@ -535,6 +538,8 @@ class AgentLoop:
             persona=persona,
             language=language,
             query=query,
+            message_metadata=message_metadata,
+            audience=audience,
         )
 
     async def _commit_memory_turn(
@@ -899,6 +904,7 @@ class AgentLoop:
         message_id: str | None = None,
         persona: str | None = None,
         sender_id: str | None = None,
+        record_model_request: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> tuple[str | None, list[str], list[dict], str]:
         """Run the agent iteration loop.
 
@@ -918,6 +924,7 @@ class AgentLoop:
             message_id=message_id,
             persona=persona,
             sender_id=sender_id,
+            record_model_request=record_model_request,
         )
 
     run = _delegate_async_method(
@@ -1048,12 +1055,14 @@ class AgentLoop:
         key: str,
         channel: str,
         chat_id: str,
+        message_metadata: dict[str, Any] | None = None,
     ) -> _SessionTurnState:
         """Resolve the active session and its persona/language metadata."""
         return self._session_runtime_manager().load_session_turn_state(
             key=key,
             channel=channel,
             chat_id=chat_id,
+            message_metadata=message_metadata,
         )
 
     @staticmethod

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from hahobot.agent.tools.base import Tool, tool_parameters
+from hahobot.agent.tools.context import group_memory_session
 from hahobot.agent.tools.schema import (
     BooleanSchema,
     IntegerSchema,
@@ -33,6 +34,11 @@ def _resolve_path(
     if not p.is_absolute() and workspace:
         p = workspace / p
     resolved = p.resolve()
+    private_root = _group_private_root(workspace)
+    if _is_private_workspace_path(p.absolute(), private_root) or _is_private_workspace_path(
+        resolved, private_root
+    ):
+        raise PermissionError("Private conversation data is unavailable in group chats")
     if allowed_dir:
         media_path = get_media_dir().resolve()
         all_dirs = [allowed_dir]
@@ -44,6 +50,31 @@ def _resolve_path(
         if not any(_is_under(resolved, d) for d in all_dirs):
             raise PermissionError(f"Path {path} is outside allowed directory {allowed_dir}")
     return resolved
+
+
+def _group_private_root(workspace: Path | None) -> Path | None:
+    return (
+        workspace.resolve()
+        if group_memory_session.get() is not None and workspace is not None
+        else None
+    )
+
+
+def _is_private_workspace_path(path: Path, root: Path | None) -> bool:
+    """Keep built-in file tools out of the store that backs the audience boundary."""
+    if root is None or not path.is_relative_to(root):
+        return False
+    parts = tuple(part.lower() for part in path.relative_to(root).parts)
+    if parts[:1] == ("personas",):
+        parts = parts[2:]
+    return bool(parts) and parts[0] in {
+        ".git",
+        "memory",
+        "sessions",
+        "user.md",
+        "profile.md",
+        "insights.md",
+    }
 
 
 def _is_under(path: Path, directory: Path) -> bool:
@@ -498,18 +529,23 @@ class ListDirTool(_FsTool):
             cap = max_entries or self._DEFAULT_MAX
             items: list[str] = []
             total = 0
+            private_root = _group_private_root(self._workspace)
 
             if recursive:
                 for item in sorted(dp.rglob("*")):
                     rel = item.relative_to(dp)
-                    if any(p in self._IGNORE_DIRS for p in rel.parts):
+                    if any(p in self._IGNORE_DIRS for p in rel.parts) or _is_private_workspace_path(
+                        item, private_root
+                    ):
                         continue
                     total += 1
                     if len(items) < cap:
                         items.append(f"{rel}/" if item.is_dir() else str(rel))
             else:
                 for item in sorted(dp.iterdir()):
-                    if item.name in self._IGNORE_DIRS:
+                    if item.name in self._IGNORE_DIRS or _is_private_workspace_path(
+                        item, private_root
+                    ):
                         continue
                     total += 1
                     if len(items) < cap:

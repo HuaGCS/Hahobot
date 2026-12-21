@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
+from hahobot.agent.i18n import text
+from hahobot.agent.memory_models import is_group_memory_turn
+from hahobot.bus.events import OutboundMessage
 from hahobot.command.builtin import (
     cmd_dream,
     cmd_dream_log,
@@ -13,9 +14,6 @@ from hahobot.command.builtin import (
 )
 from hahobot.command.catalog import agent_command_specs
 from hahobot.command.router import CommandContext, CommandRouter
-
-if TYPE_CHECKING:
-    from hahobot.bus.events import OutboundMessage
 
 
 def _session(ctx: CommandContext):
@@ -79,11 +77,27 @@ async def _cmd_session(ctx: CommandContext):
     return await ctx.loop._workspace_commands.session(ctx.msg, _session(ctx), ctx.args)
 
 
+def _group_diff_denied(ctx: CommandContext) -> OutboundMessage | None:
+    session = _session(ctx)
+    if is_group_memory_turn(ctx.msg, session):
+        return OutboundMessage(
+            channel=ctx.msg.channel,
+            chat_id=ctx.msg.chat_id,
+            content=text(ctx.loop._get_session_language(session), "memory_group_restricted"),
+            metadata={**(ctx.msg.metadata or {}), "render_as": "text"},
+        )
+    return None
+
+
 async def _cmd_repo(ctx: CommandContext):
+    if ctx.args.strip().lower().split()[:1] == ["diff"] and (denied := _group_diff_denied(ctx)):
+        return denied
     return ctx.loop._workspace_commands.repo(ctx.msg, ctx.args)
 
 
 async def _cmd_review(ctx: CommandContext):
+    if denied := _group_diff_denied(ctx):
+        return denied
     return await ctx.loop._workspace_commands.review(ctx.msg, ctx.args)
 
 

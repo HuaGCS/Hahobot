@@ -6,6 +6,7 @@ import dataclasses
 from typing import TYPE_CHECKING
 
 from hahobot.agent.i18n import text
+from hahobot.agent.memory_models import is_group_memory_turn
 from hahobot.command.router import CommandContext
 
 if TYPE_CHECKING:
@@ -154,7 +155,28 @@ class CommandRuntimeManager:
         """Apply unified-session routing unless the caller already pinned a session key."""
         metadata = dict(msg.metadata or {})
         origin_key = str(metadata.get("_origin_session_key") or msg.session_key)
+        group = is_group_memory_turn(msg)
+        # Matrix room membership can change without changing the room/thread ID. Reserve
+        # separate histories so a newly shared room cannot replay an earlier DM. Retain
+        # a marked legacy transcript for its recorded audience only; leave an ambiguous
+        # pre-upgrade Matrix transcript intact for local inspection.
+        if "_origin_session_key" not in metadata and (
+            msg.channel.partition("/")[0] == "matrix" or group
+        ):
+            original = self.loop.sessions.get_or_create(origin_key)
+            owner = original.metadata.get("audience")
+            audience = "group" if group else "private"
+            if msg.channel.partition("/")[0] == "matrix" and owner is None:
+                owner = "unknown" if original.messages else "private"
+            if owner is not None and owner != audience:
+                origin_key = f"{origin_key}:audience:{audience}"
+                metadata["_origin_session_key"] = origin_key
+                msg = dataclasses.replace(msg, metadata=metadata, session_key_override=origin_key)
         target_key = self.get_session_route(origin_key)
+        if group:
+            # A shared channel may use its own named sub-sessions, never a global/private route.
+            if not target_key or not target_key.startswith(f"{origin_key}:session:"):
+                return msg
         if target_key:
             metadata["_origin_session_key"] = origin_key
             return dataclasses.replace(

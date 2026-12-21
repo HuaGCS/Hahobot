@@ -31,6 +31,7 @@ class CommandSpec:
     admin_rank: int = 0
     interactive_rank: int = 0
     telegram_rank: int = 0
+    optional_description_keys: tuple[tuple[str, str], ...] = ()
 
     def forms(self) -> tuple[str, ...]:
         """Return canonical command plus aliases."""
@@ -167,13 +168,17 @@ _COMMAND_SPECS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         command="/memory",
-        description_keys=("cmd_memory",),
+        description_keys=("cmd_memory_local",),
+        optional_description_keys=((SHARED_MEMORY_BACKFILL_CAPABILITY, "cmd_memory"),),
         usage_lines=(
+            "/memory [inspect]",
+            "/memory list [tag]",
+            "/memory forget <id>",
+            "/memory replace <id> <fact>",
             "/memory backfill preview [persona]",
             "/memory backfill confirm <token>",
         ),
-        completion_subcommands=("backfill",),
-        required_capability=SHARED_MEMORY_BACKFILL_CAPABILITY,
+        completion_subcommands=("inspect", "list", "forget", "replace", "backfill"),
         prefix_match=True,
         help_rank=85,
         admin_rank=105,

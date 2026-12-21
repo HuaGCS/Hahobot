@@ -270,7 +270,14 @@ async def test_idle_archive_then_turn_keeps_new_history(tmp_path, monkeypatch, e
 
     loop = _make_loop(tmp_path)
     key = "matrix:room:thread:t"
-    msg = InboundMessage("matrix", "sender", "room", "during archive", session_key_override=key)
+    msg = InboundMessage(
+        "matrix",
+        "sender",
+        "room",
+        "during archive",
+        metadata={"is_group": entry == "thread"},
+        session_key_override=key,
+    )
     if entry == "unified":
         msg.session_key_override = None
         loop._command_runtime_manager()._unified_session = True
@@ -278,6 +285,10 @@ async def test_idle_archive_then_turn_keeps_new_history(tmp_path, monkeypatch, e
     elif entry == "system":
         msg = InboundMessage("system", "worker", "matrix:room", "during archive")
         key = "matrix:room"
+    if entry == "thread":
+        # The historical group and the incoming event own the same thread. A
+        # pre-upgrade Matrix transcript of unknown audience is intentionally isolated.
+        loop.sessions.get_or_create(key).metadata["audience"] = "group"
     _idle_transcript(loop, key)
     started = asyncio.Event()
     release = asyncio.Event()
@@ -567,16 +578,27 @@ async def test_idle_scan_prefers_metadata_key_for_base64_shaped_legacy_filename(
     assert len(SessionManager(tmp_path).get_or_create(key).messages) == 8
 
 
-async def test_direct_stop_interrupts_locked_channel_and_restores_checkpoint(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stop_via", ["channel", "direct_physical", "direct_logical"])
+async def test_direct_stop_interrupts_locked_channel_and_restores_checkpoint(
+    tmp_path, monkeypatch, stop_via
+):
+    from dataclasses import replace
+
     from hahobot.bus.events import InboundMessage
 
     loop = _make_loop(tmp_path)
-    msg = InboundMessage("matrix", "sender", "room", "question")
-    key = msg.session_key
+    msg = InboundMessage("matrix", "sender", "room", "question", metadata={"is_group": True})
+    original = loop.sessions.get_or_create(msg.session_key)
+    original.metadata["audience"] = "private"
+    original.add_message("user", "private transcript")
+    loop.sessions.save(original)
+    key = loop._normalize_session_message(msg).session_key
+    assert key != msg.session_key
     started = asyncio.Event()
 
-    async def process(*args, **kwargs):
-        session = loop.sessions.get_or_create(key)
+    async def process(incoming, *, session_key, **_callbacks):
+        assert incoming.session_key == session_key == key
+        session = loop.sessions.get_or_create(session_key)
         session.add_message("user", "question")
         session.metadata[loop._RUNTIME_CHECKPOINT_KEY] = {
             "assistant_message": {"role": "assistant", "content": "partial"}
@@ -586,15 +608,55 @@ async def test_direct_stop_interrupts_locked_channel_and_restores_checkpoint(tmp
         await asyncio.Event().wait()
 
     monkeypatch.setattr(loop, "_process_message", process)
-    async with asyncio.timeout(5):
-        task = asyncio.create_task(loop._dispatch(msg))
-        loop._active_tasks.setdefault(key, []).append(task)
-        await started.wait()
-        await loop.process_direct("/stop", session_key=key)
-        assert task.cancelled()
-    session = SessionManager(tmp_path).get_or_create(key)
-    assert session.messages[-1]["content"] == "partial"
-    assert loop._RUNTIME_CHECKPOINT_KEY not in session.metadata
+    consumer = asyncio.create_task(loop.run())
+    try:
+        async with asyncio.timeout(5):
+            await loop.bus.publish_inbound(msg)
+            await started.wait()
+            (task,) = loop._active_tasks[key]
+            if stop_via == "channel":
+                await loop.bus.publish_inbound(replace(msg, content="/stop"))
+            elif stop_via == "direct_physical":
+                await loop.process_direct(
+                    "/stop", channel="matrix", chat_id="room", session_key=msg.session_key
+                )
+            else:
+                await loop.process_direct("/stop", session_key=key)
+            await loop.bus.consume_outbound()
+            assert task.cancelled()
+    finally:
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        await loop.close_mcp()
+    persisted = SessionManager(tmp_path)
+    assert persisted.get_or_create(msg.session_key).messages[-1]["content"] == "private transcript"
+    restored = persisted.get_or_create(key)
+    assert restored.messages[-1]["content"] == "partial"
+    assert loop._RUNTIME_CHECKPOINT_KEY not in restored.metadata
+
+
+async def test_direct_physical_matrix_request_locks_the_routed_group_history(tmp_path, monkeypatch):
+    from hahobot.bus.events import InboundMessage
+
+    loop = _make_loop(tmp_path)
+    msg = InboundMessage("matrix", "sender", "room", "reply", metadata={"is_group": True})
+    key = loop._normalize_session_message(msg).session_key
+    entered = []
+
+    async def process(incoming, *, session_key, **_callbacks):
+        entered.append((incoming.session_key, session_key))
+
+    monkeypatch.setattr(loop, "_process_message", process)
+    async with loop.sessions.get_turn_lock(key):
+        pending = await _started_task(
+            loop.process_direct(
+                "reply", channel="matrix", chat_id="room", session_key=msg.session_key
+            )
+        )
+        assert not pending.done()
+        assert entered == []
+    await asyncio.wait_for(pending, 3)
+    assert entered == [(key, key)]
     await loop.close_mcp()
 
 
@@ -653,3 +715,14 @@ async def test_idle_scan_offloads_listing_and_throttles(tmp_path, monkeypatch):
     auto.schedule_scan_if_due(schedule, lambda: {"cli:busy"})
     assert len(tasks) == len(scans) == 1
     assert scans[0] != loop_thread
+
+
+async def test_explicit_logical_direct_session_stays_pinned_through_commands(tmp_path):
+    loop = _make_loop(tmp_path)
+    try:
+        result = await loop.process_direct(
+            "/session current", session_key="cron:job", channel="matrix", chat_id="room"
+        )
+        assert result.content == "Current session: cron:job"
+    finally:
+        await loop.close_mcp()

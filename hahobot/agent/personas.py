@@ -502,13 +502,14 @@ def build_persona_voice_instructions(
     persona: str | None,
     *,
     extra_instructions: str | None = None,
+    include_user: bool = True,
 ) -> str:
     """Build voice-style instructions from the active persona prompt files."""
     resolved = resolve_persona_name(workspace, persona) or DEFAULT_PERSONA
     persona_dir = None if resolved == DEFAULT_PERSONA else personas_root(workspace) / resolved
     guidance_parts: list[str] = []
 
-    for filename in ("SOUL.md", "USER.md"):
+    for filename in ("SOUL.md", "USER.md") if include_user else ("SOUL.md",):
         file_path = workspace / filename
         if persona_dir:
             persona_file = persona_dir / filename

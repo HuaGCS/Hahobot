@@ -138,9 +138,7 @@ class _InteractiveSlashCompleter(Completer):
 
     @staticmethod
     def _visible_commands() -> tuple[str, ...]:
-        if _InteractiveSlashCompleter._memory_backfill_enabled():
-            return _INTERACTIVE_SLASH_COMMANDS
-        return tuple(command for command in _INTERACTIVE_SLASH_COMMANDS if command != "/memory")
+        return _INTERACTIVE_SLASH_COMMANDS
 
     @staticmethod
     def _complete_options(options: list[str] | tuple[str, ...], *, prefix: str):
@@ -151,9 +149,9 @@ class _InteractiveSlashCompleter(Completer):
             yield Completion(option, start_position=start_position)
 
     def _second_token_options(self, command: str) -> list[str]:
-        if command == "/memory" and not self._memory_backfill_enabled():
-            return []
         options = list(_INTERACTIVE_SLASH_SUBCOMMANDS.get(command, ()))
+        if command == "/memory" and not self._memory_backfill_enabled():
+            options = [opt for opt in options if opt != "backfill"]
         if command == "/scene":
             options.extend(self._available_scene_names())
         if command == "/compact":

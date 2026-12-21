@@ -1264,6 +1264,13 @@ async def test_callback_query_forwards_button_label() -> None:
     query.message.edit_reply_markup.assert_awaited_once_with(reply_markup=None)
     assert handled[0]["content"] == "Yes"
     assert handled[0]["metadata"]["is_callback"] is True
+    assert handled[0]["metadata"]["is_group"] is False
+    channel.name = "telegram/work"
+    query.message.chat_id = -100123
+    query.message.message_thread_id = 9
+    await channel._on_callback_query(update, None)
+    assert handled[1]["metadata"]["is_group"] is True
+    assert handled[1]["session_key"] == "telegram/work:-100123:topic:9"
 
 
 async def test_overloaded_callback_uses_user_language():
@@ -1739,19 +1746,15 @@ def test_build_bot_commands_includes_mcp() -> None:
 def test_build_bot_commands_gates_memory_backfill_by_runtime_capability() -> None:
     from hahobot.command.catalog import SHARED_MEMORY_BACKFILL_CAPABILITY
 
-    disabled = {
-        command.command for command in TelegramChannel._build_bot_commands("en", capabilities=set())
-    }
-    enabled = {
-        command.command
-        for command in TelegramChannel._build_bot_commands(
-            "en",
-            capabilities={SHARED_MEMORY_BACKFILL_CAPABILITY},
+    def description(capabilities):
+        return next(
+            cmd.description
+            for cmd in TelegramChannel._build_bot_commands("en", capabilities=capabilities)
+            if cmd.command == "memory"
         )
-    }
 
-    assert "memory" not in disabled
-    assert "memory" in enabled
+    assert description(set()) == "Inspect or edit local memory"
+    assert "backfill" in description({SHARED_MEMORY_BACKFILL_CAPABILITY})
 
 
 @pytest.mark.asyncio
@@ -1770,13 +1773,19 @@ async def test_command_capabilities_hot_reload_refreshes_native_menu() -> None:
     refresh = channel._command_refresh_task
     assert refresh is not None
     await refresh
-    assert "memory" in {command.command for command in channel._app.bot.commands}
+    assert (
+        next(c.description for c in channel._app.bot.commands if c.command == "memory")
+        == "查看、修订或回填记忆"
+    )
 
     channel.set_command_capabilities(set())
     refresh = channel._command_refresh_task
     assert refresh is not None
     await refresh
-    assert "memory" not in {command.command for command in channel._app.bot.commands}
+    assert (
+        next(c.description for c in channel._app.bot.commands if c.command == "memory")
+        == "查看或修订本地记忆"
+    )
 
 
 @pytest.mark.asyncio

@@ -141,6 +141,7 @@ class Session:
     def clear(self) -> None:
         """Clear all messages and reset session to initial state."""
         self.messages = []
+        self.metadata.pop("last_memory_recall", None)
         self.last_consolidated = 0
         self.updated_at = datetime.now()
         self._requires_full_save = True

@@ -479,6 +479,7 @@ class QQChannel(BaseChannel):
                 media=media_paths or None,
                 metadata={
                     "message_id": data.id,
+                    "is_group": is_group,
                     "attachments": att_meta,
                 },
             )

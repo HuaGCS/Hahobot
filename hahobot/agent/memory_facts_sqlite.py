@@ -13,6 +13,7 @@ import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -126,62 +127,167 @@ def extract_fragment_header(line: str) -> dict[str, str] | None:
     return tokens or None
 
 
+# A fragment may span several paragraphs when metadata or headings are detached.
+# Keep source offsets in the original string so a correction never reformats other facts.
+_PHYSICAL_NEWLINE = r"(?:\r\n|\r(?!\n)|(?<!\r)\n)"
+_PARAGRAPH_BREAK = re.compile(rf"{_PHYSICAL_NEWLINE}\s*{_PHYSICAL_NEWLINE}")
+
+
+@dataclass(frozen=True)
+class MemoryFragment:
+    record: dict[str, Any]
+    start: int
+    body_start: int
+    body_end: int
+    next_block: int
+    header: tuple[int, int] | None
+    headings: tuple[str, ...]
+
+    def remove_from(self, text: str, *, keep_heading: bool) -> str:
+        if self.headings and keep_heading:
+            prefix = text[self.start : self.body_start]
+            if self.header:
+                start, end = self.header
+                prefix = text[self.start : start] + text[end : self.body_start]
+            return text[: self.start] + prefix.strip("\r\n").rstrip() + text[self.body_end :]
+        updated = text[: self.start] + text[self.next_block :]
+        return updated if updated.strip() else ""
+
+    def remove_preserving_successor(self, text: str, successor: MemoryFragment) -> str:
+        """Keep an older, empty section from assigning its header to the surviving fact."""
+        # Give the successor its own header before any of its headings. Keep original
+        # extension tokens/receipts and raw body bytes. This is needed only when a
+        # simple deletion would give the next fact the wrong identity or provenance.
+        if successor.header:
+            start, end = successor.header
+            header = text[start:end]
+        else:
+            header = "<!-- tag:legacy src:unknown -->"
+        newline = re.search(_PHYSICAL_NEWLINE, text[self.start : successor.body_start])
+        eol = newline[0] if newline else "\n"
+        prefix = eol.join([header, *successor.headings, ""])
+        return (
+            text[: self.start]
+            + text[self.next_block : successor.start]
+            + prefix
+            + text[successor.body_start :]
+        )
+
+    def replace_in(self, text: str, fact: str, *, timestamp: str) -> str:
+        # A command edits exactly one fact. Multiple paragraphs, a bare heading or a
+        # replacement metadata header would make the reported provenance or ID ambiguous.
+        incoming = list(memory_fragment_layout(fact, default_ts=timestamp))
+        if (
+            len(incoming) != 1
+            or incoming[0].header is not None
+            or incoming[0].start != 0
+            or incoming[0].body_end != len(fact)
+        ):
+            raise ValueError("Replacement must be one fact, optionally with a Markdown heading.")
+        newline = re.search(_PHYSICAL_NEWLINE, text[self.start : self.next_block]) or re.search(
+            _PHYSICAL_NEWLINE, text
+        )
+        eol = newline[0] if newline else "\n"
+        fact = re.sub(_PHYSICAL_NEWLINE, lambda _: eol, fact)
+        # Retain archive receipts and other extension tokens in a structured header.
+        extra = []
+        if self.header:
+            start, end = self.header
+            extra = [
+                token
+                for token in text[start:end].strip()[4:-3].split()
+                if not token.startswith(("tag:", "src:", "ts:"))
+            ]
+        fields = [f"ts:{timestamp}", f"tag:{self.record['tag']}", "src:user", *extra]
+        header = "<!-- " + " ".join(fields) + " -->"
+        if incoming[0].headings:
+            prefix = header + eol
+        elif self.header:
+            start, end = self.header
+            prefix = text[self.start : start] + header + text[end : self.body_start]
+        else:
+            prefix = text[self.start : self.body_start] + header + eol
+        return text[: self.start] + prefix + fact + text[self.body_end :]
+
+
+def _blocks(text: str) -> Iterator[tuple[int, str, int]]:
+    start = 0
+    for separator in _PARAGRAPH_BREAK.finditer(text):
+        yield start, text[start : separator.start()], separator.end()
+        start = separator.end()
+    yield start, text[start:], len(text)
+
+
+def memory_fragment_layout(
+    text: str, *, default_ts: str, include_detached_headings: bool = True
+) -> Iterator[MemoryFragment]:
+    """Parse source spans and retrieval identities in one pass."""
+    headings: list[tuple[int, str]] = []
+    metadata: dict[str, str] = {}
+    header = None
+    order = 0
+    for start, block, next_block in _blocks(text):
+        trimmed = block.strip()
+        offset = start + len(block) - len(block.lstrip())
+        pending_headings = len(headings)
+        found_header = False
+        lines = trimmed.splitlines(keepends=True)
+        for index, raw_line in enumerate(lines):
+            line = raw_line.splitlines()[0]
+            if _HEADING_RE.match(line):
+                headings.append((offset, line))
+            elif not found_header and (tokens := extract_fragment_header(line)):
+                if metadata:
+                    # A new tagged section supersedes a previous tagged section with no facts.
+                    del headings[:pending_headings]
+                metadata = tokens
+                header = (offset, offset + len(line))
+                found_header = True
+            else:
+                fact = "\n".join("".join(lines[index:]).splitlines()).strip()
+                body = "\n".join([*(heading for _, heading in headings), fact])
+                record = {
+                    "id": hashlib.sha256(body.encode("utf-8")).hexdigest()[:16],
+                    "fragment": body,
+                    "ts": metadata.get("ts", default_ts),
+                    "tag": metadata.get("tag", _LEGACY_TAG),
+                    "src": metadata.get("src", _UNKNOWN_SRC),
+                    "fragment_order": order,
+                    "char_len": len(body),
+                }
+                first = min(
+                    offset, header[0] if header else offset, headings[0][0] if headings else offset
+                )
+                yield MemoryFragment(
+                    record,
+                    first,
+                    offset,
+                    start + len(block.rstrip()),
+                    next_block,
+                    header,
+                    tuple(heading for _, heading in headings),
+                )
+                order += 1
+                headings.clear()
+                metadata = {}
+                header = None
+                break
+            offset += len(raw_line)
+        else:
+            if not include_detached_headings:
+                headings.clear()
+
+
 def parse_memory_fragments(
     text: str, *, default_ts: str, include_detached_headings: bool = True
 ) -> list[dict[str, Any]]:
-    """Split MEMORY.md *text* by blank-line boundaries, returning fragment dicts.
-
-    Each dict has keys: id, fragment, ts, tag, src, fragment_order, char_len.
-
-    ``id`` is ``sha256(fragment_body)[:16]`` (lowercase hex). Whitespace-only
-    sections are skipped. Leading Markdown headings stay with the next body
-    across blank lines unless the caller needs the original paragraphs for stable
-    export receipts. Headers like
-    ``<!-- ts:YYYY-MM-DDTHH:MM tag:WORD src:WORD -->`` on the first line are
-    parsed and stripped from the body; remaining body becomes ``fragment``.
-    Tokens may appear in any order; missing tokens default to
-    ``tag=legacy``/``src=unknown``/``ts=default_ts``.
-    """
-    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    fragments: list[dict[str, Any]] = []
-    headings: list[str] = []
-    metadata: dict[str, str] = {}
-    for block in re.split(r"\n\s*\n", normalized):
-        lines = block.strip().splitlines()
-        pending_headings = len(headings)
-        found_header = False
-        for index, line in enumerate(lines):
-            if _HEADING_RE.match(line):
-                headings.append(line)
-            elif not found_header and (header := extract_fragment_header(line)):
-                if metadata:
-                    # A new tagged block supersedes a previous tagged section with no facts.
-                    del headings[:pending_headings]
-                metadata = header
-                found_header = True
-            else:
-                body = "\n".join([*headings, "\n".join(lines[index:]).strip()])
-                break
-        else:
-            # A heading or metadata comment alone is not a retrievable fact.
-            if not include_detached_headings:
-                headings.clear()
-            continue
-        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
-        fragments.append(
-            {
-                "id": digest,
-                "fragment": body,
-                "ts": metadata.get("ts", default_ts),
-                "tag": metadata.get("tag", _LEGACY_TAG),
-                "src": metadata.get("src", _UNKNOWN_SRC),
-                "fragment_order": len(fragments),
-                "char_len": len(body),
-            }
+    """Return heading-aware facts; IDs are SHA-256 of the normalized body, truncated to 16 hex."""
+    return [
+        segment.record
+        for segment in memory_fragment_layout(
+            text or "", default_ts=default_ts, include_detached_headings=include_detached_headings
         )
-        headings.clear()
-        metadata = {}
-    return fragments
+    ]
 
 
 class MemoryFactsSQLiteIndex:

@@ -9,7 +9,10 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from hahobot.agent.context import ContextBuilder
+from hahobot.agent.memory_models import RecalledMemoryItem, resolve_memory_audience
 from hahobot.agent.privacy import strip_private_message
+from hahobot.agent.response_runtime import ResponseRuntimeManager
+from hahobot.agent.tools.context import bind_tool_context, group_memory_session
 from hahobot.session.temporary import is_temporary_session_key
 from hahobot.utils.helpers import image_placeholder_text
 from hahobot.utils.helpers import (
@@ -38,6 +41,13 @@ class TurnDataRuntimeManager:
         """Warm runtime services and resolve per-turn history/memory context."""
         await self.loop._connect_mcp()
         temporary = is_temporary_session_key(state.key)
+        audience = resolve_memory_audience(
+            channel=state.channel,
+            chat_id=state.chat_id,
+            message_metadata=msg.metadata,
+            session_metadata=state.session.metadata,
+        )
+        bind_tool_context(group_memory_session, state.key if audience == "group" else None)
         if not temporary:
             await self.loop._run_preflight_token_consolidation(state.session)
         self.loop._set_tool_context(
@@ -55,7 +65,9 @@ class TurnDataRuntimeManager:
             else state.session.get_history(max_messages=0, include_timestamps=True)
         )
         memorix_context = (
-            "" if temporary else await self.loop._maybe_start_memorix_session(state.session)
+            ""
+            if temporary or audience == "group"
+            else await self.loop._maybe_start_memorix_session(state.session)
         )
         memory_scope = self.loop._memory_scope(
             state.session,
@@ -65,6 +77,8 @@ class TurnDataRuntimeManager:
             persona=state.persona,
             language=state.language,
             query=msg.content,
+            message_metadata=msg.metadata,
+            audience=audience,
         )
         memory_router = self.loop.memory_router
         memory_router.acquire_turn()
@@ -73,6 +87,37 @@ class TurnDataRuntimeManager:
         except BaseException:
             memory_router.release_turn()
             raise
+
+        seen_items: set[RecalledMemoryItem] = set()
+        shared_seen = False
+        shared_text = ResponseRuntimeManager.indented_system_data_block(
+            resolved_memory.external_block
+        )
+
+        def record_request(messages: list[dict[str, Any]]) -> None:
+            # Hooks may remove system context; preparation alone is not model dispatch.
+            nonlocal shared_seen
+            systems = [
+                m["content"]
+                for m in messages
+                if m.get("role") == "system" and isinstance(m.get("content"), str)
+            ]
+            for value in systems:
+                seen_items.update(resolved_memory.items_in_prompt(value))
+                _, marker, section = value.partition("# Shared Memory (Mem0)\n\n")
+                if marker and shared_text and shared_text in section.partition("\n\n---\n\n")[0]:
+                    shared_seen = True
+            state.session.metadata["last_memory_recall"] = {
+                "updated_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+                "persona": state.persona,
+                "audience": memory_scope.audience,
+                "source": resolved_memory.source
+                if shared_seen
+                else resolved_memory.source.split("+", 1)[0],
+                "shared_injected": shared_seen,
+                "items": [item.to_dict() for item in resolved_memory.items if item in seen_items],
+            }
+
         return self.loop._prepared_turn_context_type()(
             state=state,
             history=turn_history,
@@ -81,6 +126,7 @@ class TurnDataRuntimeManager:
             memory_context=resolved_memory.block,
             shared_memory_context=resolved_memory.external_block,
             memorix_context=memorix_context,
+            record_model_request=None if temporary else record_request,
         )
 
     def build_turn_messages(
@@ -105,6 +151,7 @@ class TurnDataRuntimeManager:
                         language=turn.state.language,
                         memory_context=turn.memory_context,
                         query=msg.content,
+                        audience=turn.memory_scope.audience,
                     ),
                 },
                 *turn.history,
@@ -126,6 +173,7 @@ class TurnDataRuntimeManager:
                 session_summary=turn.state.pending_summary,
                 memory_context=turn.memory_context,
                 query=msg.content,
+                audience=turn.memory_scope.audience,
             )
         self.loop._append_untrusted_system_section(
             messages,

@@ -100,6 +100,7 @@ async def test_on_group_message_routes_to_group_chat_id() -> None:
     msg = await channel.bus.consume_inbound()
     assert msg.sender_id == "user1"
     assert msg.chat_id == "group123"
+    assert msg.metadata["is_group"] is True
 
 
 @pytest.mark.asyncio

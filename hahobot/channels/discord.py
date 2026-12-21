@@ -110,6 +110,9 @@ if DISCORD_AVAILABLE:
                 content=command_text,
                 metadata={
                     "interaction_id": str(interaction.id),
+                    "is_group": interaction.guild_id is not None
+                    or getattr(getattr(interaction, "channel", None), "type", None)
+                    != discord.ChannelType.private,
                     "guild_id": str(interaction.guild_id) if interaction.guild_id else None,
                     "is_slash_command": True,
                 },
@@ -574,7 +577,7 @@ class DiscordChannel(BaseChannel):
         return "\n".join(part for part in content_parts if part) or "[empty message]"
 
     @staticmethod
-    def _build_inbound_metadata(message: discord.Message) -> dict[str, str | None]:
+    def _build_inbound_metadata(message: discord.Message) -> dict[str, Any]:
         """Build metadata for inbound Discord messages."""
         reply_to = (
             str(message.reference.message_id)
@@ -584,6 +587,8 @@ class DiscordChannel(BaseChannel):
         return {
             "message_id": str(message.id),
             "guild_id": str(message.guild.id) if message.guild else None,
+            "is_group": message.guild is not None
+            or getattr(message.channel, "type", None) != discord.ChannelType.private,
             "reply_to": reply_to,
         }
 

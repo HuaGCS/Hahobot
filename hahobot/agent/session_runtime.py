@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
 from hahobot.agent.i18n import DEFAULT_LANGUAGE, resolve_language
-from hahobot.agent.memory_models import MemoryCommitRequest, MemoryScope
+from hahobot.agent.memory_models import (
+    MemoryAudience,
+    MemoryCommitRequest,
+    MemoryScope,
+    resolve_memory_audience,
+)
 from hahobot.session.temporary import is_temporary_session_key
 
 if TYPE_CHECKING:
@@ -56,8 +62,16 @@ class SessionRuntimeManager:
         persona: str | None = None,
         language: str | None = None,
         query: str | None = None,
+        message_metadata: Mapping[str, Any] | None = None,
+        audience: MemoryAudience | None = None,
     ) -> MemoryScope:
         """Build the normalized scope used by memory backends."""
+        resolved_audience = audience or resolve_memory_audience(
+            channel=channel,
+            chat_id=chat_id,
+            message_metadata=message_metadata,
+            session_metadata=session.metadata,
+        )
         return MemoryScope(
             workspace=self.loop.workspace,
             session_key=session.key,
@@ -67,6 +81,7 @@ class SessionRuntimeManager:
             persona=persona or self.get_session_persona(session),
             language=language or self.get_session_language(session),
             query=query,
+            audience=resolved_audience,
         )
 
     async def commit_memory_turn(
@@ -126,9 +141,16 @@ class SessionRuntimeManager:
         key: str,
         channel: str,
         chat_id: str,
+        message_metadata: Mapping[str, Any] | None = None,
     ) -> _SessionTurnState:
         """Resolve the active session and its persona/language metadata."""
         session = self.loop.sessions.get_or_create(key)
+        session.metadata["audience"] = resolve_memory_audience(
+            channel=channel,
+            chat_id=chat_id,
+            message_metadata=message_metadata,
+            session_metadata=session.metadata,
+        )
         restored = self.loop._restore_runtime_checkpoint(session)
         restored = self.loop._restore_pending_user_turn(session) or restored
         if restored:

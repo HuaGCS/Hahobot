@@ -23,7 +23,7 @@ from hahobot.agent.memory_facts_sqlite import (
     MemoryFactsSQLiteIndex,
     parse_memory_fragments,
 )
-from hahobot.agent.memory_models import MemoryScope, ResolvedMemoryContext
+from hahobot.agent.memory_models import MemoryScope, RecalledMemoryItem, ResolvedMemoryContext
 from hahobot.agent.personas import persona_workspace
 
 
@@ -46,9 +46,13 @@ class SQLiteUserMemoryBackend(UserMemoryBackend):
         self._max_fragment_chars = max(0, int(max_fragment_chars))
 
     async def resolve_context(self, scope: MemoryScope) -> ResolvedMemoryContext:
+        if scope.audience == "group":
+            return ResolvedMemoryContext(block="", source="sqlite")
         return await read_local_context(self._read_context, scope)
 
     def _read_context(self, scope: MemoryScope) -> ResolvedMemoryContext:
+        if scope.audience == "group":
+            return ResolvedMemoryContext(block="", source="sqlite")
         workspace = persona_workspace(scope.workspace, scope.persona)
         store = MemoryStore(workspace, root_workspace=scope.workspace)
         try:
@@ -73,26 +77,44 @@ class SQLiteUserMemoryBackend(UserMemoryBackend):
             logger.exception("SQLite user memory index lookup failed; returning empty context")
             return ResolvedMemoryContext(block="", source="sqlite")
 
-        block = self._format_block(results)
-        return ResolvedMemoryContext(block=block, source="sqlite")
+        block, included = self._format_block_with_items(results)
+        return ResolvedMemoryContext(block=block, source="sqlite", items=included)
 
     def _format_block(self, results: list[dict[str, Any]]) -> str:
+        block, _ = self._format_block_with_items(results)
+        return block
+
+    def _format_block_with_items(
+        self, results: list[dict[str, Any]]
+    ) -> tuple[str, tuple[RecalledMemoryItem, ...]]:
         if not results:
-            return ""
+            return "", ()
         lines = ["## Long-term Memory"]
+        included: list[RecalledMemoryItem] = []
         total = len(lines[0])
         for row in results:
             fragment = row.get("fragment") or ""
             if not fragment.strip():
                 continue
             if self._max_fragment_chars and len(fragment) > self._max_fragment_chars:
-                fragment = fragment[: self._max_fragment_chars - 3].rstrip() + "..."
+                fragment = (
+                    fragment[: self._max_fragment_chars - 3].rstrip() + "..."
+                    if self._max_fragment_chars > 3
+                    else fragment[: self._max_fragment_chars]
+                )
             line = f"- {fragment}"
             if self._max_context_chars and total + len(line) + 1 > self._max_context_chars:
                 break
             lines.append(line)
+            included.append(
+                RecalledMemoryItem.from_fragment(
+                    {**row, "fragment": fragment}, source="sqlite", rendered=line
+                )
+            )
             total += len(line) + 1
-        return "\n".join(lines) if len(lines) > 1 else ""
+        if len(lines) <= 1:
+            return "", ()
+        return "\n".join(lines), tuple(included)
 
 
 def _persona_workspace_for(scope: MemoryScope) -> Path:

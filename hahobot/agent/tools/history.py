@@ -9,7 +9,7 @@ from typing import Any
 from hahobot.agent.history_archive import HistoryArchiveStore, content_to_text
 from hahobot.agent.history_dates import InvalidHistoryDateError, entry_datetime
 from hahobot.agent.tools.base import Tool
-from hahobot.agent.tools.context import bind_tool_context
+from hahobot.agent.tools.context import bind_tool_context, group_memory_session
 
 
 class _HistoryTool(Tool):
@@ -115,6 +115,10 @@ class HistorySearchTool(_HistoryTool):
     ) -> str:
         if session_key is None:
             session_key = kwargs.get("sessionKey")
+        if group := group_memory_session.get():
+            if session_key and session_key != group:
+                return "Error: Group archive search is limited to the current conversation."
+            session_key = group
         if file is None:
             file = kwargs.get("path") or kwargs.get("filePath")
         if type is None:
@@ -206,11 +210,14 @@ class HistoryTimelineTool(_HistoryTool):
         if file is None:
             file = kwargs.get("path") or kwargs.get("filePath")
         store = self._store()
+        group = group_memory_session.get()
         anchor_entry = None
         if anchor:
             loaded = store.load_entry(anchor)
             if isinstance(loaded, dict) and isinstance(loaded.get("entry"), dict):
                 anchor_entry = loaded["entry"]
+            if group and (not anchor_entry or anchor_entry.get("sessionKey") != group):
+                return "Error: Archive id not found in this conversation."
 
         search_query = query or ""
         if anchor_entry and not search_query and not file:
@@ -222,6 +229,7 @@ class HistoryTimelineTool(_HistoryTool):
         entries = store.search(
             query=search_query,
             limit=max(1, min(limit, 20)),
+            session_key=group,
             preferred_session_key=self._current_session_key(),
             file=file,
         )
@@ -292,6 +300,12 @@ class HistoryExpandTool(_HistoryTool):
         if "maxMessages" in kwargs and "max_messages" not in kwargs:
             max_messages = kwargs["maxMessages"]
         record = self._store().load_entry(id)
+        if group := group_memory_session.get():
+            if (
+                not isinstance(record, dict)
+                or (record.get("entry") or {}).get("sessionKey") != group
+            ):
+                return "Error: Archive id not found in this conversation."
         if record is None:
             return f'Error: Archived history id not found: "{id}"'
         if isinstance(record, dict) and record.get("error"):

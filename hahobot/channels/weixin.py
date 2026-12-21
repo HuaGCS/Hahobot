@@ -792,7 +792,7 @@ class WeixinChannel(BaseChannel):
                 chat_id=from_user_id,
                 content=content,
                 media=media_paths or None,
-                metadata={"message_id": msg_id},
+                metadata={"message_id": msg_id, "is_group": from_user_id.endswith("@chatroom")},
             )
         finally:
             if not published and typing_task is not None:

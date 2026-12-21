@@ -265,6 +265,9 @@ class MatrixChannel(BaseChannel):
         self.client: AsyncClient | None = None
         self._sync_task: asyncio.Task | None = None
         self._typing_tasks: dict[str, asyncio.Task] = {}
+        self._direct_peers: set[tuple[str, str]] = set()
+        self._direct_invites: dict[str, str] = {}
+        self._direct_invites_path: Path | None = None
         self._restrict_to_workspace = restrict_to_workspace
         self._workspace = Path(workspace).expanduser() if workspace is not None else None
         self._server_upload_limit_bytes: int | None = None
@@ -300,6 +303,8 @@ class MatrixChannel(BaseChannel):
         store_path.mkdir(parents=True, exist_ok=True)
         self.store_path = store_path
         self.session_path = store_path / "session.json"
+        self._direct_invites_path = store_path / "direct-invites.json"
+        self._load_direct_invites()
 
         self.client = AsyncClient(
             homeserver=self.config.homeserver,
@@ -367,6 +372,15 @@ class MatrixChannel(BaseChannel):
             )
             return
 
+        # Incremental sync may start after the last m.direct event. Load the account
+        # mapping before delivering the first message; a missing mapping fails closed.
+        self._direct_peers.clear()
+        try:
+            async with asyncio.timeout(5):
+                rooms = await self.client.list_direct_rooms()
+            self._set_direct_rooms(getattr(rooms, "rooms", None))
+        except Exception:
+            logger.warning("Matrix direct-room mapping unavailable")
         await self._sync_loop()
 
     async def stop(self) -> None:
@@ -767,6 +781,9 @@ class MatrixChannel(BaseChannel):
 
     async def _on_sync_invite_fallback(self, response: SyncResponse) -> None:
         """Retry an allowed invite found in the same sync response."""
+        for event in getattr(response, "account_data_events", ()):
+            if getattr(event, "type", None) == "m.direct":
+                self._set_direct_rooms(event.content)
         rooms = getattr(response, "rooms", None)
         invites = getattr(rooms, "invite", None)
         if not invites:
@@ -780,7 +797,63 @@ class MatrixChannel(BaseChannel):
 
     async def _on_room_invite(self, room: MatrixRoom, event: InviteEvent) -> None:
         if self.is_allowed(event.sender):
+            if (
+                getattr(event, "membership", None) == "invite"
+                and getattr(event, "state_key", None) == self.config.user_id
+                and getattr(event, "content", {}).get("is_direct") is True
+            ):
+                self._remember_direct_invite(room.room_id, event.sender)
             await self._join_room_safe(room.room_id)
+
+    def _load_direct_invites(self) -> None:
+        """Homeservers need not mirror the inviter's is_direct flag into our m.direct."""
+        self._direct_invites = {}
+        if self._direct_invites_path is None:
+            return
+        try:
+            data = json.loads(self._direct_invites_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(data, dict)
+                and data.get("homeserver") == self.config.homeserver
+                and data.get("user_id") == self.config.user_id
+                and isinstance(data.get("rooms"), dict)
+            ):
+                self._direct_invites = {
+                    room: peer for room, peer in data["rooms"].items() if isinstance(peer, str)
+                }
+        except FileNotFoundError:
+            pass
+        except (ValueError, OSError):
+            logger.warning("Matrix direct invite history unavailable")
+
+    def _remember_direct_invite(self, room_id: str, peer: str) -> None:
+        if self._direct_invites.get(room_id) == peer:
+            return
+        self._direct_invites[room_id] = peer
+        if self._direct_invites_path is not None:
+            try:
+                _write_text_atomic(
+                    self._direct_invites_path,
+                    json.dumps(
+                        {
+                            "homeserver": self.config.homeserver,
+                            "user_id": self.config.user_id,
+                            "rooms": self._direct_invites,
+                        }
+                    ),
+                    mode_mask=0o600,
+                )
+            except OSError:
+                logger.warning("Could not persist Matrix direct invite history")
+
+    def _set_direct_rooms(self, rooms: Any) -> None:
+        self._direct_peers = {
+            (room_id, peer)
+            for peer, room_ids in (rooms.items() if isinstance(rooms, dict) else ())
+            if isinstance(peer, str) and isinstance(room_ids, list)
+            for room_id in room_ids
+            if isinstance(room_id, str)
+        }
 
     def _is_direct_room(self, room: MatrixRoom) -> bool:
         count = getattr(room, "member_count", None)
@@ -1004,7 +1077,19 @@ class MatrixChannel(BaseChannel):
 
     def _base_metadata(self, room: MatrixRoom, event: RoomMessage) -> dict[str, Any]:
         """Build common metadata for text and media handlers."""
-        meta: dict[str, Any] = {"room": getattr(room, "display_name", room.room_id)}
+        private = (
+            (
+                (room.room_id, event.sender) in self._direct_peers
+                or self._direct_invites.get(room.room_id) == event.sender
+            )
+            and getattr(room, "member_count", None) == 2
+            and getattr(room, "join_rule", None) == "invite"
+            and getattr(room, "history_visibility", None) != "world_readable"
+        )
+        meta: dict[str, Any] = {
+            "room": getattr(room, "display_name", room.room_id),
+            "is_group": not private,
+        }
         if isinstance(eid := getattr(event, "event_id", None), str) and eid:
             meta["event_id"] = eid
         if thread := self._thread_metadata(event):

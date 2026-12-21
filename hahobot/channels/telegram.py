@@ -44,6 +44,7 @@ from hahobot.bus.queue import MessageBus
 from hahobot.channels.base import BaseChannel, RateLimitedSendError
 from hahobot.channels.streaming import StreamBufferMixin, StreamBuffers, stream_buffer_key
 from hahobot.command.catalog import (
+    SHARED_MEMORY_BACKFILL_CAPABILITY,
     normalize_telegram_command_text,
     telegram_forwardable_commands,
     telegram_menu_specs,
@@ -447,7 +448,9 @@ class TelegramChannel(BaseChannel):
         capabilities: Collection[str] | None = None,
     ) -> list[BotCommand]:
         """Build localized command menu entries."""
-        labels = telegram_command_descriptions(language)
+        labels = dict(telegram_command_descriptions(language))
+        if capabilities is None or SHARED_MEMORY_BACKFILL_CAPABILITY in capabilities:
+            labels["memory"] = labels["memory_with_backfill"]
         commands = [BotCommand("start", labels["start"])]
         commands.extend(
             BotCommand(spec.telegram_name(), labels[spec.telegram_name()])
@@ -1404,12 +1407,12 @@ class TelegramChannel(BaseChannel):
         return f"{sid}|{user.username}" if user.username else sid
 
     @staticmethod
-    def _derive_topic_session_key(message) -> str | None:
+    def _derive_topic_session_key(message, channel: str = "telegram") -> str | None:
         """Derive topic-scoped session key for Telegram chats with threads."""
         message_thread_id = getattr(message, "message_thread_id", None)
         if message_thread_id is None:
             return None
-        return f"telegram:{message.chat_id}:topic:{message_thread_id}"
+        return f"{channel}:{message.chat_id}:topic:{message_thread_id}"
 
     @staticmethod
     def _build_message_metadata(message, user) -> dict:
@@ -1605,7 +1608,7 @@ class TelegramChannel(BaseChannel):
             chat_id=str(message.chat_id),
             content=content,
             metadata=self._build_message_metadata(message, user),
-            session_key=self._derive_topic_session_key(message),
+            session_key=self._derive_topic_session_key(message, self.name),
         )
 
     async def _on_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1671,7 +1674,7 @@ class TelegramChannel(BaseChannel):
 
         str_chat_id = str(chat_id)
         metadata = self._build_message_metadata(message, user)
-        session_key = self._derive_topic_session_key(message)
+        session_key = self._derive_topic_session_key(message, self.name)
 
         # Telegram media groups: buffer briefly, forward as one aggregated turn.
         if media_group_id := getattr(message, "media_group_id", None):
@@ -1911,7 +1914,9 @@ class TelegramChannel(BaseChannel):
                 "first_name": user.first_name,
                 **({"language_code": language_code} if isinstance(language_code, str) else {}),
                 "is_callback": True,
+                "is_group": str(chat_id).startswith("-"),
             },
+            session_key=self._derive_topic_session_key(query.message, self.name),
         )
         if accepted:
             self._start_typing(str(chat_id))

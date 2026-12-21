@@ -853,7 +853,7 @@ class MochatChannel(BaseChannel):
         if not entries:
             return
         last = entries[-1]
-        is_group = bool(last.group_id)
+        is_group = target_kind == "panel" or any(entry.group_id for entry in entries)
         body = build_buffered_body(entries, is_group) or "[empty message]"
         await self._handle_message(
             sender_id=last.author,

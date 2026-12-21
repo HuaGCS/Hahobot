@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from hahobot.agent.mcp_runtime import MCPRuntime
+from hahobot.agent.tools.context import group_memory_session
 
 if TYPE_CHECKING:
     from hahobot.agent.loop import AgentLoop
@@ -41,7 +42,11 @@ class MCPFacadeRuntimeManager:
     def runtime_skill_names(self) -> list[str]:
         """Return runtime-activated skills inferred from connected tools."""
         skill_names: list[str] = []
-        if self.has_memorix_tools() and "memorix" not in set(self.loop._disabled_skills):
+        if (
+            not group_memory_session.get()
+            and self.has_memorix_tools()
+            and "memorix" not in set(self.loop._disabled_skills)
+        ):
             skill_names.append("memorix")
         return skill_names
 

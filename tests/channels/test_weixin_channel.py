@@ -95,12 +95,13 @@ def test_save_and_load_state_persists_context_tokens(tmp_path, existing) -> None
 
 
 @pytest.mark.asyncio
-async def test_process_message_deduplicates_inbound_ids() -> None:
+@pytest.mark.parametrize(("peer", "group"), [("wx-user", False), ("room@chatroom", True)])
+async def test_process_message_deduplicates_inbound_ids(peer, group) -> None:
     channel, bus = _make_channel()
     msg = {
         "message_type": 1,
         "message_id": "m1",
-        "from_user_id": "wx-user",
+        "from_user_id": peer,
         "context_token": "ctx-1",
         "item_list": [
             {"type": ITEM_TEXT, "text_item": {"text": "hello"}},
@@ -111,8 +112,9 @@ async def test_process_message_deduplicates_inbound_ids() -> None:
     first = await asyncio.wait_for(bus.consume_inbound(), timeout=1.0)
     await channel._process_message(msg)
 
-    assert first.sender_id == "wx-user"
-    assert first.chat_id == "wx-user"
+    assert first.sender_id == peer
+    assert first.chat_id == peer
+    assert first.metadata["is_group"] is group
     assert first.content == "hello"
     assert bus.inbound_size == 0
 

@@ -6,6 +6,9 @@ from contextvars import ContextVar, Token
 from typing import Any, TypeVar
 
 _T = TypeVar("_T")
+# A spawned task inherits its originating chat. Nested direct calls rebind this inside
+# tool_context_scope so a private call cannot change its parent group's permissions.
+group_memory_session: ContextVar[str | None] = ContextVar("group_memory_session", default=None)
 _bindings: ContextVar[dict[ContextVar[Any], Token[Any]] | None] = ContextVar(
     "tool_binding_tokens", default=None
 )

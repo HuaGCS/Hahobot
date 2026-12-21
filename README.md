@@ -568,6 +568,10 @@ also used automatically as a fallback when the SQLite backend returns empty or r
 Both backends run local reads in a bounded worker pool, so a busy SQLite database can wait
 while the gateway handles other conversations.
 
+In a private chat, `/memory inspect` (or `/memory`) shows local fact fragments supplied to the model on the last recorded turn. `/memory list [tag]` lists stored facts for the active persona. Use `/memory replace <id> <fact>` or `/memory forget <id>` to change its local `MEMORY.md`. The next turn retrieves the updated facts. A prior receipt, transcript, Git version or separately synced Mem0 record can still contain the old text. Temporary chats cannot change persistent memory.
+
+Group turns keep persona identity and their own conversation history. Private relationship/profile/insight files, long-term facts, pending Dream history and shared memory are excluded from group recall. Group compaction retains a session-scoped archive without adding private persona facts. Matrix rooms that change audience get separate direct and group histories. Older Matrix transcripts without a trustworthy audience stay on disk for local inspection. Telegram and Slack thread keys include the configured channel instance. This is a memory and conversation policy within a trusted instance; operators still control access to general workspace tools.
+
 ### Optional shared memory: Mem0
 
 `memory.shared` adds a cross-device Mem0 layer without replacing any local memory behavior. The

@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
-from hahobot.agent.memory_facts_sqlite import extract_fragment_header, parse_memory_fragments
+from hahobot.agent.memory_facts_sqlite import (
+    MemoryFragment,
+    extract_fragment_header,
+    memory_fragment_layout,
+    parse_memory_fragments,
+)
 from hahobot.agent.personas import (
     DEFAULT_PERSONA,
     PERSONAS_DIRNAME,
@@ -473,6 +478,132 @@ class MemoryStore:
         """Backward-compatible alias for older callers."""
         return self.read_memory()
 
+    def _memory_snapshot(self) -> tuple[str, str]:
+        """Read bytes and mtime from the same revision, preserving original newline sequences."""
+        self._validate_persona_workspace()
+        if self.memory_file.resolve() != self.memory_file:
+            raise ValueError("Cannot access a redirected memory file.")
+        if self.memory_file.exists() and not self.memory_file.is_file():
+            raise ValueError("Expected a regular memory file.")
+        try:
+            with self.memory_file.open(encoding="utf-8", newline="") as handle:
+                mtime = os.fstat(handle.fileno()).st_mtime
+                return handle.read(), datetime.fromtimestamp(mtime).strftime("%Y-%m-%dT%H:%M")
+        except FileNotFoundError:
+            return "", ""
+
+    def list_memory_fragments(self) -> list[dict[str, Any]]:
+        raw, stamp = self._memory_snapshot()
+        return parse_memory_fragments(raw, default_ts=stamp)
+
+    @staticmethod
+    def _locate_fragment(fragments: list[MemoryFragment], prefix: str) -> int:
+        prefix = prefix.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{4,16}", prefix):
+            raise ValueError("Fragment ID must be 4-16 hexadecimal characters.")
+        matches = [i for i, item in enumerate(fragments) if item.record["id"].startswith(prefix)]
+        if not matches:
+            raise LookupError(f"No memory fragment matches ID prefix {prefix!r}.")
+        if len(matches) > 1:
+            raise ValueError(f"Fragment ID {prefix!r} matches multiple entries.")
+        return matches[0]
+
+    def forget_memory_fragment(self, fragment_id_prefix: str) -> dict[str, Any]:
+        """Forget one unique fact and remove its metadata; retain a still-used section heading."""
+        return self._edit_memory_fragment(fragment_id_prefix, None)
+
+    def replace_memory_fragment(
+        self,
+        fragment_id_prefix: str,
+        new_content: str,
+        *,
+        max_chars: int = _MEMORY_APPEND_MAX_CHARS,
+    ) -> dict[str, Any]:
+        """Replace a single fact, retaining its tag and making the user the new source."""
+        cleaned = strip_private_text((new_content or "").strip()).strip()
+        if not cleaned or len(cleaned) > max_chars:
+            raise ValueError(f"Replacement must contain 1-{max_chars} characters.")
+        return self._edit_memory_fragment(fragment_id_prefix, cleaned)
+
+    def _edit_memory_fragment(self, prefix: str, replacement: str | None) -> dict[str, Any]:
+        with persona_write_lock(self.workspace):
+            raw, stamp = self._memory_snapshot()
+            fragments = list(memory_fragment_layout(raw, default_ts=stamp))
+            index = self._locate_fragment(fragments, prefix)
+            target = fragments[index]
+            next_item = fragments[index + 1] if index + 1 < len(fragments) else None
+            if replacement is None:
+                keep_heading = bool(next_item and not next_item.headings)
+                updated = target.remove_from(raw, keep_heading=keep_heading)
+                action = "forget"
+            else:
+                updated = target.replace_in(
+                    raw, replacement, timestamp=datetime.now().strftime("%Y-%m-%dT%H:%M")
+                )
+                action = "replace"
+            edited = parse_memory_fragments(updated, default_ts=stamp)
+            if len(edited) != len(fragments) - (replacement is None):
+                raise ValueError("Edit would change the boundaries of another memory fragment.")
+            if replacement is None and next_item:
+                # Deleting the separator for an earlier empty section must never silently
+                # reassign its provenance to a surviving, unrelated fact.
+                next_row = next_item.record
+                headings = target.headings if keep_heading else ()
+                expected = "\n".join((*headings, next_row["fragment"]))
+                successor = edited[index]
+                if (
+                    successor["fragment"] != expected
+                    or successor["id"] == target.record["id"]
+                    or any(successor[k] != next_row[k] for k in ("ts", "tag", "src"))
+                ):
+                    updated = target.remove_preserving_successor(raw, next_item)
+                    repaired = parse_memory_fragments(updated, default_ts=stamp)
+                    if len(repaired) != len(edited) or any(
+                        repaired[index][k] != next_row[k] for k in ("id", "ts", "tag", "src")
+                    ):
+                        raise ValueError("Cannot isolate this fragment's section metadata.")
+            if replacement is not None:
+                new = edited[index]
+                if new["src"] != "user" or any(
+                    row["id"] == new["id"] for i, row in enumerate(edited) if i != index
+                ):
+                    raise ValueError(
+                        "Replacement must produce one uniquely identifiable user fact."
+                    )
+
+            # On first edit the baseline must precede the write; otherwise restore would
+            # only see the corrected bytes. Limit audit commits to this persona's MEMORY.md.
+            git = self._git
+            git.init(bootstrap_unborn=True)
+            if not git.is_initialized():
+                raise OSError("Cannot initialize memory version history.")
+            git.auto_commit(
+                "memory: snapshot before user correction", paths=["memory/MEMORY.md"], strict=True
+            )
+            if (
+                self.memory_file.resolve() != self.memory_file
+                or self.memory_file.read_bytes() != raw.encode("utf-8")
+            ):
+                raise ValueError("Memory changed during the edit. List the fragments again.")
+            _write_text_atomic(self.memory_file, updated, newline="")
+            try:
+                sha = git.auto_commit(
+                    f"memory: {action} {target.record['id'][:8]}",
+                    paths=["memory/MEMORY.md"],
+                    strict=True,
+                )
+            except Exception:
+                # External editors may not participate in the persona lock.
+                if (
+                    self.memory_file.resolve() == self.memory_file
+                    and self.memory_file.read_bytes() == updated.encode("utf-8")
+                ):
+                    _write_text_atomic(self.memory_file, raw, newline="")
+                raise
+            if replacement is None:
+                return {**target.record, "commit": sha}
+            return {"old": target.record, "new": edited[index], "commit": sha}
+
     # -- SOUL.md -------------------------------------------------------------
 
     def read_soul(self) -> str:
@@ -770,9 +901,11 @@ class MemoryStore:
         messages: list[dict],
         provider: LLMProvider,
         model: str,
+        *,
+        include_private_memory: bool = True,
     ) -> dict[str, Any] | None:
         """Generate a projection without modifying any files."""
-        current_memory = self.read_long_term()
+        current_memory = self.read_long_term() if include_private_memory else ""
         prompt = f"""Process this conversation and call the save_memory tool with your consolidation.
 
 Write `history_entry` summarizing what happened. In `new_facts`, list ONLY durable facts newly

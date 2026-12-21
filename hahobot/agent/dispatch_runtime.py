@@ -13,6 +13,7 @@ from loguru import logger
 
 from hahobot.agent.hook_bridge import ExternalHookBridgeBlocked
 from hahobot.agent.i18n import text
+from hahobot.agent.memory_models import is_group_memory_turn
 from hahobot.bus.events import OutboundMessage
 
 if TYPE_CHECKING:
@@ -37,8 +38,10 @@ class DispatchRuntimeManager:
         command, _, args = msg.content.strip().partition(" ")
         target = None
         if msg.channel != "system" and command.lower() == "/compact":
-            target = self.loop._workspace_commands.compact_target(msg, key, args)
-            keys.add(target)
+            requested = self.loop._workspace_commands.compact_target(msg, key, args)
+            if requested == key or not is_group_memory_turn(msg):
+                target = requested
+                keys.add(target)
         async with AsyncExitStack() as stack:
             for session_key in sorted(keys):
                 await stack.enter_async_context(self.loop.sessions.get_turn_lock(session_key))
@@ -152,7 +155,8 @@ class DispatchRuntimeManager:
 
     async def handle_stop(self, msg: InboundMessage) -> OutboundMessage | None:
         """Cancel all active tasks and subagents for the session."""
-        msg = self.loop._normalize_session_message(msg)
+        if msg.session_key_override is None:
+            msg = self.loop._normalize_session_message(msg)
         self.loop.exec_approval_store.clear_session(msg.session_key)
         tasks = self.loop._active_tasks.pop(msg.session_key, [])
         cancelled = sum(1 for task in tasks if not task.done() and task.cancel())

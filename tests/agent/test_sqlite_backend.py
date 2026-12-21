@@ -273,17 +273,17 @@ async def test_cancelled_lookup_holds_worker_and_persona_permits_until_it_exits(
 
 
 async def test_router_file_fallback_also_reads_off_loop(tmp_path: Path, monkeypatch) -> None:
-    from hahobot.agent.memory_store import MemoryStore
-
     _seed_memory(tmp_path, "default", "stored fact")
     loop_thread = threading.get_ident()
-    read = MemoryStore.get_memory_context
+    read = FileUserMemoryBackend._read_context
+    threads = []
 
-    def check_worker(store):
-        assert threading.get_ident() != loop_thread
-        return read(store)
+    def check_worker(scope):
+        threads.append(threading.get_ident())
+        return read(scope)
 
-    monkeypatch.setattr(MemoryStore, "get_memory_context", check_worker)
+    monkeypatch.setattr(FileUserMemoryBackend, "_read_context", staticmethod(check_worker))
     router = MemoryRouter(SQLiteUserMemoryBackend(), fallback_backend=FileUserMemoryBackend())
     result = await router.prepare_context(_scope(tmp_path, query="missing"))
     assert result.source == "file" and "stored fact" in result.block
+    assert len(threads) == 1 and threads[0] != loop_thread

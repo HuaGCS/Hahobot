@@ -9,13 +9,19 @@ import os
 import threading
 import time
 from collections.abc import Callable, Iterable
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, TypeVar
 
 import regex as regex_engine
 
-from hahobot.agent.tools.filesystem import ListDirTool, _FsTool
+from hahobot.agent.tools.filesystem import (
+    ListDirTool,
+    _FsTool,
+    _group_private_root,
+    _is_private_workspace_path,
+)
 
 _DEFAULT_HEAD_LIMIT = 250
 _MAX_CONCURRENT_SEARCH_WORKERS = 4
@@ -196,7 +202,7 @@ class _SearchTool(_FsTool):
                 worker_slots.release()
                 done.set()
 
-        worker = threading.Thread(target=run, name=name, daemon=True)
+        worker = threading.Thread(target=copy_context().run, args=(run,), name=name, daemon=True)
         try:
             worker.start()
         except BaseException:
@@ -236,6 +242,7 @@ class _SearchTool(_FsTool):
                 yield root, False
             return
 
+        private_root = _group_private_root(self._workspace)
         pending = [root]
         while pending:
             budget.checkpoint()
@@ -264,6 +271,8 @@ class _SearchTool(_FsTool):
                         if not (is_display_dir or is_display_file):
                             continue
                         if is_display_dir and raw_entry.name in self._IGNORE_DIRS:
+                            continue
+                        if _is_private_workspace_path(Path(raw_entry.path), private_root):
                             continue
                         children.append((Path(raw_entry.path), is_display_dir, is_real_dir))
             except OSError:

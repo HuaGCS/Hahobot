@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from hahobot.agent.i18n import text
+from hahobot.agent.memory_models import is_group_memory_turn
 from hahobot.bus.events import InboundMessage, OutboundMessage
 from hahobot.cli.repo_inspector import (
     inspect_repo_diff,
@@ -156,6 +157,20 @@ class WorkspaceCommandHandler:
         current_key = session.key
         origin_key = self._origin_session_key(msg)
 
+        if is_group_memory_turn(msg, session):
+            language = self.loop._get_session_language(session)
+            # Group metadata and exports must never enumerate or open other chats.
+            if action == "list":
+                keys = sorted(
+                    key
+                    for key in self._existing_session_keys() | {current_key}
+                    if key == origin_key or key.startswith(f"{origin_key}:session:")
+                )
+                return self._response(msg, "\n".join(keys), render_as="text")
+            if action in {"show", "export", "use", "new"} and value:
+                target = self._resolve_lookup_session_key(origin_key, current_key, value)
+                if target != origin_key and not target.startswith(f"{origin_key}:session:"):
+                    return self._response(msg, text(language, "memory_group_restricted"))
         if action in {"current", "now"}:
             lines = [f"Current session: {current_key}"]
             route = self.loop.get_session_route(origin_key)
@@ -333,6 +348,10 @@ class WorkspaceCommandHandler:
         """Handle `/compact [key]` commands."""
         locked_target = self.loop._dispatch_runtime_manager().compact_target.get()
         target = locked_target or self.compact_target(msg, session.key, args)
+        if target != session.key and is_group_memory_turn(msg, session):
+            return self._response(
+                msg, text(self.loop._get_session_language(session), "memory_group_restricted")
+            )
         if target != session.key and target not in self._existing_session_keys():
             return self._response(
                 msg,

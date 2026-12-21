@@ -49,7 +49,9 @@ async def test_group_sender_acl_protects_welcome_download_and_reply_frame(monkey
     channel._client.reply_welcome.assert_awaited_once()
     assert (tmp_path / "note.txt").read_bytes() == b"attachment"
     assert channel._chat_frames["member"] is frame
-    assert channel.bus.inbound.get_nowait().sender_id == "member"
+    inbound = channel.bus.inbound.get_nowait()
+    assert inbound.sender_id == "member"
+    assert inbound.metadata["chat_type"] == "group"
 
 
 @pytest.mark.asyncio

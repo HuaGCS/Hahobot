@@ -169,7 +169,7 @@ class SlackChannel(BaseChannel):
         if not sender_id or not chat_id:
             return
 
-        channel_type = event.get("channel_type") or ""
+        channel_type = event.get("channel_type") or ("im" if chat_id.startswith("D") else "")
 
         if not self._is_allowed(sender_id, chat_id, channel_type):
             return
@@ -183,7 +183,9 @@ class SlackChannel(BaseChannel):
         if self.config.reply_in_thread and not thread_ts:
             thread_ts = event.get("ts")
         # Thread-scoped session key for channel/group messages
-        session_key = f"slack:{chat_id}:{thread_ts}" if thread_ts and channel_type != "im" else None
+        session_key = (
+            f"{self.name}:{chat_id}:{thread_ts}" if thread_ts and channel_type != "im" else None
+        )
 
         try:
             accepted = await self._handle_message(
@@ -191,6 +193,7 @@ class SlackChannel(BaseChannel):
                 chat_id=chat_id,
                 content=text,
                 metadata={
+                    "is_group": channel_type != "im",
                     "slack": {
                         "event": event,
                         "thread_ts": thread_ts,

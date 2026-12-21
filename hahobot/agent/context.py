@@ -89,28 +89,33 @@ class ContextBuilder:
         language: str | None = None,
         memory_context: str | None = None,
         query: str | None = None,
+        *,
+        audience: str = "private",
     ) -> str:
         """Build the system prompt from identity, bootstrap files, memory, and skills."""
         active_persona = self.resolve_persona(persona)
         active_language = resolve_language(language)
-        parts = [self._get_identity(active_persona, active_language)]
+        is_group = audience == "group"
+        parts = [self._get_identity(active_persona, active_language, group=is_group)]
 
-        bootstrap = self._load_bootstrap_files(active_persona)
+        bootstrap = self._load_bootstrap_files(active_persona, include_user_file=not is_group)
         if bootstrap:
             parts.append(bootstrap)
 
-        profile = self._read_persona_overlay_file(active_persona, self.PROFILE_FILE)
-        if profile:
-            parts.append(f"# User Profile\n\n{profile}")
+        if not is_group:
+            profile = self._read_persona_overlay_file(active_persona, self.PROFILE_FILE)
+            if profile:
+                parts.append(f"# User Profile\n\n{profile}")
 
-        insights = self._read_persona_overlay_file(active_persona, self.INSIGHTS_FILE)
-        if insights:
-            parts.append(f"# Collaboration Insights\n\n{insights}")
+            insights = self._read_persona_overlay_file(active_persona, self.INSIGHTS_FILE)
+            if insights:
+                parts.append(f"# Collaboration Insights\n\n{insights}")
 
-        store = self.memory_store(active_persona)
-        memory = store.get_memory_context() if memory_context is None else memory_context
-        if memory:
-            parts.append(f"# Memory\n\n{memory}")
+        if not is_group:
+            store = self.memory_store(active_persona)
+            memory = store.get_memory_context() if memory_context is None else memory_context
+            if memory:
+                parts.append(f"# Memory\n\n{memory}")
 
         active_content, skills_summary = self.skills.build_prompt_sections(skill_names, query=query)
         if active_content:
@@ -118,18 +123,19 @@ class ContextBuilder:
         if skills_summary:
             parts.append(render_template("agent/skills_section.md", skills_summary=skills_summary))
 
-        entries = store.read_unprocessed_history(since_cursor=store.get_last_dream_cursor())
-        if entries:
-            capped = entries[-self._MAX_RECENT_HISTORY :]
-            history_text = "\n".join(f"- [{e['timestamp']}] {e['content']}" for e in capped)
-            parts.append(
-                "# Recent History\n\n"
-                + truncate_text_to_tokens(history_text, self._MAX_HISTORY_TOKENS)
-            )
+        if not is_group:
+            entries = store.read_unprocessed_history(since_cursor=store.get_last_dream_cursor())
+            if entries:
+                capped = entries[-self._MAX_RECENT_HISTORY :]
+                history_text = "\n".join(f"- [{e['timestamp']}] {e['content']}" for e in capped)
+                parts.append(
+                    "# Recent History\n\n"
+                    + truncate_text_to_tokens(history_text, self._MAX_HISTORY_TOKENS)
+                )
 
         return "\n\n---\n\n".join(parts)
 
-    def _get_identity(self, persona: str, language: str) -> str:
+    def _get_identity(self, persona: str, language: str, *, group: bool = False) -> str:
         """Get the core identity section."""
         workspace_path = str(self.workspace.expanduser().resolve())
         active_workspace = persona_workspace(self.workspace, persona)
@@ -156,6 +162,12 @@ class ContextBuilder:
             f"`{workspace_path}/out`; point settings such as `mediaBaseUrl` at your own static "
             "file server for that directory."
         )
+        memory_policy = (
+            "- This is a group conversation. Use only this chat's history. Do not read, share or update private persona memory."
+            if group
+            else f"- Long-term memory: {persona_path}/memory/MEMORY.md (write important facts here)\n"
+            f"- History log: {persona_path}/memory/HISTORY.md (grep-searchable). Each entry starts with [YYYY-MM-DD HH:MM]."
+        )
 
         return f"""# hahobot 🐈
 
@@ -166,8 +178,7 @@ You are hahobot, a helpful AI assistant.
 
 ## Workspace
 Your workspace is at: {workspace_path}
-- Long-term memory: {persona_path}/memory/MEMORY.md (write important facts here)
-- History log: {persona_path}/memory/HISTORY.md (grep-searchable). Each entry starts with [YYYY-MM-DD HH:MM].
+{memory_policy}
 - Custom skills: {workspace_path}/skills/{{skill-name}}/SKILL.md
 - Put generated artifacts meant for delivery to the user under: {workspace_path}/out
 
@@ -247,10 +258,12 @@ IMPORTANT: To send files (images, documents, audio, video) to the user, you MUST
                 file_path = persona_file
         return file_path.read_text(encoding="utf-8") if file_path.exists() else ""
 
-    def _load_bootstrap_files(self, persona: str) -> str:
+    def _load_bootstrap_files(self, persona: str, *, include_user_file: bool = True) -> str:
         """Load all bootstrap files from workspace."""
         parts = []
         for filename in [*self.BOOTSTRAP_FILES, *self.OPTIONAL_PERSONA_FILES]:
+            if not include_user_file and filename == "USER.md":
+                continue
             if content := self._read_persona_overlay_file(persona, filename):
                 parts.append(f"## {filename}\n\n{content}")
 
@@ -272,6 +285,7 @@ IMPORTANT: To send files (images, documents, audio, video) to the user, you MUST
         query: str | None = None,
         *,
         current_content: str | list[dict[str, Any]] | None = None,
+        audience: str = "private",
     ) -> list[dict[str, Any]]:
         """Build the complete message list for an LLM call."""
         runtime_ctx = self._build_runtime_context(
@@ -302,6 +316,7 @@ IMPORTANT: To send files (images, documents, audio, video) to the user, you MUST
                     language=language,
                     memory_context=memory_context,
                     query=query or current_message,
+                    audience=audience,
                 ),
             },
             *history,

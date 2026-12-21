@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -42,7 +43,12 @@ class TurnRuntimeManager:
             with tool_context_scope():
                 self._start_message_tool_turn()
                 if msg.channel != "system":
-                    msg = self.loop._normalize_session_message(msg)
+                    if session_key is None:
+                        msg = self.loop._normalize_session_message(msg)
+                    elif msg.session_key != session_key:
+                        # The caller already owns this resolved session's lock. A
+                        # second route lookup could select a different transcript.
+                        msg = replace(msg, session_key_override=session_key)
 
                 if msg.channel == "system":
                     return await self._process_system_message(msg)
@@ -112,6 +118,7 @@ class TurnRuntimeManager:
             message_id=msg.metadata.get("message_id"),
             persona=turn.state.persona,
             sender_id=self.loop._exec_approval_sender_id(msg),
+            record_model_request=turn.record_model_request,
         )
         persisted_messages = self._save_turn_result(
             turn.state.session, inbound, all_msgs, len(messages)
@@ -156,6 +163,7 @@ class TurnRuntimeManager:
             key=session_key or msg.session_key,
             channel=msg.channel,
             chat_id=msg.chat_id,
+            message_metadata=msg.metadata,
         )
 
         slash_response = await self.loop._command_router.dispatch(
@@ -209,6 +217,7 @@ class TurnRuntimeManager:
             message_id=msg.metadata.get("message_id"),
             persona=turn.state.persona,
             sender_id=msg.sender_id,
+            record_model_request=turn.record_model_request,
         )
 
         final_content = self._normalized_final_content(final_content)

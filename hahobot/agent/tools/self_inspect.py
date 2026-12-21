@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from hahobot import __version__
 from hahobot.agent.tools.base import Tool, tool_parameters
-from hahobot.agent.tools.context import bind_tool_context
+from hahobot.agent.tools.context import bind_tool_context, group_memory_session
 from hahobot.agent.tools.schema import StringSchema, tool_parameters_schema
 from hahobot.agent.working_checkpoint import normalize_working_checkpoint
 
@@ -110,8 +110,12 @@ class SelfInspectTool(Tool):
 
     def _subagents_snapshot(self) -> dict[str, Any]:
         current_session = self._context.get()[2] or None
-        running = self._loop.subagents.running_tasks_snapshot()
         current_running = self._loop.subagents.running_tasks_snapshot(session_key=current_session)
+        running = (
+            current_running
+            if group_memory_session.get()
+            else self._loop.subagents.running_tasks_snapshot()
+        )
         return {
             "running_count": len(running),
             "current_session_key": current_session,

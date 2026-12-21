@@ -81,6 +81,9 @@ class _FakeAsyncClient:
     def add_response_callback(self, callback, response_type) -> None:
         self.response_callbacks.append((callback, response_type))
 
+    async def list_direct_rooms(self):
+        return SimpleNamespace(rooms={})
+
     def load_store(self) -> None:
         self.load_store_called = True
 
@@ -1932,3 +1935,53 @@ async def test_room_threads_without_stream_ids_finalize_separately():
         assert content["body"] == thread + "!"
         assert content["m.relates_to"]["event_id"] == thread + "-response"
     assert not channel._stream_bufs
+
+
+async def test_matrix_direct_markers_and_room_membership_determine_memory_audience(tmp_path):
+    channel = MatrixChannel(_make_config(), MessageBus())
+    channel._direct_invites_path = tmp_path / "direct-invites.json"
+    peer, room_id = "@alice:matrix.org", "!chat:matrix.org"
+    room = SimpleNamespace(room_id=room_id, member_count=2, join_rule="invite")
+    event = SimpleNamespace(sender=peer, source={"content": {}})
+    assert channel._base_metadata(room, event)["is_group"] is True
+
+    await channel._on_sync_invite_fallback(
+        SimpleNamespace(
+            account_data_events=[SimpleNamespace(type="m.direct", content={peer: [room_id]})]
+        )
+    )
+    assert channel._base_metadata(room, event)["is_group"] is False
+    stranger = SimpleNamespace(sender="@other:matrix.org", source={"content": {}})
+    assert channel._base_metadata(room, stranger)["is_group"] is True
+    room.member_count = 3
+    assert channel._base_metadata(room, event)["is_group"] is True
+    room.member_count = 2
+    room.join_rule = "public"
+    assert channel._base_metadata(room, event)["is_group"] is True
+    room.join_rule, room.history_visibility = "invite", "world_readable"
+    assert channel._base_metadata(room, event)["is_group"] is True
+
+    room.history_visibility = "joined"
+    await channel._on_sync_invite_fallback(
+        SimpleNamespace(account_data_events=[SimpleNamespace(type="m.direct", content={})])
+    )
+    assert channel._base_metadata(room, event)["is_group"] is True
+    channel._join_room_safe = AsyncMock(return_value=True)
+    await channel._on_room_invite(
+        room,
+        SimpleNamespace(
+            sender=peer,
+            membership="invite",
+            state_key=channel.config.user_id,
+            content={"is_direct": True},
+        ),
+    )
+    assert channel._base_metadata(room, event)["is_group"] is False
+
+    restarted = MatrixChannel(_make_config(), MessageBus())
+    restarted._direct_invites_path = channel._direct_invites_path
+    restarted._load_direct_invites()
+    assert restarted._base_metadata(room, event)["is_group"] is False
+    restarted.config.user_id = "@another:matrix.org"
+    restarted._load_direct_invites()
+    assert restarted._base_metadata(room, event)["is_group"] is True

@@ -214,8 +214,10 @@ class WecomChannel(BaseChannel):
 
             # For single chat, chatid is the sender's userid
             # For group chat, chatid is provided in body
-            chat_type = body.get("chattype", "single")
-            chat_id = body.get("chatid", sender_id)
+            chat_id = body.get("chatid") or sender_id
+            chat_type = body.get("chattype") or ("single" if chat_id == sender_id else "group")
+            if chat_type == "group" and not body.get("chatid"):
+                return
 
             content_parts = []
 

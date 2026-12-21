@@ -13,6 +13,7 @@ from loguru import logger
 
 from hahobot.agent.history_archive import ArchiveBatch, HistoryArchiveStore
 from hahobot.agent.i18n import DEFAULT_LANGUAGE, resolve_language
+from hahobot.agent.memory_models import resolve_memory_audience
 from hahobot.agent.memory_store import MemoryStore
 from hahobot.agent.personas import DEFAULT_PERSONA, persona_workspace, resolve_persona_name
 from hahobot.session.temporary import is_temporary_session_key
@@ -57,6 +58,7 @@ class Consolidator:
             "memory_consolidation_store",
             default=None,
         )
+        self._group_archive = contextvars.ContextVar("group_archive", default=False)
         self._archive_callbacks: contextvars.ContextVar[Callable[[dict[str, Any]], None] | None] = (
             contextvars.ContextVar("memory_archive_callback", default=None)
         )
@@ -113,7 +115,11 @@ class Consolidator:
         callback = self._archive_callbacks.get()
         if callback is None:
             return await store.consolidate(messages, self.provider, self.model)
-        payload = await store.summarize(messages, self.provider, self.model)
+        payload = (
+            await store.summarize(messages, self.provider, self.model, include_private_memory=False)
+            if self._group_archive.get()
+            else await store.summarize(messages, self.provider, self.model)
+        )
         if payload is None:
             return False
         callback(payload)
@@ -169,12 +175,27 @@ class Consolidator:
             chat_id=chat_id,
             persona=self._get_persona(session),
             language=self._get_language(session),
+            **({"audience": "group"} if self._is_group_session(session) else {}),
         )
         return estimate_prompt_tokens_chain(
             self.provider,
             self.model,
             probe_messages,
             self._get_tool_definitions(),
+        )
+
+    @staticmethod
+    def _is_group_session(session: Session) -> bool:
+        """Return True when the session belongs to a multi-user group chat."""
+        channel, chat_id = session.key.split(":", 1) if ":" in session.key else (None, None)
+        metadata = getattr(session, "metadata", {})
+        return (
+            resolve_memory_audience(
+                channel=channel,
+                chat_id=chat_id,
+                session_metadata=metadata if isinstance(metadata, dict) else None,
+            )
+            == "group"
         )
 
     async def _archive_messages_locked(
@@ -191,6 +212,7 @@ class Consolidator:
         store = self._get_store(session)
         archive = self._get_archive_store(session)
         batch = self._batch(session, messages, source)
+        apply_memory = None if self._is_group_session(session) else store.apply_archive
 
         def report(payload: dict[str, Any]) -> None:
             if on_archive is not None:
@@ -200,16 +222,17 @@ class Consolidator:
                     logger.exception("Optional archive observer failed for {}", session.key)
 
         def commit(payload: dict[str, Any]) -> None:
-            saved = archive.commit_batch(batch, payload, apply_memory=store.apply_archive)
+            saved = archive.commit_batch(batch, payload, apply_memory=apply_memory)
             assert saved is not None
             report(saved)
 
         token = self._active_store.set(store)
+        group_token = self._group_archive.set(apply_memory is None)
         cb_token = self._archive_callbacks.set(commit)
         try:
             # Recover an interrupted post-summary write or reuse a completed batch.
             if archive.has_batch(batch):
-                saved = archive.commit_batch(batch, apply_memory=store.apply_archive)
+                saved = archive.commit_batch(batch, apply_memory=apply_memory)
                 if saved is not None:
                     report(saved)
                     return True
@@ -218,6 +241,7 @@ class Consolidator:
             logger.exception("Archive commit failed for {}; retaining transcript", session.key)
             return False
         finally:
+            self._group_archive.reset(group_token)
             self._archive_callbacks.reset(cb_token)
             self._active_store.reset(token)
 
