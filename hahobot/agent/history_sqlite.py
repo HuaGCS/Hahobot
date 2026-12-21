@@ -12,6 +12,8 @@ from typing import Any
 from loguru import logger
 
 from hahobot.agent.history_dates import entry_datetime, parse_search_bounds
+from hahobot.agent.history_search import lexical_score, normalize_file, tokenize_query
+from hahobot.agent.memory_facts_sqlite import contains_unsegmented_script
 
 
 @contextmanager
@@ -66,12 +68,21 @@ class HistoryArchiveSQLiteIndex:
             raise FileNotFoundError(self.db_path)
 
         since_dt, until_dt = parse_search_bounds(since, until)
-        filtered_by_date = since_dt is not None or until_dt is not None
         # Historical caches contain timestamps with mixed offsets and precisions.
-        time_column = "archive_utc(o.time_end)" if filtered_by_date else "o.time_end"
+        time_column = "archive_utc(o.time_end)"
+        query_text = query.strip().lower()
+        literal_query = contains_unsegmented_script(query_text)
+        source = "observations o"
+        rank_sql = "0"
         where: list[str] = []
         params: list[Any] = []
-        if query.strip():
+        if literal_query:
+            # Contentless FTS tables cannot supply the original text for substring matching.
+            rank_sql = "archive_score(o.payload)"
+            where.append(f"{rank_sql} > 0")
+        elif query_text:
+            source += " JOIN observations_fts ON observations_fts.rowid = o.rowid"
+            rank_sql = "bm25(observations_fts) * -1"
             where.append("observations_fts MATCH ?")
             params.append(self._fts_query(query))
         if session_key:
@@ -83,12 +94,13 @@ class HistoryArchiveSQLiteIndex:
         if until_dt is not None:
             where.append(f"{time_column} <= ?")
             params.append(until_dt.isoformat(timespec="microseconds"))
-        if file:
-            where.append("o.files_lc LIKE ?")
-            params.append(f"%{file.lower()}%")
-        if observation_type:
+        if file and normalize_file(file):
+            # instr is literal even for '%' and '_'. Normalize existing derived caches on read.
+            where.append("instr(replace(o.files_lc, char(92), '/'), ?) > 0")
+            params.append(normalize_file(file))
+        if observation_type and observation_type.strip():
             where.append("o.observation_type = ?")
-            params.append(observation_type.lower())
+            params.append(observation_type.strip().lower())
 
         where_sql = " AND ".join(where) if where else "1=1"
         preference_sql = (
@@ -96,23 +108,30 @@ class HistoryArchiveSQLiteIndex:
         )
         if preferred_session_key:
             params.append(preferred_session_key)
-        rank_sql = "bm25(observations_fts) * -1" if query.strip() else "0"
 
         sql = f"""
             SELECT o.payload
-            FROM observations_fts
-            JOIN observations o ON observations_fts.rowid = o.rowid
+            FROM {source}
             WHERE {where_sql}
-            ORDER BY ({preference_sql}) + {rank_sql} DESC, {time_column} DESC
+            ORDER BY ({preference_sql}) + {rank_sql} DESC, {time_column} DESC, o.rowid ASC
             LIMIT ?
         """
         params.append(max(1, min(limit, 20)))
         with _connect(self.db_path) as conn:
-            if filtered_by_date:
+            conn.create_function(
+                "archive_utc",
+                1,
+                lambda raw: entry_datetime(raw).isoformat(timespec="microseconds"),
+                deterministic=True,
+            )
+            if literal_query:
+                tokens = tokenize_query(query_text)
                 conn.create_function(
-                    "archive_utc",
+                    "archive_score",
                     1,
-                    lambda raw: entry_datetime(raw).isoformat(timespec="microseconds"),
+                    lambda payload: lexical_score(
+                        json.loads(payload), query_text=query_text, query_tokens=tokens
+                    ),
                     deterministic=True,
                 )
             conn.row_factory = sqlite3.Row

@@ -35,6 +35,11 @@ _WORD_RE = regex.compile(r"[\p{L}\p{M}\p{N}]+")
 _MAX_SUBSTRING_TERMS = 500
 
 
+def contains_unsegmented_script(query: str) -> bool:
+    """Whether SQLite's unicode61 tokenizer needs literal substring matching."""
+    return _UNSEGMENTED_SCRIPT_RE.search(query) is not None
+
+
 def _substring_terms(query: str) -> list[str]:
     terms: dict[str, None] = {}
     for match in re.finditer(r"\S+", query):
@@ -216,7 +221,7 @@ class MemoryFactsSQLiteIndex:
         if not query.strip():
             return self.recent(limit=limit, tag=tag)
 
-        if _UNSEGMENTED_SCRIPT_RE.search(query):
+        if contains_unsegmented_script(query):
             return self._substring_search(query=query, limit=limit, tag=tag)
 
         where: list[str] = ["facts_fts MATCH ?"]

@@ -270,7 +270,8 @@ def test_archive_bounds_include_the_whole_utc_day_and_compare_offset_instants(
     if backend == "sqlite":
         store.rebuild_sqlite_index()
         monkeypatch.setattr(
-            store, "_score_entry", lambda *args, **kwargs: pytest.fail("unexpected JSONL fallback")
+            "hahobot.agent.history_archive.lexical_score",
+            lambda *args, **kwargs: pytest.fail("unexpected JSONL fallback"),
         )
 
     day = store.search(query="review", since="2026-03-30", until="2026-03-30")
@@ -414,3 +415,49 @@ def test_history_archive_sqlite_falls_back_to_jsonl_on_corrupt_index(tmp_path: P
     matches = sqlite_store.search(query="providerPool", file="hahobot/agent/loop.py", limit=5)
 
     assert [match["id"] for match in matches] == [archive_id]
+
+
+def test_history_search_backends_match_same_archive_sidecars(tmp_path, monkeypatch):
+    writer = HistoryArchiveStore(tmp_path)
+    path = r"src\mem_ops\100%_index.py"
+    summary = f"production 数据库维护窗口 in {path}"
+
+    def add(session, stamp, text):
+        return writer.write_archive(
+            session_key=session,
+            messages=[{"role": "user", "content": text, "timestamp": stamp}],
+            history_entry=text,
+            source="token_consolidation",
+        )
+
+    # Different local dates and offsets. The second row is later in UTC.
+    early = add("cli:early", "2026-12-21T08:00:00+08:00", summary)
+    late = add("cli:late", "2026-12-21T03:00:00Z", summary)
+    unrelated = add(
+        "cli:preferred", "2026-12-22T00:00:00Z", "Other file: `src/memXops/100AB_index.py`"
+    )
+    writer.rebuild_sqlite_index()
+    for backend in ("jsonl", "sqlite"):
+        store = HistoryArchiveStore(tmp_path, index_backend=backend)
+        if backend == "sqlite":
+            monkeypatch.setattr(
+                "hahobot.agent.history_archive.lexical_score",
+                lambda *a, **kw: pytest.fail("unexpected JSONL fallback"),
+            )
+
+        def ids(query, store=store, **kwargs):
+            return [e["id"] for e in store.search(query=query, **kwargs)]
+
+        assert ids("production", limit=1) == [late]
+        assert ids("production", since="2026-12-20") == [late, early]
+        assert ids("维护", preferred_session_key="cli:preferred") == [late, early]
+        assert ids("维护", preferred_session_key="cli:early") == [early, late]
+        assert ids("不存在", preferred_session_key="cli:preferred") == []
+        assert ids("preferred", preferred_session_key="cli:preferred") == []
+        assert ids("", file="src/mem_ops/100%_index.py") == [late, early]
+        assert ids("", file=path) == [late, early]
+        assert ids("", file="100%") == [late, early]
+        assert ids("", file="mem_op") == [late, early]
+        assert ids("", file="100_B") == []
+        assert ids("", file=r"src\memXops\100AB_index.py") == [unrelated]
+        assert ids("", file="src") == [unrelated, late, early]

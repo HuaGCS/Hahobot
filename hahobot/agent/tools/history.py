@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from hahobot.agent.history_archive import HistoryArchiveStore, content_to_text
-from hahobot.agent.history_dates import InvalidHistoryDateError
+from hahobot.agent.history_dates import InvalidHistoryDateError, entry_datetime
 from hahobot.agent.tools.base import Tool
 from hahobot.agent.tools.context import bind_tool_context
 
@@ -212,8 +212,8 @@ class HistoryTimelineTool(_HistoryTool):
             if isinstance(loaded, dict) and isinstance(loaded.get("entry"), dict):
                 anchor_entry = loaded["entry"]
 
-        search_query = query or file or ""
-        if anchor_entry and not search_query:
+        search_query = query or ""
+        if anchor_entry and not search_query and not file:
             concepts = anchor_entry.get("concepts") or anchor_entry.get("keywords") or []
             search_query = " ".join(str(item) for item in concepts[:3]) or str(
                 anchor_entry.get("title", "")
@@ -228,7 +228,7 @@ class HistoryTimelineTool(_HistoryTool):
         if anchor_entry and all(entry.get("id") != anchor_entry.get("id") for entry in entries):
             entries = [anchor_entry, *entries]
         entries = sorted(
-            entries[: max(1, min(limit, 20))], key=lambda item: str(item.get("timeEnd", ""))
+            entries[: max(1, min(limit, 20))], key=lambda item: entry_datetime(item.get("timeEnd"))
         )
         if not entries:
             return "No archived history timeline entries found."

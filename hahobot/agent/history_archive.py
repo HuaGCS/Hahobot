@@ -17,6 +17,7 @@ from uuid import uuid4
 from loguru import logger
 
 from hahobot.agent.history_dates import entry_datetime, parse_datetime, parse_search_bounds
+from hahobot.agent.history_search import lexical_score, normalize_file, tokenize_query
 from hahobot.agent.history_sqlite import HistoryArchiveSQLiteIndex
 from hahobot.agent.personas import DEFAULT_PERSONA, persona_workspace, resolve_persona_name
 from hahobot.agent.privacy import strip_private_messages, strip_private_text
@@ -24,7 +25,9 @@ from hahobot.utils.helpers import _write_text_atomic, ensure_dir, safe_filename
 
 _BACKTICK_RE = re.compile(r"`([^`\n]{1,80})`")
 _SLASH_CMD_RE = re.compile(r"(?<!\w)(/[A-Za-z][\w-]{0,31})")
-_PATH_RE = re.compile(r"\b(?:[\w.-]+/)+[\w.-]+\b|\b[\w.-]+\.[A-Za-z0-9]{1,8}\b")
+_PATH_RE = re.compile(
+    r"\b(?:[A-Za-z]:[/\\])?(?:[\w.%-]+[/\\])+[\w.%-]+\b|\b[\w.%-]+\.[A-Za-z0-9]{1,8}\b"
+)
 _WORD_RE = re.compile(r"[A-Za-z0-9_./:-]{3,64}")
 _TIMESTAMP_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*")
 _STOPWORDS = {
@@ -80,22 +83,6 @@ def content_to_text(value: Any) -> str:
                 parts.append(json.dumps(block, ensure_ascii=False))
         return "\n".join(part for part in parts if part)
     return json.dumps(value, ensure_ascii=False)
-
-
-def tokenize_query(query: str) -> list[str]:
-    """Normalize a search query into stable tokens."""
-    lowered = query.lower().strip()
-    if not lowered:
-        return []
-    seen: set[str] = set()
-    tokens: list[str] = []
-    for token in re.split(r"[^a-z0-9_./:-]+", lowered):
-        cleaned = token.strip()
-        if len(cleaned) < 2 or cleaned in seen:
-            continue
-        seen.add(cleaned)
-        tokens.append(cleaned)
-    return tokens
 
 
 @dataclass(frozen=True)
@@ -378,7 +365,7 @@ class HistoryArchiveStore:
 
         query_text = query.strip().lower()
         query_tokens = tokenize_query(query)
-        file_query = file.strip().lower() if isinstance(file, str) and file.strip() else None
+        file_query = normalize_file(file) if file else None
         type_query = (
             observation_type.strip().lower()
             if isinstance(observation_type, str) and observation_type.strip()
@@ -396,20 +383,18 @@ class HistoryArchiveStore:
             if until_dt and entry_dt > until_dt:
                 continue
             if file_query:
-                files = [str(item).lower() for item in entry.get("files") or []]
-                if not any(file_query == item or file_query in item for item in files):
+                if not any(
+                    file_query in normalize_file(str(item)) for item in entry.get("files") or []
+                ):
                     continue
             if type_query and str(entry.get("observationType", "")).lower() != type_query:
                 continue
 
-            score = self._score_entry(
-                entry,
-                query_text=query_text,
-                query_tokens=query_tokens,
-                preferred_session_key=preferred_session_key,
-            )
-            if score <= 0:
+            score = lexical_score(entry, query_text=query_text, query_tokens=query_tokens)
+            if query_text and not score:
                 continue
+            if preferred_session_key and entry.get("sessionKey") == preferred_session_key:
+                score += 3
             ranked.append((score, entry_dt, entry))
 
         ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -576,7 +561,7 @@ class HistoryArchiveStore:
             cleaned = value.strip().strip("`'\".,:;()[]{}")
             if not cleaned or cleaned in seen:
                 return
-            if "/" not in cleaned and "." not in cleaned:
+            if "/" not in cleaned and "\\" not in cleaned and "." not in cleaned:
                 return
             seen.add(cleaned)
             files.append(cleaned)
@@ -654,47 +639,3 @@ class HistoryArchiveStore:
         if source:
             return source.replace("_", "-")[:32]
         return "conversation"
-
-    @staticmethod
-    def _score_entry(
-        entry: dict[str, Any],
-        *,
-        query_text: str,
-        query_tokens: list[str],
-        preferred_session_key: str | None,
-    ) -> int:
-        title = str(entry.get("title", "")).lower()
-        summary = str(entry.get("summary", "")).lower()
-        session = str(entry.get("sessionKey", "")).lower()
-        keywords = [str(item).lower() for item in entry.get("keywords") or []]
-        tools = [str(item).lower() for item in entry.get("tools") or []]
-        files = [str(item).lower() for item in entry.get("files") or []]
-        concepts = [str(item).lower() for item in entry.get("concepts") or []]
-        facts = [str(item).lower() for item in entry.get("facts") or []]
-        score = 0
-
-        if preferred_session_key and session == preferred_session_key.lower():
-            score += 3
-        if query_text and query_text in title:
-            score += 10
-        if query_text and query_text in summary:
-            score += 6
-
-        for token in query_tokens:
-            if token in title:
-                score += 8
-            if token in summary:
-                score += 3
-            if any(token == keyword or token in keyword for keyword in keywords):
-                score += 6
-            if any(token == tool or token in tool for tool in tools):
-                score += 5
-            if any(token == file or token in file for file in files):
-                score += 7
-            if any(token == concept or token in concept for concept in concepts):
-                score += 4
-            if any(token in fact for fact in facts):
-                score += 3
-            if token in session:
-                score += 2
-        return score
