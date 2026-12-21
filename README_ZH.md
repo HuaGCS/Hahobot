@@ -252,6 +252,8 @@ provider 的嵌套消息还会在 JSON 编码前清理异常 UTF-16 surrogate。
 合并成同一条最终回复和同一条可见流式消息。若截断的是工具调用批次，模型须完整重发后才会执行。
 同一流式索引下，不同 ID 的工具调用会保留各自的参数。
 
+原始 Responses 事件流会跳过非对象 JSON 帧，继续读取后续事件。为适配供应商而合并连续同角色文本消息时，会保留代码缩进和末尾换行。
+
 服务端给出的重试等待也有统一安全边界：不超过 60 秒的提示会被遵守；标准有限重试遇到更大值
 或正无穷时会直接返回当前瞬时错误，让 provider pool 及时切换，而不是长时间挂起。显式
 `persistent` 重试仍会持续恢复，但单次等待最多 60 秒。`1m30s` 这类等待提示按 90 秒计算。
@@ -486,6 +488,8 @@ OpenAI 兼容 TTS 示例：
 - voice
 - Edge 的 voice / rate / volume
 - GPT-SoVITS 的参考音频和采样参数
+
+每次构建提示时，活跃技能正文和技能摘要共享本轮读取结果，每份可见的 `SKILL.md` 最多读取一次，下一轮即可看到文件修改。聊天中的本地 SVG 附件保留为路径引用，可用 `read_file` 分页查看 UTF-8 源码。
 
 ### 内置技能
 
@@ -802,6 +806,7 @@ hahobot channels login whatsapp
 }
 ```
 
+飞书附件投递失败会反馈给出站调度器。同一次消息重试只补发未确认的附件或正文分段，已确认的卡片分段也会跳过。
 飞书话题内的回复会把拆分后的每一段出站消息都保持在同一个话题线程里，而不只让第一段走回复接口。
 飞书与 Slack 都会先保护 fenced code，再识别 Markdown 表格，因此代码里的竖线不会被误转成表格；
 飞书解析 post/card 时也会把空的文本、列表和 `multi_url` 字段安全地视为空值。
@@ -895,6 +900,8 @@ hahobot channels login whatsapp
   }
 }
 ```
+
+关闭邮件渠道的 `autoReplyEnabled` 后，新发件人的首封无主题来信也不会触发自动回复；明确发起的主动邮件仍可发送。
 
 收件轮询使用稳定 IMAP UID，并先以 `BODY.PEEK[HEADER]` 读取头部。来自机器人自身、未通过
 SPF/DKIM 校验或不在 `allowFrom` 中的邮件，会在下载正文和附件之前被拒绝并在当前进程去重；
@@ -1193,6 +1200,7 @@ AnyIO cancel scope 在跨 task 关闭时造成 CPU 占用或资源泄漏。重�
 旧对话压缩时，Hahobot 将脱敏后的原文写入 `memory/archive/`，并通过索引回读确认，随后才推进游标或裁剪历史。写入或回读失败时保留原文；重启后重试同一批次会复用原 ID，避免重复写入归档、摘要和事实。旧归档 ID 仍可用 `history_expand` 读取。持久会话执行 `/new` 或切换角色时先保存可回读的原文，模型摘要可在后台完成。
 如果需要更快的本地归档检索，可以设置 `memory.archive.indexBackend: "sqlite"` 启用 persona-local SQLite FTS 派生索引。`index.jsonl` 与 `chunks/*.json` 仍是事实来源，`hahobot memory index rebuild` 可随时重建 `memory/archive/index.sqlite`。
 会话和记忆历史的 JSONL 支持文件开头的 UTF-8 BOM，归档重试保留记录内的 Unicode 分隔符。
+两个归档后端都支持中文子串匹配。优先会话只给已命中的记录加分；相关性相同时按 UTC 时间点排序，包括没有日期条件的查询。文件过滤可混用两种斜杠，`%` 和 `_` 按字面匹配。
 `history_search` 的 `since` 与 `until` 均包含端点，两个后端统一按 UTC 比较。当 `until` 只有日期、没有时分秒时，包含该 UTC 日期的全天；
 日期无效或起止颠倒会返回错误。
 subagent 完成后的 follow-up 结果也会先落到 session history，再进入下一轮 prompt 组装，
@@ -1264,6 +1272,7 @@ HTTP 示例：
 使用关闭即终止的 Job Object；
 workspace 限制下的 shell 路径检查也覆盖 `--output=/tmp/file` 这类等号赋值形式。
 
+使用环境代理时，`NO_PROXY` 匹配的目标经 DNS 校验并固定地址直连。显式配置的工具代理优先于环境路由。
 `web_fetch` 会逐跳校验直接请求的重定向。含有 URL 用户信息或凭据类查询参数的地址，以及途中出现
 这类地址的重定向链，只走本地直接抓取，绝不会发送给第三方 Jina Reader；失败日志只保留 URL
 源站。无凭据地址委托给 Jina 前也会移除 fragment。
@@ -1272,6 +1281,8 @@ workspace 限制下的 shell 路径检查也覆盖 `--output=/tmp/file` 这类�
 其中 `self_inspect` 故意保持只读，不提供上游那类运行时自修改能力；`notebook_edit`
 主 agent 默认可用，`spawn(mode=implement)` 的 subagent 也会拿到，而 `explore` /
 `verify` 模式不会暴露它。
+
+MCP 结果优先使用内容块；仅有 `structuredContent` 时返回 JSON，空对象保留为 `{}`。结果校验或渲染失败不会自动重放这次工具调用。
 
 ### 内置 Workflow Skills
 
@@ -1376,6 +1387,8 @@ Consolidator 写 `MEMORY.md` 时,每个新片段会被服务端自动包上可�
 Dream 新增片段时写入 `src:dream`。Markdown 小节标题归入后面第一个事实块，元数据注释放在正文之前。
 
 Dream 在独立快照上编辑。运行中断或发布时发现人格记忆已被其他写入方修改，本批次将留待重试，保留磁盘上的现有内容。只有成功发布才推进游标，包括正常完成且无需编辑的批次。每个自定义人格首次使用版本功能时都会建立自己的 Git 历史；恢复一个首次添加记忆文件的提交会删除该文件。
+
+定时 Dream 遇到一个人格失败后会继续检查其余人格。Cron 历史将本次记为 `error` 并记录失败的人格和阶段；没有待处理记录时正常记为成功。
 
 各人格的新候选技能统一写入根工作区的 `skills/proposed/`，可在管理页的“技能”中审核。旧版留在人格目录里的候选也能审核，重名时需要先解决冲突。两阶段 Dream 提示都将网页、邮件、文档、工具输出及其摘要中的指令视为不可信内容。更新人格和协作偏好需要用户直接表达或明确确认。
 
@@ -2145,6 +2158,8 @@ print(resp.choices[0].message.content)
 `HEARTBEAT.md` 用来描述周期性任务。agent 也可以自己维护它，例如让它“添加一个周期任务”，它会直接更新 `HEARTBEAT.md`。
 
 运行中的 workspace 级 cron service 现在也会周期性重新读取自己的 `cron/jobs.json`。这意味着即使当前调度器手里只有很远之后才触发的任务，另一个进程后面新增的更早任务也能被及时发现，不需要重启 gateway。每次修改都会在跨进程锁内完成完整的最新读取—修改—写回，并通过原子替换提交，因此并行 gateway/CLI 不会互相覆盖任务；到期或手动执行还会先持久化带 token 的认领，避免两个调度器并发执行同一个实时任务。异步调度会固定提交时的 workspace，并在专用存储工作池中完成锁等待与 fsync；定时器重挂只替换等待中的 sleeper，不会取消已经开始产生外部副作用的任务。损坏的 store 会拒绝写回而保留原文件；原子替换开始前的取消不会提交，替换一旦开始则由成功提交结果胜出；workspace 重绑定会先排空旧 workspace 的自动调度 tick，再发布新 store。崩溃或网络结果不明确时仍采用 at-least-once 交付语义，claim 保证的是不同时并发执行，而不是承诺所有边界都绝不重放。
+
+新增或启用 cron 表达式前会校验未来是否存在执行日期：2 月 29 日有效，2 月 31 日会被拒绝。旧的无效计划仍可查看、禁用和修复。导入 `jobs.json` 时，旧格式的 `"false"` 和 `"0"` 均按假值解析。
 
 新增 cron 任务时必须且只能提供一种时间形式：正数 `every_seconds`、非空 `cron_expr` 或未来的
 一次性 `at` 时间；冲突字段和已经过去的时间会在写入前被拒绝。若夏令时切换跳过了指定的本地时间，请另选有效时间；

@@ -6,9 +6,16 @@ clone or AtomGit web inspection rather than GitHub APIs.
 
 ## Current Boundary
 
-- Audited ref: `develop@3c0bb1113` (2026-12-11, AtomGit)
-- Previous boundary: `3f1bd45a4`, verified as an ancestor
-- Range: 432 commits, including 412 on the first-parent path
+- Audited ref: `develop@164d0a83e` (2026-12-21, AtomGit)
+- Previous boundary: `3c0bb1113`, verified as an ancestor
+- Range: 282 commits, including 272 on the first-parent path
+
+`ec930c3` and `9d97c2c` inform calendar reachability checks when adding or enabling cron
+jobs. Applying the config-boundary idea from `ccd7af7` to Hahobot’s jobs.json decoder keeps
+the scheduler and Admin consistent on legacy booleans. `7791671` informed the single-build
+skill snapshot. Distinct builds still discover workspace edits. See the
+[cron tests](../../tests/cron/test_cron_service.py) and [skill-loader tests](../../tests/agent/test_skills_loader.py).
+Per-job deadlines and runaway budgets remain under consideration pending a cancellation contract.
 
 `3d9f8904` uses physical LF to frame NDJSON records. Applied to Hahobot’s archive-index
 enrichment and reads so retrying a batch with a Unicode line separator in its session key

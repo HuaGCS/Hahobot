@@ -206,6 +206,9 @@ also sanitize malformed UTF-16 surrogates before JSON encoding. If a provider st
 and merges recovered segments into one final/streamed reply. A truncated tool-call batch is
 discarded and requested again with complete arguments. Distinct tool-call IDs can share a stream index.
 
+Raw Responses streams skip JSON frames that are not event objects. When consecutive user or
+assistant text messages are combined for a provider, indentation and trailing line breaks are preserved.
+
 ### 3. Start chatting
 
 Interactive CLI:
@@ -753,6 +756,9 @@ for faster archive lookup. The JSONL index and chunk files remain the source of 
 `hahobot memory index rebuild` can recreate `memory/archive/index.sqlite` at any time.
 Session and memory-history JSONL readers accept an initial UTF-8 BOM. Archive retries preserve
 Unicode line separators inside records.
+Both archive backends order equally relevant results by their UTC instant, including searches without
+date filters. Chinese text can match part of a longer phrase. A preferred session boosts matching
+entries. File filters accept either slash direction and treat `%` and `_` literally.
 For `history_search`, `since` and `until` are inclusive UTC bounds on each entry's `timeEnd`. A date-only `until`
 includes the whole day. Invalid dates and reversed ranges return an error in either backend.
 
@@ -792,6 +798,9 @@ each persona's pending history on schedule. Only one Dream run per persona can b
 the instance. Temporary chats can inspect versions. Running Dream or restoring a version
 requires a persistent chat. On config reload, future runs use `agents.defaults.dream.modelOverride`
 when set, otherwise the chat model. Schedule changes take effect on gateway restart.
+
+If one scheduled Dream fails, the gateway checks the remaining personas. Cron history records
+`error` with the failed persona and stage. A run with no pending work records success.
 
 That design is closer to Hermes Agent's "persistent files as long-term state" philosophy than to a
 simple rolling transcript. In practice this means hahobot can gradually refine stable facts,
@@ -883,6 +892,10 @@ Recent upstream nanobot syncs already included here:
 - Telegram can render `OutboundMessage.buttons` as native inline keyboards when
   `channels.telegram.inlineKeyboards` is enabled; otherwise button labels are preserved as inline
   text fallback.
+- With email `autoReplyEnabled: false`, automatic replies are suppressed even for a first message
+  without a subject. Explicit outbound mail remains available.
+- Feishu reports failed attachment delivery and retries the unconfirmed parts of the same outbound
+  message. Confirmed attachments and text/card parts are skipped on that retry.
 - Feishu topic replies keep every split outbound part in the same thread instead of only replying
   with the first segment.
 - Matrix thread replies use a thread-root-scoped session key, so separate threads in one room keep
@@ -1034,6 +1047,9 @@ Notable gateway features:
   replace a malformed store, pre-replace cancellation leaves no commit, and a replace already in
   progress wins over cancellation; workspace rebinding drains old automated ticks before publishing
   the new store (delivery remains at-least-once across ambiguous crash/network boundaries)
+- Adding or enabling a cron expression requires a reachable future occurrence. February 29 is
+  valid; February 31 is rejected. An older invalid schedule can still be inspected, disabled and
+  corrected. In imported `jobs.json`, legacy `"false"` and `"0"` flags are read as false.
 - cron creation requires exactly one schedule form; intervals must be positive, cron expressions
   nonblank, and one-shot timestamps in the future. For a local `at` time skipped by a clock change,
   choose an existing time. For a repeated hour, specify a numeric UTC offset.
@@ -1153,6 +1169,8 @@ all guards are checked again immediately before execution.
 `web_search` supports `brave`, `searxng`, and `duckduckgo`; DuckDuckGo needs no extra
 credentials and is executed exclusively so concurrent tool turns do not batch multiple
 DuckDuckGo searches together.
+With environment proxies, `web_fetch` uses a validated, DNS-pinned direct connection for
+`NO_PROXY` matches. An explicit tool proxy takes precedence over environment routing.
 `web_fetch` validates each direct redirect hop against the SSRF policy. URLs containing userinfo or
 credential-like query parameters—and redirect chains that encounter them—stay on the local direct
 fetch path and are never sent to the third-party Jina reader; failures log only the URL
@@ -1164,6 +1182,10 @@ limited to `.ipynb` files; `spawn(mode="implement")` workers also receive it, wh
 `verify` workers do not.
 
 ### Skills
+
+Each prompt build reads each discovered skill document at most once for active content and the
+skills summary. Edits are visible on the next build. A local SVG attachment appears as a file
+reference in chat; use `read_file` to inspect its paginated UTF-8 source.
 
 Built-in skills currently include:
 
@@ -1237,6 +1259,10 @@ summary as long as the newer skill is available.
 Hahobot supports MCP servers through `tools.mcpServers`. When Memorix MCP tools are connected,
 hahobot can auto-load the built-in `memorix` skill and initialize the session against the active
 workspace.
+MCP tools return their content blocks when present. A structured-only response is rendered as
+JSON; an empty object is returned as `{}`. An output validation or rendering failure does not
+trigger a second tool invocation.
+
 You can also use `enabledTools` on one MCP server to register only a subset of raw MCP tool names
 or wrapped hahobot names such as `mcp_filesystem_write_file`. Omit it, or use `["*"]`, to keep all
 tools; use `[]` to register none from that server.

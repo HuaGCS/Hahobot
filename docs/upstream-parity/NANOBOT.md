@@ -6,12 +6,21 @@ own architecture; file-for-file mirroring is not required.
 
 ## Current Boundary
 
-- Audited ref: `main@cd02b3dce` (2026-12-11)
-- Previous boundary: `7379c99f7`, verified as an ancestor
-- Range: 268 commits, all on the first-parent path
+- Audited ref: `main@8360a44b7` (2026-12-21)
+- Previous boundary: `cd02b3dce`, verified as an ancestor
+- Range: 247 commits, all on the first-parent path
 - Remote rule: keep `remote.nanobot-upstream.tagOpt = --no-tags`
 
-## December ports
+## Ports from the December 21 audit
+
+- `3c5482dca`, `2674567e9` — email reply policy includes empty subjects. Feishu signals zero-delivery failures and retains confirmed attachment/card positions across retries of the same outbound message.
+- `61d0d3d50` — the gateway propagates a per-persona Dream failure summary after the remaining personas have run. Cron records the existing error status and preserves the retryable cursor.
+- `b8a5a5d99`, `19ef1f4ea`, `6bba05052` — MCP serializes structured-only output, keeps text when both forms are present and avoids replay after output validation or rendering failures. Provider role normalization preserves indentation and final newlines.
+- `a47ab1f71`, `1bd6cb208` — apply environment proxy exclusions to each fetch hop. An explicitly configured tool proxy retains its existing precedence.
+- `5491f07ae`, `e2ad0bc1c` — SVG attachments become file references in chat; `read_file` uses its text and pagination path.
+- Reconnect snapshots (`c558dd6ee`) and persistent subagent conversations remain candidates. Test links for these ports are in the [December 21 log](AUDIT_LOG_2026.md#2026-12-21).
+
+## December 11 ports
 
 - `e3bf0f6a3` — `AgentRunner` withholds the entire length-truncated tool batch and asks for a complete reissue within its existing recovery budget. Coverage in `tests/agent/test_runner.py` includes a batch containing both complete-looking and incomplete calls, and repeated truncation.
 - `502fdf49c` — the shared URL policy classifies multicast, reserved and IPv6 translation/tunnel ranges, enforces unambiguous proxy hostnames and checks cross-host MCP redirect destinations. Explicit CIDRs and trusted configured MCP endpoints retain their own paths. Coverage in `tests/security/test_security_network.py` and `tests/agent/test_mcp_ssrf.py`. Channel-specific access-control changes in the same upstream commit were outside this port.

@@ -8,11 +8,19 @@ memory-architecture inspirations. Neither is a storage-layout parity target.
 
 | Upstream | Audited ref | Previous boundary | Audit result |
 | --- | --- | --- | --- |
-| `claude-mem` | `main@d29bfbbad` | `a9db4e011` | 385 commits, all first-parent, audited 2026-12-11. |
-| `nocturne_memory` | `main@f55f10d57` | `f55f10d57` | Same head on 2026-12-11, 0 new commits. |
+| `claude-mem` | `main@72eed313d` | `d29bfbbad` | 439 commits, 416 first-parent, audited 2026-12-21. |
+| `nocturne_memory` | `main@6a1f11c88` | `f55f10d57` | One commit, also first-parent, audited 2026-12-21. README language/layout only. |
 
 `claude-mem`'s public repository has been Apache-2.0 since v13.0.0 (`36b0929fa`); its hosted service
 is a separate reserved surface. `nocturne_memory` is MIT-licensed.
+
+`history_search` adapts `3d178e8`, `e12a018` and `5f98070` to the local JSONL sidecar
+and its derived SQLite archive index. Search compares UTC instants even without date bounds,
+requires a content match before applying session preference to non-empty queries, and
+matches paths literally after normalizing slashes. Chinese substring recall shares a lexical
+scorer across both backends. Ordinary tokenized SQLite searches retain FTS5/BM25. The
+[paired regression](../../tests/agent/test_history_archive.py) reads the same sidecars through
+both backends. Embeddings and Git branch scoping remain on the watchlist.
 
 The `d9d4f38` BOM fix maps to the start of session, history and archive-index JSONL files.
 `c91550e` informed the four-thread local memory I/O pool. The SQLite backend and Markdown

@@ -24,11 +24,11 @@ The current ledger is authoritative when an older audit entry describes a supers
 
 | Upstream | Tracking role | Audited ref | Previous boundary | Audit date |
 | --- | --- | --- | --- | --- |
-| `HKUDS/nanobot` | Primary behavior-parity target | `main@cd02b3dce` | `7379c99f7` | 2026-12-11 |
-| `lsdefine/GenericAgent` | Architecture/workflow ideas | `main@e7352b344` | `509f518ad` | 2026-12-11 |
-| `thedotmack/claude-mem` | Memory-architecture ideas | `main@d29bfbbad` | `a9db4e011` | 2026-12-11 |
-| `Dataojitori/nocturne_memory` | Memory-architecture ideas | `main@f55f10d57` | `f55f10d57` | 2026-12-11 |
-| `openJiuwen/jiuwenswarm` | Architecture/channel ideas | `develop@3c0bb1113` | `3f1bd45a4` | 2026-12-11 |
+| `HKUDS/nanobot` | Primary behavior-parity target | `main@8360a44b7` | `cd02b3dce` | 2026-12-21 |
+| `lsdefine/GenericAgent` | Architecture/workflow ideas | `main@6fcbae29a` | `e7352b344` | 2026-12-21 |
+| `thedotmack/claude-mem` | Memory-architecture ideas | `main@72eed313d` | `d29bfbbad` | 2026-12-21 |
+| `Dataojitori/nocturne_memory` | Memory-architecture ideas | `main@6a1f11c88` | `f55f10d57` | 2026-12-21 |
+| `openJiuwen/jiuwenswarm` | Architecture/channel ideas | `develop@164d0a83e` | `3c0bb1113` | 2026-12-21 |
 
 `nanobot` and `GenericAgent` remotes must retain `tagOpt = --no-tags`. Hahobot owns its independent
 `v0.x` release line; upstream tags are not imported into the local `v*` namespace.
@@ -43,23 +43,22 @@ design, but they are not tracked parity targets.
 - `intentional_divergence`: local behavior deliberately differs from upstream.
 - `watchlist`: re-evaluate when the related local surface or upstream behavior changes.
 
-## Latest Audit / Port Update — 2026-12-11
+## Latest Audit / Port Update — 2026-12-21
 
-The five branch comparisons contained 1,121 new commits (1,101 first-parent).
-All prior boundaries remain ancestors. The audit grouped changes by owner and inspected
-the commits relevant to the five ports below. The [dated log](docs/upstream-parity/AUDIT_LOG_2026.md#2026-12-11)
-records the ranges and regressions.
+All five prior boundaries are ancestors of the fetched heads. The ranges contain 1,011 new
+commits, including 977 on the first-parent paths. The [audit log](docs/upstream-parity/AUDIT_LOG_2026.md#2026-12-21)
+links each port to its local owner and regression tests.
 
-- **Streaming tools.** Adapted GenericAgent’s handling of reused stream indexes and nanobot’s
-  recovery for truncated tool calls. A length-limited batch must be reissued before execution.
-- **JSONL persistence.** Adapted claude-mem’s leading BOM handling and jiuwenswarm’s LF record
-  framing. Archive retries preserve Unicode line separators inside a JSON string.
-- **URL validation.** Adopted nanobot’s special-address and proxy-hostname checks within the
-  existing DNS pinning and explicit network allowlist.
-- **WebUI.** Confirming an IME candidate with Enter keeps the draft editable. Adopted from nanobot.
-- **Memory retrieval.** The SQLite backend and its Markdown fallback use bounded background
-  workers. claude-mem’s off-loop database refresh informed the local implementation.
-  nocturne_memory had no new commits.
+- **Channels and scheduling.** Subjectless inbound mail respects the auto-reply setting. Feishu retries
+  outstanding delivery parts. Cron parses stored flags and checks for a future occurrence on activation.
+  Scheduled Dream continues across personas and records failures in cron history.
+- **Tools and providers.** MCP retains structured-only results. Raw Responses SSE skips non-object
+  frames. Merged same-role messages preserve whitespace. Environment proxy exemptions use pinned direct fetches.
+- **Context and history.** A prompt build shares one skill snapshot. Local SVG input is exposed as a file
+  reference or paginated text. Archive backends compare UTC instants, support Chinese substring searches
+  and treat path separators and literal filter characters consistently.
+- **Scope.** nocturne_memory's sole commit changes README language and paths. Raster resizing,
+  semantic embeddings, and changes to cron cancellation semantics remain on the watchlist.
 
 ## Current Snapshot
 
@@ -82,12 +81,12 @@ records the ranges and regressions.
 | MCP lifecycle | `synced` | Each server's owner collects all tool pages under its connection deadline before registration. A failed page or repeated cursor skips that server. Each connection generation has one owner task; terminated sessions reconnect without cross-task context-manager teardown. |
 | Session persistence | `synced` | Atomic rewrites, malformed-row tolerance, bounded strong LRU caching, and checkpoint recovery protect saved conversations. |
 | Temporary WebUI chat | `synced` | Bounded process-local sessions skip JSONL, memory/skill writeback, and scheduling; **Save copy** is the explicit transition into persisted history. |
-| Memory/archive | `local_extension` | Persona SQLite facts recall supports exact mixed-script terms and bounded chat bigram recall. Local lookups use a worker pool. Archive JSONL and SQLite accept inclusive UTC date bounds and reject invalid or reversed bounds. |
+| Memory/archive | `local_extension` | Persona SQLite facts recall supports exact mixed-script terms and bounded chat bigram recall. Persona facts lookups use a worker pool. Archive JSONL and SQLite compare UTC instants, support Chinese substring searches and apply literal slash-normalized file filters. Both reject invalid or reversed date bounds. |
 | Dream maintenance | `local_extension` | Two-phase reflection updates local memory layers, advances only after completed phase 2, preserves all pending history, and emits real Git object IDs. |
 | Skill lifecycle | `local_extension` | Query-aware summaries, usage metadata, derive/supersede/lint commands, and operator review govern local skill growth. |
 | Bundled skill portability | `synced` | The weather workflow uses one scope-matched HTTPS request, PowerShell-safe `curl.exe`, and platform-neutral PNG output. |
 | Subagent modes | `local_extension` | Explore/implement/verify tool boundaries and durable completion announcements extend the local runtime. |
-| Cron persistence | `synced` | One-shots require an unambiguous instant. Restarts retain eligible pending interval deadlines and callback completion preserves an edited occurrence. Add-time validation requires exactly one schedule form and a future one-shot time; syntax validation, cross-process transactions, expiring claims, merged history, worker-pool I/O, cancellation linearization, and safe store rebinding prevent common invalid/duplicate/lost-update paths. |
+| Cron persistence | `synced` | Adding or enabling a job requires a reachable occurrence. Stored boolean flags are decoded consistently by cron and Admin. One-shots require an unambiguous instant. Restarts retain eligible pending interval deadlines and callback completion preserves an edited occurrence. Add-time validation requires exactly one schedule form and a future one-shot time; syntax validation, cross-process transactions, expiring claims, merged history, worker-pool I/O, cancellation linearization, and safe store rebinding prevent common invalid/duplicate/lost-update paths. |
 | Channel streaming | `synced` | Stateful delivery IDs, retry cursors, indentation/CRLF-safe generic message splitting, special-character-safe Telegram fences, and channel-specific overflow handling preserve exactly-once chunk progress within a delivery attempt. |
 | Email MIME | `synced` | Body selection skips attachment subtrees, unknown body charsets fall back to UTF-8, and colliding attachment names in one message receive distinct paths. |
 | Email polling | `synced` | Stable UID search and header-first self/auth/allowlist checks reject unwanted mail before body or attachment download, with 30-second socket I/O, structurally strict From parsing that still accepts valid international display names, serialized stop/restart, committed-batch draining, and bounded dedupe reset on UIDVALIDITY namespace changes. Authentication-Results is only a receiving-service policy hint: the nearest field is parsed outside quoted/comment text, quoted mailbox identities are supported, exact strict-IDNA From-domain matches are required, explicit DMARC failure is rejected, and Seen failures never discard accepted delivery. |
@@ -131,6 +130,7 @@ The detailed historical matrix remains searchable in
 | Upstream | Revisit when | Candidate |
 | --- | --- | --- |
 | nanobot | Archiver truncation or long output splitting | Evaluate truncated archive summaries (`34b9536a7`) and index-based splitting (`e7f5484da`) separately. |
+| nanobot | Reconnecting WebUI clients need intermediate output | Consider replaying the active text snapshot with request-id deduplication (`c558dd6ee`). |
 | nanobot | Interrupted stream recovery | Preserve already-delivered text and suppress ambiguous replay across runner/provider/MCP recovery. |
 | nanobot | Channel identity or provider breadth is touched | DingTalk DM gating/sender labels; demand-driven provider/channel additions. |
 | nanobot | OpenRouter server tools or provider `extraBody` are exposed locally | Merge configured server tools without replacing Hahobot function tools. |
@@ -138,11 +138,14 @@ The detailed historical matrix remains searchable in
 | nanobot | Reasoning model routing expands | Kimi/MiMo and other model-specific reasoning parameters not already covered locally. |
 | nanobot | Remote authenticated MCP becomes an operator requirement | Browser OAuth with explicit callback binding, token storage/redaction, refresh, revocation, and admin-session security. |
 | nanobot | Private diagnostics or temporary-turn logging is redesigned | One task-local redaction policy spanning runner, MCP, hooks, and logs; do not copy only one sink. |
+| GenericAgent | Large model image inputs become a bottleneck | Evaluate a measured byte/pixel budget and resizing (`f8a2bb1`, `45173fb`); keep the original attachment. |
 | GenericAgent | Workflow or unattended background behavior becomes concrete | Reviewable planning/memory SOPs without copying desktop/conductor structure. |
+| claude-mem | Semantic or branch-scoped archive retrieval is proposed | Measure relevance and define isolation before adding embeddings or Git branch scope. |
 | claude-mem | Foreground summarization prompts are revised | Evaluate explicit source-trust wording (`ee3b5b2`) alongside the existing Dream prompts. |
 | claude-mem | Archive sidecar schema changes | File evidence with migration/query semantics. Raw tool evidence search also needs an explicit capture, privacy and retention contract. |
 | nocturne_memory | Upstream maintenance or a new diagnostics requirement | Track the existing repository. Re-evaluate its successor separately if its data model becomes relevant locally. |
 | nocturne_memory | Memory diagnostics are expanded | Bloat reporting and stable per-entry IDs without replacing Markdown as source of truth. |
+| jiuwenswarm | Per-job timeouts or execution budgets are introduced | Define cancellation, partial effects and retry semantics first (`4b388ca`, `407bb8b`). |
 | jiuwenswarm | Config concurrency/security work begins | Cross-process config transactions and secret redaction. |
 | jiuwenswarm | Local exec or orchestration requirements materially expand | `jiuwenbox` isolation or Team concepts, only with explicit authority boundaries. |
 | jiuwenswarm | Multiple gateway processes may share one workspace | Explicit single-owner or lease semantics in addition to existing cron job claims. |

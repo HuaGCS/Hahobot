@@ -70,6 +70,42 @@ This file therefore records both:
 
 ## Dated Audit Log (Newest First)
 
+### 2026-12-21
+
+Compared the five branches against the December 11 ledger using isolated bare repositories
+fetched with `--no-tags`. All five ancestry checks passed. No shallow cutoff intersects any
+counted range. Counts reflect the audited branch tips, including merged commits.
+
+| Upstream | Previous → audited | Commits | First-parent |
+| --- | --- | ---: | ---: |
+| nanobot main | `cd02b3dce..8360a44b7` | 247 | 247 |
+| GenericAgent main | `e7352b344..6fcbae29a` | 42 | 41 |
+| claude-mem main | `d29bfbbad..72eed313d` | 439 | 416 |
+| nocturne_memory main | `f55f10d57..6a1f11c88` | 1 | 1 |
+| jiuwenswarm develop | `3c0bb1113..164d0a83e` | 282 | 272 |
+| **Total** | | **1,011** | **977** |
+
+| Source and owner | Disposition | Local regression |
+| --- | --- | --- |
+| Email · nanobot `3c5482dca` | EmailChannel records inbound senders even when the subject is empty; explicit sends retain their existing override. | [test_subjectless_inbound_suppresses_automatic_but_allows_explicit_send](../../tests/channels/test_email_channel.py#L471) |
+| Feishu · nanobot `2674567e9` | FeishuChannel surfaces upload failure to ChannelManager and retains acknowledged attachment and text/card positions for the same delivery. | [test_manager_retries_only_unacknowledged_feishu_parts](../../tests/channels/test_feishu_reply.py#L294) |
+| Cron activation · jiuwenswarm `ec930c3`, `9d97c2c` | CronService verifies that an expression can produce a future occurrence before adding or enabling a job. Existing invalid schedules remain inspectable/repairable. | [test_new_or_enabled_cron_requires_reachable_occurrence](../../tests/cron/test_cron_service.py#L67) |
+| Cron store · jiuwenswarm `ccd7af7` | Applied the config-normalization idea to CronJob and CronPayload flags. Admin and service read the same persisted booleans; an invalid flag prevents mutation of the original store. | [test_store_false_flags_do_not_run_deliver_or_delete](../../tests/cron/test_cron_service.py#L100) |
+| MCP · nanobot `b8a5a5d99`, `19ef1f4ea` | MCPToolWrapper prefers content blocks, serializes structured-only results and keeps output failures outside reconnect replay. | [test_mcp_structured_output_fallback](../../tests/tools/test_mcp_tool.py#L304) |
+| Raw SSE · GenericAgent `302f7a5` | The raw Responses event decoder admits JSON objects and continues after scalar and array frames. | [test_raw_sse_skips_non_object_frames_and_keeps_later_deltas](../../tests/providers/test_openai_responses.py#L475) |
+| Archive search · claude-mem `3d178e8`, `e12a018`, `5f98070` | HistoryArchiveStore and its SQLite index sort recency by UTC instant and apply literal file filters. Unsegmented queries share a lexical scorer. Ordinary SQLite token searches retain BM25. | [test_history_search_backends_match_same_archive_sidecars](../../tests/agent/test_history_archive.py#L420) |
+| Scheduled Dream · nanobot `61d0d3d50` | AgentLoop retains individual failure stages while running the other personas. The gateway propagates the summary to CronService’s existing error record. A no-work run succeeds. | [test_scheduled_dream_persists_partial_failure_then_retries_only_pending_persona](../../tests/test_persona_commands.py#L618) |
+| Skill reads · jiuwenswarm `7791671` | ContextBuilder and SkillsLoader share skill metadata and active bodies within one prompt build; the next build sees edits. A temporary twenty-skill fixture reduced reads from eighty to twenty. | [test_system_prompt_reads_each_visible_skill_once_per_build](../../tests/agent/test_skills_loader.py#L366) |
+| SVG · nanobot `5491f07ae`, `e2ad0bc1c` | Local SVG attachments become file references in chat and expose paginated text through read_file. Existing raster inputs remain supported. | [test_svg_attachment_remains_a_file_reference_alongside_raster](../../tests/agent/test_context_prompt_cache.py#L142) |
+| Proxy routing · nanobot `a47ab1f71`, `1bd6cb208` | Environment proxy exemptions use the DNS-pinned base transport. Hahobot retains explicit tool proxy precedence. | [test_webfetch_env_exemptions_use_pinned_direct_transport](../../tests/security/test_security_network.py#L369) |
+| Message normalization · nanobot `6bba05052` | LLMProvider inserts a blank line between non-empty adjacent text turns and preserves their original whitespace. | [test_preserves_indented_code_and_trailing_newlines_in_both_roles](../../tests/providers/test_enforce_role_alternation.py#L51) |
+
+Already covered: corrupt cron stores reject mutations (`a6f0128`), colliding session filenames
+verify stored ownership (`e9dbfb0`), exec waits for process exit after output EOF (`247d036`),
+and session/history JSONL supports a leading BOM (`7adc463`). Nocturne changed only its README
+language/layout. Revisit in-flight WebUI replay, local raster input budgets, optional embeddings
+and branch scopes, and per-job cron timeouts when the corresponding runtime contracts are defined.
+
 ### 2026-12-11
 
 Compared five branch heads in isolated Git repositories without importing tags. Git ancestry

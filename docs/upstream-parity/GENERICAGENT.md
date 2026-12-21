@@ -6,10 +6,16 @@ memory, hooks, subagents, Dream, heartbeat, and admin surfaces.
 
 ## Current Boundary
 
-- Audited ref: `main@e7352b344` (audited 2026-12-11)
-- Previous boundary: `509f518ad`, verified as an ancestor
-- Range: 36 commits, all on the first-parent path
+- Audited ref: `main@6fcbae29a` (audited 2026-12-21)
+- Previous boundary: `e7352b344`, verified as an ancestor
+- Range: 42 commits, 41 on the first-parent path
 - Remote rule: keep `remote.genericagent-upstream.tagOpt = --no-tags`
+
+`302f7a5` maps to the raw Responses SSE parser. A valid JSON scalar or array between response events
+is ignored, so later text and terminal frames still take effect. See the [wire-stream regression](../../tests/providers/test_openai_responses.py).
+The existing exec tool already waits for process exit as well as output EOF (`247d036`). Desktop
+Hub and realtime media remain out of scope. Raster upload budgets (`f8a2bb1`, `45173fb`) need
+local quality/size measurements before changing supported inputs.
 
 The OpenAI-compatible stream parser adapts `c7defafb18`: it distinguishes different call
 IDs in the same index and attaches later fragments to the corresponding call. Anonymous
