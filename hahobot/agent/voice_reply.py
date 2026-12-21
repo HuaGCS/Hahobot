@@ -9,9 +9,18 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
-from hahobot.agent.personas import build_persona_voice_instructions, load_persona_voice_settings
+from hahobot.agent.personas import (
+    PersonaVoiceSettings,
+    build_persona_voice_instructions,
+    load_persona_voice_settings,
+)
 from hahobot.agent.tools.context import group_memory_session
 from hahobot.bus.events import OutboundMessage
+from hahobot.companion_capabilities import (
+    channel_capabilities,
+    effective_voice_format,
+    voice_provider_settings,
+)
 from hahobot.providers.speech import (
     EdgeSpeechProvider,
     GPTSoVITSSpeechProvider,
@@ -83,31 +92,29 @@ class VoiceReplyHandler:
             "silk": ".silk",
         }.get(response_format, f".{response_format}")
 
-    @staticmethod
-    def _channel_base_name(channel: str) -> str:
-        """Normalize multi-instance channel routes such as telegram/main."""
-        return channel.split("/", 1)[0].lower()
-
-    def enabled_for_channel(self, channel: str) -> bool:
-        """Return True when voice replies are enabled for the given channel."""
+    def enabled_for_channel(self, channel: str, *, persona: str | None = None) -> bool:
+        """Return the actual adapter's reply capability for this persona."""
         cfg = getattr(self.channels_config, "voice_reply", None)
-        if not cfg or not getattr(cfg, "enabled", False):
+        if not cfg or not cfg.enabled:
             return False
-        route_name = channel.lower()
-        base_name = self._channel_base_name(channel)
-        enabled_channels = {
-            name.lower() for name in getattr(cfg, "channels", []) if isinstance(name, str)
-        }
-        if route_name not in enabled_channels and base_name not in enabled_channels:
-            return False
-        if base_name == "qq":
-            return getattr(cfg, "response_format", "opus") == "silk"
-        return base_name in {"telegram", "qq"}
+        settings = load_persona_voice_settings(self.workspace, persona)
+        return self._supports_voice_reply(channel, settings)
 
-    def profile(self, persona: str | None) -> VoiceReplyProfile:
+    def _supports_voice_reply(self, channel: str, settings: PersonaVoiceSettings) -> bool:
+        voice = self.channels_config.voice_reply
+        provider, missing = voice_provider_settings(
+            voice, settings, getattr(self.provider, "api_key", None)
+        )
+        return channel_capabilities(
+            channel, voice, provider, provider_configured=not missing
+        ).synthesizes
+
+    def profile(
+        self, persona: str | None, *, settings: PersonaVoiceSettings | None = None
+    ) -> VoiceReplyProfile:
         """Resolve provider-specific voice settings for the active persona."""
         cfg = getattr(self.channels_config, "voice_reply", None)
-        persona_voice = load_persona_voice_settings(self.workspace, persona)
+        persona_voice = settings or load_persona_voice_settings(self.workspace, persona)
         provider_name = persona_voice.provider or getattr(cfg, "provider", "openai")
 
         extra_instructions = [
@@ -164,14 +171,7 @@ class VoiceReplyHandler:
             else getattr(cfg, "sovits_temperature", 1.0),
         )
 
-    @staticmethod
-    def response_format(provider_name: str, configured_format: str) -> str:
-        """Resolve the final output format for the selected voice provider."""
-        if provider_name == "edge":
-            return "mp3"
-        if provider_name == "sovits" and configured_format == "opus":
-            return "wav"
-        return configured_format
+    response_format = staticmethod(effective_voice_format)
 
     async def maybe_attach(
         self,
@@ -180,18 +180,13 @@ class VoiceReplyHandler:
         persona: str | None = None,
     ) -> OutboundMessage | None:
         """Optionally synthesize the final text reply into a voice attachment."""
-        if (
-            outbound is None
-            or not outbound.content
-            or not self.enabled_for_channel(outbound.channel)
-        ):
-            return outbound
-
         cfg = getattr(self.channels_config, "voice_reply", None)
-        if cfg is None:
+        if outbound is None or not outbound.content or not cfg or not cfg.enabled:
             return outbound
-
-        profile = self.profile(persona)
+        settings = load_persona_voice_settings(self.workspace, persona)
+        if not self._supports_voice_reply(outbound.channel, settings):
+            return outbound
+        profile = self.profile(persona, settings=settings)
         provider_name = profile.provider
         response_format = self.response_format(
             provider_name,

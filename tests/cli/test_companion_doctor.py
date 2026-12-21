@@ -2,6 +2,7 @@ import json
 import re
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from hahobot.cli.commands import app
@@ -228,3 +229,170 @@ def test_companion_doctor_success_for_minimal_companion_workspace(tmp_path: Path
     assert payload["overall_status"] == "ok"
     assert payload["fail_count"] == 0
     assert payload["warn_count"] == 0
+
+
+def test_companion_doctor_routes_use_persona_provider_and_effective_qq_format(tmp_path):
+    from hahobot.cli.companion_doctor import run_companion_doctor
+
+    workspace = tmp_path / "workspace"
+    persona = _make_persona(workspace)
+    (persona / "VOICE.json").write_text('{"provider":"edge"}')
+    cfg = Config.model_validate(
+        {
+            "agents": {"defaults": {"workspace": str(workspace)}},
+            "gateway": {
+                "admin": {"enabled": True, "authKey": "example"},
+                "webui": {"enabled": True},
+            },
+            "channels": {
+                "voiceReply": {
+                    "enabled": True,
+                    "provider": "openai",
+                    "channels": ["qq", "webui", "telegram/main"],
+                    "responseFormat": "silk",
+                    "apiKey": "private-test-key",
+                },
+                "telegram": {
+                    "enabled": True,
+                    "instances": [
+                        {"name": "main", "token": "test-token"},
+                        {"name": "alt", "token": "other-token"},
+                    ],
+                },
+                "qq": {"enabled": True},
+            },
+        }
+    )
+    checks = run_companion_doctor(cfg, persona="Aria").checks
+    check = next(c for c in checks if c.id == "voice_provider")
+    assert check.status == "warn"
+    assert "edge voice replies configured for 1/3" in check.summary
+    assert "telegram/main" in check.detail and "audio attachment" in check.detail
+    assert "QQ requires SILK output" in check.detail and "no automatic voice reply" in check.detail
+    assert "private-test-key" not in check.detail
+
+    cfg.channels.voice_reply.channels = ["webui"]
+    check = next(
+        c for c in run_companion_doctor(cfg, persona="Aria").checks if c.id == "voice_provider"
+    )
+    assert check.status == "warn" and "0/1" in check.summary
+    assert "speech-to-text key missing" in check.detail
+
+
+def test_doctor_uses_named_personas_heartbeat_file(tmp_path):
+    from hahobot.cli.companion_doctor import run_companion_doctor
+
+    workspace = tmp_path / "workspace"
+    persona = _make_persona(workspace)
+    (workspace / "HEARTBEAT.md").write_text("")
+    (persona / "HEARTBEAT.md").write_text("- [ ] say hello")
+    cfg = Config()
+    cfg.agents.defaults.workspace = str(workspace)
+    check = next(
+        c for c in run_companion_doctor(cfg, persona="Aria").checks if c.id == "heartbeat_file"
+    )
+    assert check.status == "ok" and check.detail == str(persona / "HEARTBEAT.md")
+
+
+def test_doctor_reports_persona_tts_missing_settings_and_inactive_named_route(tmp_path):
+    from hahobot.cli.companion_doctor import run_companion_doctor
+    from hahobot.companion_capabilities import configured_capabilities
+
+    persona = _make_persona(tmp_path)
+    (persona / "VOICE.json").write_text('{"provider":"sovits"}')
+    cfg = Config.model_validate(
+        {
+            "agents": {"defaults": {"workspace": str(tmp_path)}},
+            "channels": {
+                "telegram": {"enabled": True, "instances": [{"name": "main", "token": "fixture"}]},
+                "voiceReply": {
+                    "enabled": True,
+                    "provider": "edge",
+                    "channels": ["telegram", "qq/absent"],
+                },
+            },
+        }
+    )
+    check = next(
+        c for c in run_companion_doctor(cfg, persona="Aria").checks if c.id == "voice_provider"
+    )
+    assert check.status == "fail" and "sovits" in check.summary
+    assert "sovitsReferWavPath" in check.fix and "sovitsPromptText" in check.fix
+    assert "qq/absent (channel disabled or unknown)" in check.detail
+    (persona / "VOICE.json").write_text(
+        '{"provider":"sovits","refer_wav_path":"ref.wav","prompt_text":"hello"}'
+    )
+    rows = configured_capabilities(cfg, tmp_path, "Aria")
+    assert not rows.missing_settings
+    assert [(row.name, row.synthesizes) for row in rows.routes] == [
+        ("telegram/main", True),
+        ("qq/absent", False),
+    ]
+
+
+@pytest.mark.parametrize("pool_key", ["", "pool-speech-fixture"])
+def test_voice_capabilities_use_same_provider_pool_fallback_as_runtime(tmp_path, pool_key):
+    from hahobot.agent.voice_reply import VoiceReplyHandler
+    from hahobot.bootstrap import make_provider
+    from hahobot.companion_capabilities import configured_capabilities
+
+    cfg = Config.model_validate(
+        {
+            "agents": {
+                "defaults": {
+                    "provider": "openai",
+                    "model": "gpt-4o",
+                    "providerPool": {"targets": ["ollama"]},
+                }
+            },
+            "providers": {
+                "ollama": {"apiKey": pool_key},
+                "openai": {"apiKey": "" if pool_key else "default-speech-fixture"},
+            },
+            "channels": {
+                "telegram": {"enabled": True, "token": "123:dummy"},
+                "voiceReply": {"enabled": True, "channels": ["telegram"]},
+            },
+        }
+    )
+    voice = VoiceReplyHandler(
+        workspace=tmp_path, channels_config=cfg.channels, provider=make_provider(cfg)
+    )
+    (route,) = configured_capabilities(cfg, tmp_path, None).routes
+    assert route.synthesizes is bool(pool_key)
+    assert route.synthesizes is voice.enabled_for_channel("telegram")
+
+
+def test_doctor_distinguishes_enabled_transport_without_login_from_absent_route(tmp_path):
+    from hahobot.cli.companion_doctor import run_companion_doctor
+
+    _make_persona(tmp_path)
+    config = Config.model_validate(
+        {
+            "agents": {"defaults": {"workspace": str(tmp_path)}},
+            "channels": {
+                "voiceReply": {
+                    "enabled": True,
+                    "channels": ["telegram", "qq", "qq/missing"],
+                    "provider": "openai",
+                    "apiKey": "private-speech-fixture",
+                    "responseFormat": "silk",
+                },
+                "telegram": {
+                    "enabled": True,
+                    "instances": [
+                        {"name": "ready", "token": "private-tg-fixture"},
+                        {"name": "empty"},
+                    ],
+                },
+                "qq": {"enabled": True, "appId": "some-id"},
+            },
+        }
+    )
+    report = run_companion_doctor(config, persona="Aria")
+    check = next(item for item in report.checks if item.id == "voice_provider")
+    assert check.status == "warn" and "1/4" in check.summary
+    assert "qq (channel login credentials missing)" in check.detail
+    assert "telegram/empty (channel login credentials missing)" in check.detail
+    assert "qq/missing (channel disabled or unknown)" in check.detail
+    assert "private-tg-fixture" not in check.detail and "private-speech-fixture" not in check.detail

@@ -29,6 +29,11 @@ from loguru import logger
 from hahobot.agent.memory_metadata import load_persona_memory_layer_status
 from hahobot.agent.personas import DEFAULT_PERSONA, list_personas
 from hahobot.agent.working_checkpoint import normalize_working_checkpoint
+from hahobot.companion_capabilities import (
+    channel_capabilities,
+    configured_capabilities,
+    describe_capability,
+)
 from hahobot.gateway.admin.base import (
     _admin_language,
     _current_config_path,
@@ -453,6 +458,19 @@ def _render_chat(request: web.Request) -> web.Response:
     current_persona = _current_persona(request, session_key)
     checkpoint = _working_checkpoint(request, session_key)
     temporary = is_temporary_session_key(session_key)
+    capabilities = list(
+        configured_capabilities(cfg, _runtime_workspace(request), current_persona).routes
+    )
+    webui = next((row for row in capabilities if row.name == "webui"), None)
+    if webui is None:
+        # The current request is being served by a live WebUI, including during config changes.
+        webui = channel_capabilities(
+            "webui",
+            cfg.channels.voice_reply,
+            cfg.channels.voice_reply.provider,
+            transcription_configured=bool(_transcription_settings(request)[1]),
+        )
+        capabilities.append(webui)
 
     html = render_html_template(
         "gateway/webui/shell.html",
@@ -480,7 +498,15 @@ def _render_chat(request: web.Request) -> web.Response:
         checkpoint_current_label=_t(request, "webui_checkpoint_current"),
         checkpoint_next_label=_t(request, "webui_checkpoint_next"),
         csrf_token=_csrf_token(request),
-        mic_label=_t(request, "webui_mic_label"),
+        capability_heading=_t(request, "companion_route_heading"),
+        capability_descriptions=[
+            describe_capability(row, _admin_language(request)) for row in capabilities
+        ],
+        mic_available=webui.voice_input == "transcribe",
+        mic_label=_t(
+            request,
+            "webui_mic_label" if webui.voice_input == "transcribe" else "companion_input_needs_key",
+        ),
         mic_recording=_t(request, "webui_mic_recording"),
         mic_transcribing=_t(request, "webui_mic_transcribing"),
         mic_error=_t(request, "webui_mic_error"),

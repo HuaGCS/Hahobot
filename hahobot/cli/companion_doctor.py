@@ -16,22 +16,13 @@ from hahobot.agent.personas import (
     persona_workspace,
     resolve_persona_name,
 )
-from hahobot.config.schema import Config
-
-_CHANNEL_NAMES = (
-    "whatsapp",
-    "telegram",
-    "discord",
-    "feishu",
-    "mochat",
-    "dingtalk",
-    "email",
-    "slack",
-    "qq",
-    "matrix",
-    "weixin",
-    "wecom",
+from hahobot.companion_capabilities import (
+    configured_capabilities,
+    describe_capability,
+    enabled_routes,
 )
+from hahobot.config.schema import Config
+from hahobot.heartbeat.service import heartbeat_file_for_persona
 
 
 @dataclass(frozen=True)
@@ -138,32 +129,6 @@ def _has_active_heartbeat_tasks(content: str) -> bool:
     return False
 
 
-def _enabled_channels(config: Config) -> list[str]:
-    """Return enabled channel names or instance routes."""
-    enabled: list[str] = []
-    for name in _CHANNEL_NAMES:
-        section = getattr(config.channels, name, None)
-        if section is None:
-            continue
-        instances = getattr(section, "instances", None)
-        if isinstance(instances, list):
-            active_instances = [
-                instance.name
-                for instance in instances
-                if isinstance(getattr(instance, "name", None), str)
-                and getattr(instance, "enabled", True)
-            ]
-            if getattr(section, "enabled", False) or active_instances:
-                if active_instances:
-                    enabled.extend(f"{name}/{instance_name}" for instance_name in active_instances)
-                else:
-                    enabled.append(name)
-            continue
-        if getattr(section, "enabled", False):
-            enabled.append(name)
-    return enabled
-
-
 def _resolve_target_persona(
     workspace: Path, requested: str | None
 ) -> tuple[str, str | None, list[str]]:
@@ -177,84 +142,66 @@ def _resolve_target_persona(
     return DEFAULT_PERSONA, DEFAULT_PERSONA, custom_personas
 
 
-def _voice_provider_check(config: Config) -> CompanionCheck:
-    """Validate that the current TTS provider has the minimum required config."""
-    voice = config.channels.voice_reply
-    if not voice.enabled:
-        return _check(
-            "voice_reply",
-            "warn",
-            "Voice reply is disabled.",
-            detail="Companion flows can still work, but they will stay text-only.",
-            fix="Enable channels.voiceReply.enabled if you want persona-aware voice replies.",
-        )
-
-    configured_channels = [
-        name for name in voice.channels if isinstance(name, str) and name.strip()
-    ]
-    if not configured_channels:
-        return _check(
-            "voice_reply",
-            "warn",
-            "Voice reply is enabled, but no target channels are configured.",
-            fix="Set channels.voiceReply.channels to one or more outbound channels such as telegram.",
-        )
-
-    provider_name = voice.provider
-    if provider_name == "edge":
-        return _check(
-            "voice_provider",
-            "ok",
-            "Voice reply provider is ready: edge.",
-            detail=f"Targets: {', '.join(configured_channels)}",
-        )
-
-    if provider_name == "sovits":
-        missing_fields: list[str] = []
-        if not voice.sovits_api_url.strip():
-            missing_fields.append("channels.voiceReply.sovitsApiUrl")
-        if not voice.sovits_refer_wav_path.strip():
-            missing_fields.append("channels.voiceReply.sovitsReferWavPath")
-        if not voice.sovits_prompt_text.strip():
-            missing_fields.append("channels.voiceReply.sovitsPromptText")
-        if missing_fields:
+def _heartbeat_file_check(workspace: Path, persona: str) -> CompanionCheck:
+    try:
+        path = heartbeat_file_for_persona(workspace, persona)
+        if not path.exists():
             return _check(
-                "voice_provider",
-                "fail",
-                "Voice reply provider is incomplete: sovits.",
-                detail=f"Missing: {', '.join(missing_fields)}",
-                fix="Configure the missing GPT-SoVITS fields before enabling voice replies.",
+                "heartbeat_file",
+                "warn",
+                "HEARTBEAT.md is missing.",
+                detail=str(path),
+                fix="Create HEARTBEAT.md if you want scheduled companion follow-up prompts.",
             )
+        content = path.read_text(encoding="utf-8")
+    except (OSError, ValueError, RuntimeError) as exc:
         return _check(
-            "voice_provider",
-            "ok",
-            "Voice reply provider is ready: sovits.",
-            detail=f"Targets: {', '.join(configured_channels)}",
+            "heartbeat_file", "fail", "Cannot read the selected heartbeat plan.", detail=str(exc)
         )
+    if not content.strip():
+        return _check(
+            "heartbeat_file",
+            "warn",
+            "HEARTBEAT.md is empty.",
+            detail=str(path),
+            fix="Add at least one active task or reminder to HEARTBEAT.md.",
+        )
+    if not _has_active_heartbeat_tasks(content):
+        return _check(
+            "heartbeat_file",
+            "warn",
+            "HEARTBEAT.md has no active tasks.",
+            detail=str(path),
+            fix="Add a task below the Active Tasks section.",
+        )
+    return _check("heartbeat_file", "ok", "HEARTBEAT.md contains active tasks.", detail=str(path))
 
-    provider_cfg, provider_name_hint = config._match_provider()
-    api_key = (voice.api_key or getattr(provider_cfg, "api_key", "") or "").strip()
-    api_base = (
-        voice.api_base or getattr(provider_cfg, "api_base", "") or "https://api.openai.com/v1"
-    ).strip()
-    if not api_key:
+
+def _voice_provider_check(config: Config, workspace: Path, persona: str | None) -> CompanionCheck:
+    """Describe this persona's configured routes; no network or synthesis is performed."""
+    voice = config.channels.voice_reply
+    capabilities = configured_capabilities(config, workspace, persona)
+    detail = "\n".join(describe_capability(route, "en") for route in capabilities.routes)
+    if not voice.enabled:
+        return _check("voice_reply", "warn", "Voice reply is disabled.", detail=detail)
+    targets = [r for r in capabilities.routes if r.selected]
+    if not targets:
+        return _check("voice_reply", "warn", "No voice reply target is configured.", detail=detail)
+    provider = capabilities.provider
+    missing = capabilities.missing_settings
+    if missing:
         return _check(
             "voice_provider",
             "fail",
-            "Voice reply provider is incomplete: openai.",
-            detail=(
-                "Neither channels.voiceReply.apiKey nor the active chat provider api_key is configured."
-            ),
-            fix="Set channels.voiceReply.apiKey or configure an API key on the active conversation provider.",
+            f"Voice reply provider is incomplete: {provider}.",
+            detail=detail,
+            fix="Configure " + ", ".join(missing) + " or the corresponding persona override.",
         )
-
-    detail = f"Targets: {', '.join(configured_channels)} | Endpoint: {api_base}"
-    if provider_name_hint:
-        detail += f" | Chat provider fallback: {provider_name_hint}"
+    effective = sum(route.synthesizes for route in targets)
     return _check(
         "voice_provider",
-        "ok",
-        "Voice reply provider is ready: openai.",
+        "ok" if effective == len(targets) else "warn",
+        f"{provider} voice replies configured for {effective}/{len(targets)} target routes.",
         detail=detail,
     )
 
@@ -470,7 +417,7 @@ def run_companion_doctor(config: Config, *, persona: str | None = None) -> Compa
             )
         )
 
-    enabled_channels = _enabled_channels(config)
+    enabled_channels = enabled_routes(config)
     if enabled_channels:
         checks.append(
             _check(
@@ -510,53 +457,13 @@ def run_companion_doctor(config: Config, *, persona: str | None = None) -> Compa
             )
         )
 
-    heartbeat_file = workspace / "HEARTBEAT.md"
-    if not heartbeat_file.exists():
+    checks.append(_heartbeat_file_check(workspace, active_persona))
+    if resolved_persona is None:
         checks.append(
-            _check(
-                "heartbeat_file",
-                "warn",
-                "HEARTBEAT.md is missing.",
-                detail=str(heartbeat_file),
-                fix="Create HEARTBEAT.md if you want scheduled companion follow-up prompts.",
-            )
+            _check("voice_reply", "warn", "Cannot resolve the requested persona’s voice settings.")
         )
     else:
-        try:
-            heartbeat_content = heartbeat_file.read_text(encoding="utf-8")
-        except OSError:
-            heartbeat_content = ""
-        if not heartbeat_content.strip():
-            checks.append(
-                _check(
-                    "heartbeat_file",
-                    "warn",
-                    "HEARTBEAT.md is empty.",
-                    detail=str(heartbeat_file),
-                    fix="Add at least one active task or reminder to HEARTBEAT.md.",
-                )
-            )
-        elif not _has_active_heartbeat_tasks(heartbeat_content):
-            checks.append(
-                _check(
-                    "heartbeat_file",
-                    "warn",
-                    "HEARTBEAT.md has no active tasks.",
-                    detail=str(heartbeat_file),
-                    fix="Add a task below the Active Tasks section if proactive care should do anything.",
-                )
-            )
-        else:
-            checks.append(
-                _check(
-                    "heartbeat_file",
-                    "ok",
-                    "HEARTBEAT.md contains active tasks.",
-                    detail=str(heartbeat_file),
-                )
-            )
-
-    checks.append(_voice_provider_check(config))
+        checks.append(_voice_provider_check(config, workspace, resolved_persona))
 
     image_gen = config.tools.image_gen
     if image_gen.enabled:

@@ -85,6 +85,8 @@
           {% endif %}
         </div>
 
+        {% include "gateway/_companion_capabilities.html" %}
+
         {% if can_schedule %}
         <details class="schedule">
           <summary>{{ schedule_label }}</summary>
@@ -130,7 +132,7 @@
               {% endfor %}
             </select>
           </label>
-          <button id="mic-btn" type="button" class="ghost" title="{{ mic_label }}"
+          <button id="mic-btn" type="button" class="ghost" title="{{ mic_label }}" aria-label="{{ mic_label }}"{% if not mic_available %} disabled{% endif %}
                   data-recording="{{ mic_recording }}" data-transcribing="{{ mic_transcribing }}"
                   data-error="{{ mic_error }}">🎤</button>
           <textarea id="composer-input" rows="1" placeholder="{{ composer_placeholder }}"></textarea>

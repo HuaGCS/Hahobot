@@ -424,6 +424,14 @@ hahobot companion init --persona Aria
 hahobot companion init --persona Aria --reference-image ./aria.png
 ```
 
+The WebUI chat and the Admin persona page show the configured channel capabilities for the
+selected persona. Voice input, synthesized replies and image delivery are listed separately.
+WebUI can transcribe microphone input when the transcription key is configured and preview
+supported images. Telegram can deliver synthesized audio. QQ requires effective SILK output;
+an Edge persona produces MP3 even when the global format is set to SILK, so its QQ reply
+stays text. Doctor reports inactive targets and known missing credentials per route without
+connecting to providers or sending a test message.
+
 Before wiring up voice, heartbeat, and image generation for a persona, you can run a read-only
 diagnostic pass:
 

@@ -452,6 +452,8 @@ OpenAI 兼容 TTS 示例：
 - `provider=sovits` 适合自定义声线 / GPT-SoVITS 克隆
 - 语音回复会自动跟随当前 persona 的文本风格
 
+WebUI 聊天页、Admin 人格详情和 `hahobot companion doctor --persona Aria` 使用同一套渠道能力判断，分别展示语音输入、自动语音回复和图片投递。WebUI 配好转写密钥后可将麦克风输入转成文字，也可预览支持的图片。Telegram 可投递合成音频；QQ 需要实际输出 SILK。即使全局设置为 SILK，选择 Edge 的人格仍会输出 MP3，因此 QQ 保留文字回复。Doctor 会指出未启用的目标及已知缺失凭据，检查过程不连接外部服务。
+
 ### Persona 级 VOICE.json
 
 默认 persona：

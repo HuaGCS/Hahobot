@@ -36,6 +36,7 @@ from hahobot.agent.personas import (
     resolve_persona_name,
 )
 from hahobot.agent.tools.image_gen import ImageGenTool
+from hahobot.companion_capabilities import configured_capabilities, describe_capability
 from hahobot.gateway.admin.base import (
     _admin_language,
     _load_current_config,
@@ -749,6 +750,13 @@ def _render_persona_detail_page(
         error=error,
         persona_name=persona,
         persona_root=persona_root,
+        capability_heading=_t(request, "companion_route_heading"),
+        capability_descriptions=[
+            describe_capability(row, _admin_language(request))
+            for row in configured_capabilities(
+                _load_current_config(request), _runtime_workspace(request), persona
+            ).routes
+        ],
         values=values,
         manifest=scene_values,
         scene_options=scene_options,

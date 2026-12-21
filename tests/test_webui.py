@@ -2046,6 +2046,42 @@ async def test_webui_private_memory_commands_retain_last_turn_receipt(tmp_path, 
     assert provider.chat_with_retry.await_count == 1
 
 
+async def test_chat_and_admin_show_effective_companion_capabilities_without_exposing_keys(
+    tmp_path, client_factory
+):
+    from hahobot.config.loader import load_config
+
+    workspace = tmp_path / "workspace"
+    persona = workspace / "personas/Aria"
+    persona.mkdir(parents=True)
+    (persona / "VOICE.json").write_text('{"provider":"edge"}')
+    sm = SessionManager(workspace)
+    session = sm.get_or_create("webui:show")
+    session.metadata["persona"] = "Aria"
+    sm.save(session)
+    app = _make_app(tmp_path, webui_enabled=True, session_manager=sm)
+    config_path = tmp_path / "config.json"
+    config = load_config(config_path)
+    config.providers.groq.api_key = "private-transcription-fixture"
+    config.channels.qq.enabled = True
+    config.channels.voice_reply.enabled = True
+    config.channels.voice_reply.channels = ["qq", "webui"]
+    config.channels.voice_reply.response_format = "silk"
+    config.channels.voice_reply.api_key = "private-voice-fixture"
+    save_config(config, config_path)
+    client = await client_factory(app)
+    for path in ("/app?session=webui:show", "/admin/personas/Aria"):
+        resp = await client.get(path, cookies=_auth_cookies())
+        assert resp.status == 200
+        html = unescape(await resp.text())
+        assert "QQ requires SILK output" in html
+        assert (
+            "webui · Voice input: speech to text · Voice reply: text; no automatic voice reply · Images: inline raster preview"
+            in html
+        )
+        assert "private-transcription-fixture" not in html and "private-voice-fixture" not in html
+
+
 @pytest.mark.asyncio
 async def test_webui_scene_request_persists_one_picture_and_caption_on_refresh(
     tmp_path, client_factory

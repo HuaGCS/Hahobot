@@ -1,0 +1,8 @@
+{% if capability_descriptions %}
+<details class="schedule">
+  <summary>{{ capability_heading }}</summary>
+  <ul>
+    {% for description in capability_descriptions %}<li>{{ description }}</li>{% endfor %}
+  </ul>
+</details>
+{% endif %}

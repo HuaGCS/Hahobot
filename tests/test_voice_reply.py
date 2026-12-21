@@ -543,3 +543,35 @@ async def test_sovits_voice_reply_uses_persona_voice_override_fields(
         "temperature": 0.65,
         "speed": 1.1,
     }
+
+
+async def test_persona_edge_provider_does_not_attach_mp3_to_qq_even_with_silk_setting(
+    tmp_path, monkeypatch
+):
+    from hahobot.bus.events import OutboundMessage
+
+    persona = tmp_path / "personas" / "Speaker"
+    persona.mkdir(parents=True)
+    (persona / "VOICE.json").write_text('{"provider":"edge"}')
+    loop, _ = _make_loop(
+        tmp_path,
+        channels_payload={
+            "voiceReply": {
+                "enabled": True,
+                "provider": "openai",
+                "apiKey": "unused",
+                "channels": ["qq/main"],
+                "responseFormat": "silk",
+            }
+        },
+    )
+    synthesize = AsyncMock()
+    monkeypatch.setattr(EdgeSpeechProvider, "synthesize_to_file", synthesize)
+    voice = loop.voice_replies
+    assert voice.enabled_for_channel("qq/main", persona="default")
+    assert not voice.enabled_for_channel("qq/main", persona="Speaker")
+    assert not voice.enabled_for_channel("qq/other", persona="default")
+    msg = OutboundMessage("qq/main", "peer", "hello")
+    assert await voice.maybe_attach(msg, persona="Speaker") is msg
+    synthesize.assert_not_awaited()
+    assert not (tmp_path / "out" / "voice").exists()
