@@ -223,17 +223,70 @@ class UnsafeURLRequestError(httpx.RequestError):
     """Raised when an outgoing request is rejected by URL safety validation."""
 
 
-def httpx_env_proxy_mounts() -> dict[str, httpx.AsyncBaseTransport]:
-    """Build HTTPX proxy mounts from standard environment proxy settings."""
+def _matches_no_proxy(url: httpx.URL, exclusions: set[str]) -> bool:
+    """Match host suffixes at label boundaries, including the effective HTTP(S) port."""
+    host = url.host.lower().rstrip(".")
+    port = url.port if url.port is not None else (443 if url.scheme == "https" else 80)
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.split(".")
+        candidates = [host]
+        for start in range(1, len(labels)):
+            suffix = ".".join(labels[start:])
+            candidates.extend((suffix, "." + suffix, "*." + suffix))
+    else:
+        if address.version == 6:
+            # Only brackets distinguish an IPv6 port from another address group.
+            host = str(address)
+            return any(name in exclusions for name in (host, f"[{host}]", f"[{host}]:{port}"))
+        candidates = [host]
+    return any(name in exclusions or f"{name}:{port}" in exclusions for name in candidates)
+
+
+class _EnvironmentProxyTransport(httpx.AsyncBaseTransport):
+    """Delegate each hop to the configured proxy or the SSRF-checked direct transport."""
+
+    def __init__(self, proxy: str, exclusions: set[str], direct: httpx.AsyncBaseTransport | None):
+        self._proxy = httpx.AsyncHTTPTransport(proxy=proxy)
+        self._direct = direct or PinnedDNSAsyncTransport()
+        self._owns_direct = direct is None
+        self._exclusions = exclusions
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        transport = (
+            self._direct if _matches_no_proxy(request.url, self._exclusions) else self._proxy
+        )
+        return await transport.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        try:
+            await self._proxy.aclose()
+        finally:
+            if self._owns_direct:
+                await self._direct.aclose()
+
+
+def httpx_env_proxy_mounts(
+    direct: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, httpx.AsyncBaseTransport]:
+    """Apply HTTP(S)/ALL_PROXY with NO_PROXY exceptions on every request."""
     proxies = getproxies()
+    exclusions = {
+        entry.strip().lower() for entry in proxies.get("no", "").split(",") if entry.strip()
+    }
+    if "*" in exclusions:
+        return {}
     mounts: dict[str, httpx.AsyncBaseTransport] = {}
     for scheme in ("http", "https", "all"):
-        proxy_url = proxies.get(scheme)
-        if not proxy_url:
-            continue
-        if "://" not in proxy_url:
-            proxy_url = f"http://{proxy_url}"
-        mounts[f"{scheme}://"] = httpx.AsyncHTTPTransport(proxy=httpx.Proxy(proxy_url))
+        if url := proxies.get(scheme):
+            if "://" not in url:
+                url = f"http://{url}"
+            mounts[f"{scheme}://"] = (
+                _EnvironmentProxyTransport(url, exclusions, direct)
+                if exclusions
+                else httpx.AsyncHTTPTransport(proxy=url)
+            )
     return mounts
 
 

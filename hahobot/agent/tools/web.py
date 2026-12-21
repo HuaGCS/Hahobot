@@ -67,7 +67,7 @@ def _fetch_client_kwargs(proxy: str | None, timeout: float) -> dict[str, Any]:
 
     Direct fetches use DNS pinning so the address validated by the SSRF guard is
     the address used by the socket connect. Explicit proxy mode preserves the
-    existing operator-configured proxy behavior.
+    existing operator-configured proxy behavior and takes precedence over environment routing.
     """
     kwargs: dict[str, Any] = {"timeout": timeout}
     if proxy:
@@ -75,8 +75,9 @@ def _fetch_client_kwargs(proxy: str | None, timeout: float) -> dict[str, Any]:
     else:
         from hahobot.security.network import PinnedDNSAsyncTransport, httpx_env_proxy_mounts
 
-        kwargs["transport"] = PinnedDNSAsyncTransport()
-        mounts = httpx_env_proxy_mounts()
+        direct = PinnedDNSAsyncTransport()
+        kwargs["transport"] = direct
+        mounts = httpx_env_proxy_mounts(direct)
         if mounts:
             kwargs["mounts"] = mounts
     return kwargs

@@ -329,3 +329,101 @@ def test_httpx_env_proxy_mounts_preserve_standard_proxy_env(monkeypatch: pytest.
     mounts = httpx_env_proxy_mounts()
 
     assert "https://" in mounts
+
+
+@pytest.mark.parametrize(
+    ("exclusion", "direct", "proxied"),
+    [
+        (
+            "example.test",
+            ["https://example.test", "https://a.example.test"],
+            ["https://notexample.test"],
+        ),
+        (".example.test", ["https://a.b.example.test"], ["https://example.test"]),
+        (
+            "*.example.test",
+            ["https://a.example.test"],
+            ["https://example.test", "https://badexample.test"],
+        ),
+        (
+            "ignored.test, *.EXAMPLE.test:443",
+            ["https://a.example.test", "http://a.example.test:443"],
+            ["https://a.example.test:8443", "https://example.test"],
+        ),
+        (
+            "example.test:8443",
+            ["https://example.test:8443"],
+            ["https://example.test", "http://example.test:80"],
+        ),
+        (
+            "example.test:80",
+            ["http://example.test", "http://example.test:80"],
+            ["https://example.test"],
+        ),
+        ("192.0.2.42", ["https://192.0.2.42"], ["https://192.0.2.43"]),
+        ("[2001:db8::a]:443", ["https://[2001:db8::a]"], ["https://[2001:db8::a]:8443"]),
+        ("2001:db8::a", ["https://[2001:db8::a]:8443"], ["https://[2001:db8::ab]"]),
+        ("*", ["https://example.test", "https://elsewhere.test"], []),
+    ],
+)
+async def test_webfetch_env_exemptions_use_pinned_direct_transport(
+    monkeypatch, exclusion, direct, proxied
+):
+    from hahobot.agent.tools.web import _fetch_client_kwargs
+
+    for key in (
+        "http_proxy",
+        "HTTP_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("all_proxy", "http://proxy.example:8080")
+    monkeypatch.setenv("NO_PROXY", exclusion)
+
+    async def record(_transport, _request):
+        return httpx.Response(200, text="proxied")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", record)
+    with _patch_resolve("", []):
+        async with httpx.AsyncClient(**_fetch_client_kwargs(None, 10)) as client:
+            for url in direct:
+                with pytest.raises(httpx.RequestError, match="No usable address"):
+                    await client.get(url)
+            for url in proxied:
+                assert (await client.get(url)).text == "proxied"
+
+        async with httpx.AsyncClient(
+            **_fetch_client_kwargs("http://configured.example:8888", 10)
+        ) as client:
+            assert (await client.get(direct[0])).text == "proxied"
+
+
+async def test_env_proxy_mounts_close_shared_direct_transport_once(monkeypatch):
+    from hahobot.agent.tools.web import _fetch_client_kwargs
+    from hahobot.security import network
+
+    closed = []
+    proxies = {
+        "http": "http://plain-proxy.test:8000",
+        "https": "http://tls-proxy.test:8000",
+        "no": "example.test",
+    }
+
+    class Recorder(httpx.AsyncBaseTransport):
+        def __init__(self, proxy="direct"):
+            self.label = proxy
+
+        async def aclose(self):
+            closed.append(self.label)
+
+    monkeypatch.setattr(network, "getproxies", lambda: proxies)
+    monkeypatch.setattr(network, "PinnedDNSAsyncTransport", Recorder)
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", Recorder)
+    async with httpx.AsyncClient(**_fetch_client_kwargs(None, 10)):
+        pass
+    assert sorted(closed) == sorted(["direct", proxies["http"], proxies["https"]])
