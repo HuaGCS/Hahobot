@@ -4,6 +4,59 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.15] - 2026-12-21
+
+### Added
+
+- **Persona continuity for reminders and heartbeat.** Chat and WebUI reminders remember the
+  persona, language, audience and delivery route that created them, including supported
+  threads. They run in an isolated session after a restart or persona switch. WebUI labels
+  proactive replies with their author. Existing jobs without a saved origin keep their
+  previous behavior. Each heartbeat selects its private destination once and reads the
+  persona's `HEARTBEAT.md`, falling back to the workspace file when the persona file is absent.
+- **Persistent scene history.** A successful `/scene` records the request, persona, caption
+  and generated file in persistent conversations. The picture survives a WebUI refresh and
+  the next turn can refer to it. Temporary chats keep scene exchanges off disk.
+- **Visible, correctable local memory.** In private chats, `/memory inspect` shows the local
+  fact fragments supplied to the model. Use `/memory list [tag]`, `/memory replace <id> <fact>`
+  or `/memory forget <id>` to manage the active persona's facts. Corrections affect future
+  recall. Transcripts, Git history and independently synced Mem0 records retain their own histories.
+
+### Changed
+
+- **Channel capabilities.** Companion Doctor, WebUI, Admin and voice delivery share the same
+  persona and channel format rules. They distinguish transcription, synthesized replies and
+  image delivery. QQ requires SILK output; an Edge persona produces MP3. The configuration
+  views flag known missing settings without contacting the provider.
+- **Private and group audiences.** Group turns retain persona identity and their own conversation
+  history. Private profile layers, local facts and shared Mem0 reads and writes are excluded.
+  Group compaction preserves its archive without adding to private persona memory. A proactive
+  reply from a previous persona remains visible without becoming the new persona's own speech.
+
+### Fixed
+
+- **Dream and version history.** Dream edits a private snapshot and checks the live files and
+  cursor before publishing. Interrupted, conflicting or failed publications preserve existing
+  edits for retry. Named personas get independent Git history; restoring the first addition
+  of a tracked file removes it. Skill proposals from named personas reach the root approval
+  queue, with collision checks and support for proposals left in older persona directories.
+- **SQLite recall and archives.** After an exact miss, Chinese and mixed-language chat questions
+  can retrieve relevant facts across ordinary punctuation and whitespace. English terms and
+  numbers remain constraints. Index rebuilds replace facts and FTS rows in one transaction.
+  Markdown headings stay with their facts. Archive search handles UTC ordering, Chinese
+  substrings and literal file filters consistently across SQLite and JSONL.
+- **December 11 upstream updates.** Streamed tool calls retain their identity when providers
+  reuse indexes. Truncated tool batches require a complete reissue before execution. JSONL
+  readers handle a leading UTF-8 BOM, archive retries preserve Unicode separators, and URL
+  checks cover additional special addresses and ambiguous proxy hostnames. WebUI preserves
+  IME confirmation. Local memory lookup and its file fallback use bounded background workers.
+- **December 21 upstream updates.** Subjectless mail respects the auto-reply setting. Feishu
+  retries unconfirmed delivery parts. Cron validates stored booleans and reachable schedules,
+  and records scheduled Dream failures while continuing with other personas. MCP preserves
+  structured-only output, Responses streams tolerate non-object frames, and merged messages
+  preserve whitespace. Environment proxy exemptions use DNS-pinned direct fetches. Prompt
+  builds reuse skill reads, and local SVG files are available as text or file references.
+
 ## [0.1.14] - 2026-12-01
 
 ### Fixed
@@ -249,6 +302,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Initial tagged release of Hahobot, the workspace-first local agent runtime
   (CLI agent, multi-channel gateway, OpenAI-compatible API).
 
+[0.1.15]: https://github.com/HuaGCS/Hahobot/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/HuaGCS/Hahobot/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/HuaGCS/Hahobot/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/HuaGCS/Hahobot/compare/v0.1.11...v0.1.12
