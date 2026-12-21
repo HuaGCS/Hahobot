@@ -4,7 +4,7 @@ import json
 import os
 import re
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -325,7 +325,9 @@ class SkillsLoader:
         changed, updated = result
         return changed, list(updated.get("supersedes") or [])
 
-    def load_skills_for_context(self, skill_names: list[str]) -> str:
+    def load_skills_for_context(
+        self, skill_names: list[str], *, contents: dict[str, str] | None = None
+    ) -> str:
         """
         Load specific skills for inclusion in agent context.
 
@@ -335,12 +337,33 @@ class SkillsLoader:
         Returns:
             Formatted skills content.
         """
+        load = self.load_skill if contents is None else contents.get
         parts = [
             f"### Skill: {name}\n\n{self._strip_frontmatter(markdown)}"
             for name in skill_names
-            if (markdown := self.load_skill(name))
+            if (markdown := load(name))
         ]
         return "\n\n---\n\n".join(parts)
+
+    def build_prompt_sections(
+        self, skill_names: list[str] | None, *, query: str | None
+    ) -> tuple[str, str]:
+        """Build the active bodies and ranked summary from one fresh scan."""
+        requested = dict.fromkeys(skill_names or [])
+        records = []
+        always = []
+        bodies = {}
+        for record, content, is_always in self._read_skill_records():
+            name = record["name"]
+            records.append(record)
+            if is_always:
+                always.append(name)
+            if is_always or name in requested:
+                bodies[name] = content
+        names = list(dict.fromkeys([*always, *requested]))
+        return self.load_skills_for_context(names, contents=bodies), self._render_skills_summary(
+            records, query=query, limit=None
+        )
 
     def build_skills_summary(
         self,
@@ -357,10 +380,13 @@ class SkillsLoader:
         Returns:
             XML-formatted skills summary.
         """
-        all_skills = self.list_skill_records(filter_unavailable=False)
-        if not all_skills:
-            return ""
+        return self._render_skills_summary(
+            self.list_skill_records(filter_unavailable=False), query=query, limit=limit
+        )
 
+    def _render_skills_summary(
+        self, all_skills: list[dict[str, Any]], *, query: str | None, limit: int | None
+    ) -> str:
         selected = self._select_summary_records(all_skills, query=query, limit=limit)
         if not selected:
             return ""
@@ -414,13 +440,6 @@ class SkillsLoader:
         if not isinstance(values, list):
             return []
         return [value.strip() for value in values if isinstance(value, str) and value.strip()]
-
-    def _get_skill_description(self, name: str) -> str:
-        """Get the description of a skill from its frontmatter."""
-        meta = self.get_skill_metadata(name)
-        if meta and meta.get("description"):
-            return meta["description"]
-        return name  # Fallback to skill name
 
     def _strip_frontmatter(self, content: str) -> str:
         """Remove YAML frontmatter from markdown content."""
@@ -511,21 +530,34 @@ class SkillsLoader:
         meta = self.get_skill_metadata(name) or {}
         return self._parse_project_metadata(meta.get("metadata", ""))
 
+    def _read_skill_records(self) -> Iterator[tuple[dict[str, Any], str, bool]]:
+        for entry in self.list_skills(filter_unavailable=False):
+            try:
+                content = Path(entry["path"]).read_text(encoding="utf-8")
+            except FileNotFoundError:
+                continue  # Removed between discovery and the read.
+            metadata = self._parse_frontmatter(content) or {}
+            project_meta = self._parse_project_metadata(metadata.get("metadata", ""))
+            available = self._check_requirements(project_meta)
+            record = {
+                **entry,
+                "description": metadata.get("description") or entry["name"],
+                "available": available,
+                "project_meta": project_meta,
+            }
+            yield (
+                record,
+                content,
+                available and bool(project_meta.get("always") or metadata.get("always")),
+            )
+
     def list_skill_records(self, filter_unavailable: bool = True) -> list[dict[str, Any]]:
         """Return richer skill records used for selection, linting, and summaries."""
-        records: list[dict[str, Any]] = []
-        for entry in self.list_skills(filter_unavailable=filter_unavailable):
-            project_meta = self._get_skill_meta(entry["name"])
-            available = self._check_requirements(project_meta)
-            records.append(
-                {
-                    **entry,
-                    "description": self._get_skill_description(entry["name"]),
-                    "available": available,
-                    "project_meta": project_meta,
-                }
-            )
-        return records
+        return [
+            record
+            for record, _, _ in self._read_skill_records()
+            if not filter_unavailable or record["available"]
+        ]
 
     def _superseded_names(self, records: list[dict[str, Any]]) -> set[str]:
         available_names = {record["name"] for record in records if record.get("available")}
@@ -574,9 +606,8 @@ class SkillsLoader:
         if limit <= 0:
             return []
 
-        visible = [
-            record for record in records if record["name"] not in self._superseded_names(records)
-        ]
+        superseded = self._superseded_names(records)
+        visible = [record for record in records if record["name"] not in superseded]
         scored: list[tuple[int, dict[str, Any]]] = [
             (self._score_skill_record(record, query), record) for record in visible
         ]
@@ -652,15 +683,7 @@ class SkillsLoader:
 
     def get_always_skills(self) -> list[str]:
         """Get skills marked as always=true that meet requirements."""
-        return [
-            entry["name"]
-            for entry in self.list_skills(filter_unavailable=True)
-            if (meta := self.get_skill_metadata(entry["name"]) or {})
-            and (
-                self._parse_project_metadata(meta.get("metadata", "")).get("always")
-                or meta.get("always")
-            )
-        ]
+        return [record["name"] for record, _, always in self._read_skill_records() if always]
 
     def get_skill_metadata(self, name: str) -> dict | None:
         """
@@ -672,7 +695,10 @@ class SkillsLoader:
         Returns:
             Metadata dict or None.
         """
-        content = self.load_skill(name)
+        return self._parse_frontmatter(self.load_skill(name))
+
+    @staticmethod
+    def _parse_frontmatter(content: str | None) -> dict[str, str] | None:
         if not content or not content.startswith("---"):
             return None
         match = _STRIP_SKILL_FRONTMATTER.match(content)

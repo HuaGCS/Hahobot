@@ -2,6 +2,7 @@
 
 import base64
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -72,6 +73,15 @@ def detect_image_mime(data: bytes) -> str | None:
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
     return None
+
+
+def local_file_mime(path: Path, header: bytes) -> str | None:
+    """Prefer raster signatures and recognize SVG independently of the host MIME registry."""
+    if image_mime := detect_image_mime(header):
+        return image_mime
+    if path.suffix.lower() in {".svg", ".svgz"}:
+        return "image/svg+xml"
+    return mimetypes.guess_type(path)[0]
 
 
 def build_image_content_blocks(

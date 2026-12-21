@@ -1,7 +1,6 @@
 """Context builder for assembling agent prompts."""
 
 import base64
-import mimetypes
 import platform
 from pathlib import Path
 from typing import Any
@@ -19,7 +18,7 @@ from hahobot.agent.skills import SkillsLoader
 from hahobot.utils.helpers import (
     build_assistant_message,
     current_time_str,
-    detect_image_mime,
+    local_file_mime,
     truncate_text_to_tokens,
 )
 from hahobot.utils.prompt_templates import render_template
@@ -113,17 +112,9 @@ class ContextBuilder:
         if memory:
             parts.append(f"# Memory\n\n{memory}")
 
-        active_skill_names: list[str] = []
-        for name in [*self.skills.get_always_skills(), *(skill_names or [])]:
-            if name not in active_skill_names:
-                active_skill_names.append(name)
-
-        if active_skill_names:
-            active_content = self.skills.load_skills_for_context(active_skill_names)
-            if active_content:
-                parts.append(f"# Active Skills\n\n{active_content}")
-
-        skills_summary = self.skills.build_skills_summary(query=query)
+        active_content, skills_summary = self.skills.build_prompt_sections(skill_names, query=query)
+        if active_content:
+            parts.append(f"# Active Skills\n\n{active_content}")
         if skills_summary:
             parts.append(render_template("agent/skills_section.md", skills_summary=skills_summary))
 
@@ -333,11 +324,17 @@ IMPORTANT: To send files (images, documents, audio, video) to the user, you MUST
             p = Path(path)
             if not p.is_file():
                 continue
-            raw = p.read_bytes()
-            # Detect real MIME type from magic bytes; fallback to filename guess
-            mime = detect_image_mime(raw) or mimetypes.guess_type(path)[0]
-            if not mime or not mime.startswith("image/"):
-                continue
+            with p.open("rb") as handle:
+                mime = local_file_mime(p, handle.read(12))
+                if mime == "image/svg+xml":
+                    reference = f"[file: {p}]"
+                    if reference not in text:
+                        text = f"{text}\n\n{reference}" if text else reference
+                    continue
+                if not mime or not mime.startswith("image/"):
+                    continue
+                handle.seek(0)
+                raw = handle.read()
             b64 = base64.b64encode(raw).decode()
             images.append(
                 {

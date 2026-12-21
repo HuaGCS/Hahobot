@@ -108,6 +108,15 @@ class TestReadFileTool:
         assert result[0]["_meta"]["path"] == str(f)
         assert result[1] == {"type": "text", "text": f"(Image file: {f})"}
 
+    async def test_svg_returns_paginated_source(self, tool, tmp_path):
+        svg = tmp_path / "diagram.SVG"
+        svg.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg">\n<circle r="4"/>\n</svg>', encoding="utf-8"
+        )
+        result = await tool.execute(path=str(svg), offset=2, limit=1)
+        assert result.startswith('2| <circle r="4"/>')
+        assert "Use offset=3" in result
+
     @pytest.mark.asyncio
     async def test_file_not_found(self, tool, tmp_path):
         result = await tool.execute(path=str(tmp_path / "nope.txt"))

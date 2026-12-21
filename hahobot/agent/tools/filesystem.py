@@ -1,7 +1,6 @@
 """File system tools: read, write, edit, list."""
 
 import difflib
-import mimetypes
 import os
 import stat
 from contextlib import AbstractContextManager, nullcontext
@@ -17,7 +16,7 @@ from hahobot.agent.tools.schema import (
 )
 from hahobot.config.paths import get_media_dir
 from hahobot.utils.gitstore import PERSONA_MEMORY_FILES
-from hahobot.utils.helpers import _write_text_atomic, build_image_content_blocks, detect_image_mime
+from hahobot.utils.helpers import _write_text_atomic, build_image_content_blocks, local_file_mime
 from hahobot.utils.memory_lock import persona_write_lock
 
 
@@ -173,8 +172,8 @@ class ReadFileTool(_FsTool):
             if not raw:
                 return f"(Empty file: {path})"
 
-            mime = detect_image_mime(raw) or mimetypes.guess_type(path)[0]
-            if mime and mime.startswith("image/"):
+            mime = local_file_mime(fp, raw)
+            if mime and mime.startswith("image/") and mime != "image/svg+xml":
                 return build_image_content_blocks(raw, mime, str(fp), f"(Image file: {path})")
 
             if fp.suffix.lower() in {".docx", ".xlsx", ".pptx"}:

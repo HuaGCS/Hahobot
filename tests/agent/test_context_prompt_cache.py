@@ -137,3 +137,22 @@ def test_system_prompt_loads_explicit_runtime_skills(tmp_path: Path) -> None:
     assert "# Active Skills" in prompt
     assert "### Skill: memorix" in prompt
     assert "Use Memorix as workspace memory for engineering work." in prompt
+
+
+def test_svg_attachment_remains_a_file_reference_alongside_raster(tmp_path: Path):
+    builder = ContextBuilder(tmp_path)
+    svg = tmp_path / "diagram.SVG"
+    svg.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>', encoding="utf-8"
+    )
+    raster = tmp_path / "photo.bin"
+    raster.write_bytes(b"\x89PNG\r\n\x1a\nimage")
+
+    reference = f"[file: {svg}]"
+    assert builder.build_user_content("", [str(svg)]) == reference
+    content = builder.build_user_content("check both", [str(svg), str(raster), str(svg)])
+    assert len(content) == 2
+    image, caption = content
+    assert image["image_url"]["url"].startswith("data:image/png;base64,")
+    assert image["_meta"]["path"] == str(raster)
+    assert caption == {"type": "text", "text": f"check both\n\n{reference}"}

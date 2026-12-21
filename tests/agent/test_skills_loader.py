@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
+from hahobot.agent.context import ContextBuilder
 from hahobot.agent.skills import SkillsLoader
 
 
@@ -359,6 +361,44 @@ def test_disabled_skills_excluded_from_get_always_skills(tmp_path: Path) -> None
 
     assert "alpha" not in always
     assert "beta" in always
+
+
+def test_system_prompt_reads_each_visible_skill_once_per_build(tmp_path: Path, monkeypatch):
+    workspace = tmp_path / "ws"
+    custom = workspace / "skills"
+    builtin = tmp_path / "builtin"
+    always = _write_skill(custom, "always", metadata_json={"always": True}, body="always body")
+    optional = _write_skill(custom, "ranked", metadata_json={"triggers": ["deploy"]})
+    active = _write_skill(builtin, "selected", body="first active body")
+    _write_skill(builtin, "ranked", body="shadowed body")
+    _write_skill(custom, "disabled", metadata_json={"always": True}, body="disabled body")
+    builder = ContextBuilder(workspace)
+    builder.skills = SkillsLoader(workspace, builtin, disabled_skills={"disabled"})
+    reads: Counter[Path] = Counter()
+    read_text = Path.read_text
+
+    def count(path, *args, **kwargs):
+        if path.name == "SKILL.md":
+            reads[path] += 1
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", count)
+    prompt = builder.build_system_prompt(
+        skill_names=["selected", "always", "selected"], query="deploy"
+    )
+    assert reads == {always: 1, optional: 1, active: 1}
+    assert prompt.index("always body") < prompt.index("first active body")
+    assert prompt.count("### Skill: selected") == 1
+    assert "<name>ranked</name>" in prompt
+    assert "disabled body" not in prompt and "shadowed body" not in prompt
+
+    active.write_text("next active body", encoding="utf-8")
+    optional.unlink()
+    reads.clear()
+    prompt = builder.build_system_prompt(skill_names=["selected"], query="deploy")
+    assert reads == {always: 1, builtin / "ranked/SKILL.md": 1, active: 1}
+    assert "next active body" in prompt and "first active body" not in prompt
+    assert str(builtin / "ranked/SKILL.md") in prompt
 
 
 def test_build_skills_summary_prefers_query_matches_and_hides_superseded(tmp_path: Path) -> None:
