@@ -262,6 +262,86 @@ async def test_send_uses_expected_feishu_msg_type_for_uploaded_files(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("filename", ["photo.png", "notes.txt"])
+async def test_attachment_only_upload_failure_raises(tmp_path, filename):
+    channel = _make_feishu_channel()
+    channel._workspace = tmp_path
+    file = tmp_path / "out" / filename
+    file.parent.mkdir()
+    file.write_bytes(b"fixture")
+    message = OutboundMessage("feishu", "oc_test", "", media=[str(file)])
+    with (
+        patch.object(channel, "_upload_image_sync", return_value=None),
+        patch.object(channel, "_upload_file_sync", return_value=None),
+        patch.object(channel, "_send_message_sync") as send,
+        pytest.raises(RuntimeError, match="failed to upload"),
+    ):
+        await channel.send(message)
+    send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_attachment_without_body_is_nonretriable(tmp_path):
+    from hahobot.channels.base import NonRetriableSendError
+
+    channel = _make_feishu_channel()
+    channel._workspace = tmp_path
+    with pytest.raises(NonRetriableSendError, match="available for delivery"):
+        await channel.send(OutboundMessage("feishu", "oc_test", "", media=["missing.txt"]))
+
+
+@pytest.mark.asyncio
+async def test_manager_retries_only_unacknowledged_feishu_parts(tmp_path, monkeypatch):
+    from hahobot.channels.manager import ChannelManager
+    from hahobot.config.schema import Config
+
+    channel = _make_feishu_channel(reply_to_message=True)
+    channel._workspace = tmp_path
+    artifact_dir = tmp_path / "out"
+    artifact_dir.mkdir()
+    files = [artifact_dir / name for name in ("one.txt", "two.txt")]
+    for file in files:
+        file.write_text("fixture")
+    original_meta = {"message_id": "om_parent"}
+    message = OutboundMessage(
+        "feishu", "oc_test", "caption", media=list(map(str, files)), metadata=original_meta
+    )
+    manager = ChannelManager(Config(), MessageBus())
+    manager.config.channels.send_max_retries = 2
+    monkeypatch.setattr("hahobot.channels.manager._SEND_RETRY_DELAYS", (0,))
+    with (
+        patch.object(channel, "_upload_file_sync", side_effect=[None, "second", "first"]) as upload,
+        patch.object(channel, "_reply_message_sync", return_value=True) as reply,
+        patch.object(channel, "_send_message_sync", return_value="om_sent") as send,
+    ):
+        await manager._send_with_retry(channel, message)
+
+    assert [c.args[0] for c in upload.call_args_list] == [
+        str(files[0]),
+        str(files[1]),
+        str(files[0]),
+    ]
+    assert [json.loads(c.args[2]) for c in reply.call_args_list] == [{"file_key": "second"}]
+    assert [json.loads(c.args[3]) for c in send.call_args_list] == [
+        {"text": "caption"},
+        {"file_key": "first"},
+    ]
+    assert message.metadata == original_meta == {"message_id": "om_parent"}
+
+
+@pytest.mark.asyncio
+async def test_card_retry_resumes_at_first_unacknowledged_chunk():
+    channel = _make_feishu_channel()
+    message = OutboundMessage("feishu", "oc_test", "| A |\n| --- |\n| 1 |\n\n| B |\n| --- |\n| 2 |")
+    with patch.object(channel, "_send_message_sync", side_effect=["first", None, "second"]) as send:
+        with pytest.raises(RuntimeError, match="not delivered"):
+            await channel.send(message)
+        await channel.send(message)
+    cards = [call.args[3] for call in send.call_args_list]
+    assert len(cards) == 3 and cards[0] != cards[1] == cards[2]
+
+
+@pytest.mark.asyncio
 async def test_send_uses_reply_api_when_configured() -> None:
     channel = _make_feishu_channel(reply_to_message=True)
 

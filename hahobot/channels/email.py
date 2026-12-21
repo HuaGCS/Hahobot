@@ -212,8 +212,8 @@ class EmailChannel(BaseChannel):
             subject = item.get("subject", "")
             message_id = item.get("message_id", "")
 
-            if subject:
-                self._last_subject_by_chat[sender] = subject
+            # An empty Subject is still an inbound conversation for auto-reply policy.
+            self._last_subject_by_chat[sender] = subject
             if message_id:
                 self._last_message_id_by_chat[sender] = message_id
 

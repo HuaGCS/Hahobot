@@ -13,14 +13,14 @@ import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
 from hahobot.bus.events import OutboundMessage
 from hahobot.bus.queue import MessageBus
-from hahobot.channels.base import BaseChannel
+from hahobot.channels.base import BaseChannel, NonRetriableSendError
 from hahobot.channels.feishu_ws import receive_feishu_events
 from hahobot.channels.streaming import StreamBufferMixin, StreamBuffers, stream_buffer_key
 from hahobot.config.paths import get_media_dir
@@ -40,6 +40,13 @@ MSG_TYPE_MAP = {
 }
 
 _STREAM_ELEMENT_ID = "streaming_md"
+
+
+@dataclass
+class _FeishuDeliveryProgress:
+    """Acknowledged attachment and text-part positions within one outbound delivery."""
+
+    sent: set[int] = field(default_factory=set)
 
 
 @dataclass
@@ -1361,6 +1368,10 @@ class FeishuChannel(BaseChannel):
         if not self._client:
             raise RuntimeError("Feishu client is not initialized")
 
+        progress = msg.metadata.get("_feishu_delivery_progress")
+        if not isinstance(progress, _FeishuDeliveryProgress):
+            progress = _FeishuDeliveryProgress()
+
         try:
             receive_id_type = "chat_id" if msg.chat_id.startswith("oc_") else "open_id"
 
@@ -1382,13 +1393,10 @@ class FeishuChannel(BaseChannel):
                     msg.metadata.get("root_id") or msg.metadata.get("message_id") or None
                 )
 
-            first_send = True
             reply_every_part = bool(msg.metadata.get("thread_id"))
 
             def _do_send(m_type: str, content: str) -> str:
-                nonlocal first_send
-                if reply_message_id and (first_send or reply_every_part):
-                    first_send = False
+                if reply_message_id and (not progress.sent or reply_every_part):
                     if self._reply_message_sync(reply_message_id, m_type, content):
                         return reply_message_id
                 message_id = self._send_message_sync(
@@ -1401,7 +1409,15 @@ class FeishuChannel(BaseChannel):
                     raise RuntimeError("Feishu message was not delivered")
                 return message_id
 
-            for media in msg.media:
+            async def send_part(index: int, msg_type: str, body: str) -> None:
+                if index not in progress.sent:
+                    await self._run_blocking(_do_send, msg_type, body)
+                    progress.sent.add(index)
+
+            failed_uploads = 0
+            for index, media in enumerate(msg.media):
+                if index in progress.sent:
+                    continue
                 local_path = self.resolve_outbound_media(media)
                 if local_path is None:
                     logger.warning("Feishu delivery attachment unavailable: {}", media)
@@ -1410,29 +1426,20 @@ class FeishuChannel(BaseChannel):
                 ext = local_path.suffix.lower()
                 if ext in self._IMAGE_EXTS:
                     key = await self._run_blocking(self._upload_image_sync, file_path)
-                    if key:
-                        await self._run_blocking(
-                            _do_send,
-                            "image",
-                            json.dumps({"image_key": key}, ensure_ascii=False),
-                        )
+                    media_type, key_field = "image", "image_key"
                 else:
                     key = await self._run_blocking(self._upload_file_sync, file_path)
-                    if key:
-                        # Use msg_type "audio" for audio, "video" for video, "file" for documents.
-                        # Feishu requires these specific msg_types for inline playback.
-                        # Note: "media" is only valid as a tag inside "post" messages, not as a standalone msg_type.
-                        if ext in self._AUDIO_EXTS:
-                            media_type = "audio"
-                        elif ext in self._VIDEO_EXTS:
-                            media_type = "video"
-                        else:
-                            media_type = "file"
-                        await self._run_blocking(
-                            _do_send,
-                            media_type,
-                            json.dumps({"file_key": key}, ensure_ascii=False),
-                        )
+                    key_field = "file_key"
+                    if ext in self._AUDIO_EXTS:
+                        media_type = "audio"
+                    elif ext in self._VIDEO_EXTS:
+                        media_type = "video"
+                    else:
+                        media_type = "file"
+                if not key:
+                    failed_uploads += 1
+                    continue
+                await send_part(index, media_type, json.dumps({key_field: key}, ensure_ascii=False))
 
             if msg.content and msg.content.strip():
                 fmt = self._detect_msg_format(msg.content)
@@ -1440,25 +1447,32 @@ class FeishuChannel(BaseChannel):
                 if fmt == "text":
                     # Short plain text – send as simple text message
                     text_body = json.dumps({"text": msg.content.strip()}, ensure_ascii=False)
-                    await self._run_blocking(_do_send, "text", text_body)
+                    await send_part(len(msg.media), "text", text_body)
 
                 elif fmt == "post":
                     # Medium content with links – send as rich-text post
                     post_body = self._markdown_to_post(msg.content)
-                    await self._run_blocking(_do_send, "post", post_body)
+                    await send_part(len(msg.media), "post", post_body)
 
                 else:
                     # Complex / long content – send as interactive card
                     elements = self._build_card_elements(msg.content)
-                    for chunk in self._split_elements_by_table_limit(elements):
+                    for index, chunk in enumerate(
+                        self._split_elements_by_table_limit(elements), start=len(msg.media)
+                    ):
                         card = {"config": {"wide_screen_mode": True}, "elements": chunk}
-                        await self._run_blocking(
-                            _do_send,
-                            "interactive",
-                            json.dumps(card, ensure_ascii=False),
-                        )
+                        await send_part(index, "interactive", json.dumps(card, ensure_ascii=False))
 
+            if failed_uploads:
+                raise RuntimeError(f"Feishu failed to upload {failed_uploads} attachment(s)")
+            if msg.media and not progress.sent:
+                raise NonRetriableSendError("No Feishu attachment was available for delivery")
+            msg.metadata.pop("_feishu_delivery_progress", None)
         except Exception as e:
+            if progress.sent:
+                # Only the retried OutboundMessage gets the receipt; other messages may
+                # share the inbound metadata dict, even within the same conversation.
+                msg.metadata = {**msg.metadata, "_feishu_delivery_progress": progress}
             logger.error("Error sending Feishu message: {}", e)
             raise
 

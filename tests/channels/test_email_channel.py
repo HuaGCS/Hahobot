@@ -37,14 +37,15 @@ def _make_config(**overrides) -> EmailConfig:
 
 def _make_raw_email(
     from_addr: str = "alice@example.com",
-    subject: str = "Hello",
+    subject: str | None = "Hello",
     body: str = "This is the body.",
     auth_results: str | None = None,
 ) -> bytes:
     msg = EmailMessage()
     msg["From"] = from_addr
     msg["To"] = "bot@example.com"
-    msg["Subject"] = subject
+    if subject is not None:
+        msg["Subject"] = subject
     msg["Message-ID"] = "<m1@example.com>"
     if auth_results:
         msg["Authentication-Results"] = auth_results
@@ -464,6 +465,25 @@ async def test_send_respects_max_attachments_per_email(monkeypatch, delivery_dir
 
     assert len(sent) == 1
     assert len(list(sent[0].iter_attachments())) == 2
+
+
+@pytest.mark.asyncio
+async def test_subjectless_inbound_suppresses_automatic_but_allows_explicit_send(monkeypatch):
+    fake = _make_fake_imap(_make_raw_email(subject=None))
+    monkeypatch.setattr("hahobot.channels.email.imaplib.IMAP4_SSL", lambda *_a, **_kw: fake)
+    sent = _install_fake_smtp(monkeypatch)
+    channel = EmailChannel(_make_config(auto_reply_enabled=False), MessageBus())
+    items = channel._fetch_new_messages()
+    await channel._publish_inbound_items(items)
+    reply = OutboundMessage(channel="email", chat_id="alice@example.com", content="reply")
+
+    await channel.send(reply)
+    assert not sent
+
+    reply.metadata["force_send"] = True
+    await channel.send(reply)
+    assert len(sent) == 1
+    assert sent[0]["Subject"] == "Re: hahobot reply"
 
 
 @pytest.mark.asyncio
